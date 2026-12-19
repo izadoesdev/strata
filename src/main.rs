@@ -774,6 +774,10 @@ fn main() {
         let bounds = Bounds::centered(None, size(px(760.), px(540.)), cx);
         cx.open_window(
             WindowOptions {
+                // AppKit can send reentrant key-window events while restoring windows.
+                // GPUI's activate_window queues the first presentation on the main executor.
+                show: false,
+                focus: false,
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(380.), px(348.))),
                 titlebar: Some(TitlebarOptions {
@@ -783,7 +787,10 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |w, cx| cx.new(|cx| Strata::new(paths, initial, w, cx)),
+            |w, cx| {
+                w.activate_window();
+                cx.new(|cx| Strata::new(paths, initial, w, cx))
+            },
         )
         .expect("Cannot open Strata");
         cx.activate(true);
