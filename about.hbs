@@ -1,0 +1,11 @@
+Third-party software included in Strata
+
+{{#each licenses}}
+{{name}}
+{{#each used_by}}
+{{crate.name}} {{crate.version}}  https://crates.io/crates/{{crate.name}}/{{crate.version}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}
