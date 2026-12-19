@@ -1,0 +1,22 @@
+[package]
+name = "strata"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
+image = { version = "0.25", default-features = false }
+libc = "0.2"
+rayon = "1.12"
+sha2 = "0.11"
+smol = "2"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
+
+[build-dependencies]
+cc = "1"

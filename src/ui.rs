@@ -1,0 +1,1249 @@
+use super::*;
+use art::readout;
+const BG: u32 = 0x141517;
+const SIDE: u32 = 0x1c1d20;
+const LINE: u32 = 0x303136;
+const TEXT: u32 = 0xf5f5f6;
+const SUB: u32 = 0xb5b7bf;
+const MUTED: u32 = 0x93959e;
+const GOLD: u32 = 0xffb65a;
+const GREEN: u32 = 0x71dfb4;
+const SIDE_W: f32 = 205.;
+pub const PAGES: [Page; 7] = [
+    Page::Overview,
+    Page::Browse,
+    Page::Review,
+    Page::Duplicates,
+    Page::Large,
+    Page::Worktrees,
+    Page::Repos,
+];
+
+impl Kind {
+    fn style(self) -> (&'static str, u32, &'static str) {
+        use Kind::*;
+        match self {
+            Builds => ("Builds", 0xff9b69, "hammer.fill"),
+            Packages => ("Dependencies", 0x8cc6ff, "shippingbox.fill"),
+            Git => (
+                "Git history",
+                0xef8077,
+                "point.3.connected.trianglepath.dotted",
+            ),
+            Caches => ("Caches", 0x67cfce, "square.stack.3d.up.fill"),
+            Apps => ("Applications", 0xbb9bfc, "app.fill"),
+            Media => ("Media", 0xf09eb9, "photo.fill"),
+            Archives => ("Archives", 0xc5d791, "doc.zipper"),
+            Documents => ("Documents", 0xaab8d7, "doc.text.fill"),
+            Disks => ("Disk images", 0x81a8e3, "externaldrive.fill"),
+            Trash => ("Trash", 0xd07c72, "trash.fill"),
+            Models => ("AI models", GOLD, "cube.transparent"),
+            Databases => ("Databases", 0x859af1, "cylinder.fill"),
+            Logs => ("Logs & records", GREEN, "text.alignleft"),
+            Other => ("Other files", 0x8a909e, "doc.fill"),
+        }
+    }
+}
+
+impl Page {
+    fn title(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Overview => ("Overview", "chart.bar.xaxis"),
+            Self::Browse => ("Browse", "folder"),
+            Self::Review => ("Cleanup", "sparkles"),
+            Self::Worktrees => ("Worktrees", "arrow.triangle.branch"),
+            Self::Repos => ("Repositories", "chevron.left.forwardslash.chevron.right"),
+            Self::Duplicates => ("Duplicates", "square.on.square"),
+            Self::Matches(_) => ("Matching files", "square.on.square"),
+            Self::Large => ("Large files", "doc.text"),
+            Self::Skipped => ("Skipped paths", "lock"),
+            Self::Folder(_) => ("Folder", "folder"),
+            Self::Category(k) => (k.style().0, k.style().2),
+        }
+    }
+}
+
+fn bytes(n: u64) -> String {
+    let mut val = n as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB", "PB"] {
+        if val < 999.5 {
+            break;
+        }
+        val /= 1000.;
+        unit = next
+    }
+    let p = usize::from(val < 100. && unit != "B");
+    format!("{val:.p$} {unit}")
+}
+fn count(n: usize) -> String {
+    if n < 1000 {
+        n.to_string()
+    } else {
+        format!("{},{:03}", count(n / 1000), n % 1000)
+    }
+}
+fn age(time: u32) -> String {
+    if time == 0 {
+        return "Unknown".into();
+    }
+    let secs = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(time as u64);
+    match secs {
+        0..60 => "Just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86400 => format!("{}h ago", secs / 3600),
+        86400..172800 => "Yesterday".into(),
+        172800..2592000 => format!("{}d ago", secs / 86400),
+        2592000..31536000 => format!("{}mo ago", secs / 2592000),
+        _ => format!("{}y ago", secs / 31536000),
+    }
+}
+fn label(s: impl IntoElement, pt: f32, c: u32) -> Div {
+    div().text_size(px(pt)).text_color(rgb(c)).child(s)
+}
+fn row() -> Div {
+    div().flex().items_center()
+}
+fn col() -> Div {
+    div().flex().flex_col()
+}
+fn clip() -> Div {
+    div().min_w_0().truncate()
+}
+fn dot(color: u32) -> Div {
+    div()
+        .flex_none()
+        .size(px(8.))
+        .bg(rgb(color))
+        .rounded(px(2.))
+}
+fn drag() -> Div {
+    div().h_full().on_mouse_down(MouseButton::Left, |e, w, _| {
+        if e.click_count == 2 {
+            w.zoom_window()
+        } else {
+            w.start_window_move()
+        }
+    })
+}
+fn button(id: impl Into<ElementId>) -> Stateful<Div> {
+    row()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .rounded(px(6.))
+        .h(px(30.))
+        .px(px(8.))
+        .gap(px(6.))
+        .justify_center()
+        .hover(|d| d.bg(rgba(0xffffff12)))
+        .active(|d| d.bg(rgba(0xffffff22)))
+}
+struct Tip(SharedString);
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .whitespace_normal()
+            .px(px(10.))
+            .py(px(7.))
+            .max_w(px(415.))
+            .rounded(px(6.))
+            .shadow_lg()
+            .border_1()
+            .border_color(rgb(0x4a4b50))
+            .bg(rgb(0x292a2f))
+            .text_color(rgb(TEXT))
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let s = text.into();
+    move |_, cx| cx.new(|_| Tip(s.clone())).into()
+}
+
+impl Strata {
+    fn icon(&self, key: &'static str, s: f32, c: u32) -> Div {
+        self.icons.get(key, s, c)
+    }
+    fn source(&self) -> String {
+        if self.paths.len() > 1 {
+            return format!("{} locations", self.paths.len());
+        }
+        let path = &self.paths[0];
+        if path == Path::new("/") {
+            "Startup disk".into()
+        } else {
+            display_path(path)
+        }
+    }
+    fn live(&self) -> bool {
+        self.job.is_some() && self.data.count() == 0
+    }
+    fn totals(&self) -> [u64; scan::KINDS.len()] {
+        if self.live() {
+            self.job
+                .as_ref()
+                .unwrap()
+                .progress
+                .totals
+                .each_ref()
+                .map(|n| n.load(Relaxed))
+        } else {
+            self.data.totals
+        }
+    }
+    fn categories(&self) -> Vec<(Kind, u64)> {
+        let mut items: Vec<_> = scan::KINDS
+            .into_iter()
+            .zip(self.totals())
+            .filter(|&(_, n)| n > 0)
+            .collect();
+        items.sort_by_key(|&(k, n)| (k == Kind::Other, std::cmp::Reverse(n)));
+        items
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = col()
+            .id("nav-scroll")
+            .overflow_y_scroll()
+            .flex_1()
+            .min_h_0()
+            .px(px(10.))
+            .gap(px(2.));
+        for (i, p) in PAGES.into_iter().enumerate() {
+            let active = p == self.view.page;
+            let (name, icon) = p.title();
+            let n = match p {
+                Page::Review => self.data.suggestions.len(),
+                Page::Worktrees => self.data.worktrees.len(),
+                Page::Repos => self.data.repos.len(),
+                Page::Duplicates => self.matches.groups.len(),
+                _ => 0,
+            };
+            if i == 5 {
+                list = list.child(
+                    label("Development", 11.5, MUTED)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .ml(px(10.))
+                        .mt(px(16.))
+                        .mb(px(4.)),
+                )
+            }
+            list = list.child(
+                button(("nav", i))
+                    .justify_start()
+                    .h(px(32.))
+                    .gap(px(10.))
+                    .px(px(10.))
+                    .when(active, |d| d.bg(rgb(0x323337)))
+                    .text_color(rgb(if active { TEXT } else { SUB }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(self.icon(icon, 15., if active { GOLD } else { SUB }))
+                    .child(name)
+                    .child(div().flex_1())
+                    .when(n > 0, |d| d.child(label(count(n), 11.5, MUTED)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.go(p, cx))),
+            );
+        }
+        if self.totals().iter().any(|n| *n > 0) {
+            list = list.child(
+                label("Categories", 11.5, MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .ml(px(10.))
+                    .mt(px(16.))
+                    .mb(px(4.)),
+            );
+            for (k, n) in self.categories() {
+                let p = Page::Category(k);
+                let (name, color, _) = k.style();
+                list = list.child(
+                    button(("category", k as usize))
+                        .h(px(28.))
+                        .justify_start()
+                        .px(px(10.))
+                        .gap(px(9.))
+                        .when(p == self.view.page, |d| d.bg(rgb(0x333437)))
+                        .child(dot(color))
+                        .child(label(name, 12.5, SUB))
+                        .child(div().flex_1())
+                        .child(label(bytes(n), 11.5, MUTED))
+                        .on_click(cx.listener(move |s, _, _, cx| s.go(p, cx))),
+                );
+            }
+        }
+        col()
+            .flex_none()
+            .w(px(SIDE_W))
+            .h_full()
+            .bg(rgb(SIDE))
+            .border_r_1()
+            .border_color(rgb(LINE))
+            .child(drag().h(px(52.)).flex_none())
+            .child(list.pb(px(14.)))
+            .child(
+                col()
+                    .flex_none()
+                    .p(px(10.))
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        button("choose")
+                            .justify_start()
+                            .gap(px(9.))
+                            .text_color(rgb(SUB))
+                            .child(self.icon("folder.badge.plus", 16., SUB))
+                            .child("Choose locations…")
+                            .tooltip(tip("Select one or more disks or folders   ⌘O"))
+                            .on_click(cx.listener(|s, _, _, cx| s.choose(cx))),
+                    )
+                    .when(self.paths != [PathBuf::from("/")], |d| {
+                        d.child(
+                            button("startup")
+                                .justify_start()
+                                .gap(px(9.))
+                                .child(self.icon("internaldrive", 16., SUB))
+                                .child("Scan startup disk")
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.change_paths(vec![PathBuf::from("/")], cx)
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn titlebar(&self, side: bool, width: f32, cx: &mut Context<Self>) -> Div {
+        let small = width < 580.;
+        let scanning = self.job.is_some();
+        let source = self.source();
+        row()
+            .flex_none()
+            .h(px(52.))
+            .px(px(if small { 10. } else { 19. }))
+            .gap(px(6.))
+            .when(!side, |d| {
+                d.child(drag().w(px(70.)).flex_none()).child(
+                    button("menu")
+                        .child(self.icon("sidebar.left", 16., SUB))
+                        .tooltip(tip("Views and categories"))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.nav = !s.nav;
+                            cx.notify()
+                        })),
+                )
+            })
+            .when(!self.history.is_empty(), |d| {
+                d.child(
+                    button("back")
+                        .child(self.icon("chevron.left", 13., SUB))
+                        .tooltip(tip("Back   ⌘["))
+                        .on_click(cx.listener(|s, _, _, cx| s.back(cx))),
+                )
+            })
+            .when(!small, |d| {
+                d.child(
+                    button("source")
+                        .flex_shrink()
+                        .min_w_0()
+                        .max_w(px(width * 0.43))
+                        .child(self.icon("internaldrive", 16., SUB))
+                        .child(clip().font_weight(FontWeight::MEDIUM).child(source.clone()))
+                        .child(self.icon("chevron.down", 9., MUTED))
+                        .tooltip(tip(format!("{source} · Choose disks or folders   ⌘O")))
+                        .on_click(cx.listener(|s, _, _, cx| s.choose(cx))),
+                )
+            })
+            .child(drag().flex_1().min_w(px(5.)))
+            .child(
+                button("filter")
+                    .min_w_0()
+                    .flex_shrink()
+                    .w(px(if small { 115. } else { 172. }))
+                    .justify_start()
+                    .bg(rgb(0x202124))
+                    .border_1()
+                    .border_color(rgb(if self.searching { GOLD } else { LINE }))
+                    .child(self.icon("magnifyingglass", 13., MUTED))
+                    .child(
+                        clip()
+                            .flex_1()
+                            .text_size(px(12.))
+                            .text_color(rgb(if self.view.query.is_empty() {
+                                MUTED
+                            } else {
+                                TEXT
+                            }))
+                            .when(
+                                self.searching && self.replace && !self.view.query.is_empty(),
+                                |d| d.bg(rgb(0x614b2b)),
+                            )
+                            .child(if self.view.query.is_empty() {
+                                if self.searching {
+                                    "│".into()
+                                } else {
+                                    "Filter".into()
+                                }
+                            } else {
+                                self.view.query.clone()
+                            }),
+                    )
+                    .when(
+                        !small && !self.searching && self.view.query.is_empty(),
+                        |d| d.child(label("⌘F", 11.5, MUTED)),
+                    )
+                    .when(self.searching || !self.view.query.is_empty(), |d| {
+                        d.child(
+                            row()
+                                .id("clear")
+                                .child(self.icon("xmark.circle.fill", 13., MUTED))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.view.query.clear();
+                                    s.searching = false;
+                                    s.replace = false;
+                                    s.reorder(cx);
+                                    cx.stop_propagation()
+                                })),
+                        )
+                    })
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.searching = true;
+                        s.replace = true;
+                        cx.notify()
+                    })),
+            )
+            .child(
+                button("rescan")
+                    .tooltip(tip(if scanning { "Stop" } else { "Rescan   ⌘R" }))
+                    .child(self.icon(
+                        if scanning {
+                            "stop.circle"
+                        } else {
+                            "arrow.clockwise"
+                        },
+                        15.,
+                        if scanning { GOLD } else { SUB },
+                    ))
+                    .when(!small, |d| {
+                        d.child(label(if scanning { "Stop" } else { "Rescan" }, 12.5, SUB))
+                    })
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        if s.job.is_some() {
+                            s.stop(cx)
+                        } else {
+                            s.start(None, cx)
+                        }
+                    })),
+            )
+    }
+    fn chart(&self, width: f32, short: bool, cx: &mut Context<Self>) -> Div {
+        let items = self.categories();
+        let total: u64 = items.iter().map(|(_, n)| n).sum();
+        let small = width < 590.;
+        let capacity = self.data.capacity;
+        let mut graph = row()
+            .h(px(if short { 30. } else { 60. }))
+            .gap(px(2.))
+            .overflow_hidden();
+        let mut key = row().gap(px(12.));
+        for (i, &(k, n)) in items.iter().enumerate() {
+            let (name, color, _) = k.style();
+            let ratio = n as f32 / total as f32;
+            if ratio > 0.004 {
+                graph = graph.child(
+                    div()
+                        .id(("segment", i))
+                        .h_full()
+                        .w(relative(ratio))
+                        .min_w_0()
+                        .cursor_pointer()
+                        .opacity(if matches!(self.view.page,Page::Category(j) if j!=k) {
+                            0.35
+                        } else {
+                            0.96
+                        })
+                        .hover(|d| d.opacity(1.))
+                        .child(art::spectrum(color, true))
+                        .tooltip(tip(format!(
+                            "{name}   {}   ·   {:.1}%",
+                            bytes(n),
+                            ratio * 100.
+                        )))
+                        .on_click(cx.listener(move |s, _, _, cx| s.go(Page::Category(k), cx))),
+                );
+            }
+            if i < (if small {
+                2
+            } else if width < 805. {
+                3
+            } else {
+                4
+            }) {
+                key = key.child(
+                    button(("key", i))
+                        .px(px(3.))
+                        .h(px(23.))
+                        .child(dot(color))
+                        .child(label(name, 12., SUB))
+                        .child(label(bytes(n), 12., TEXT).font_weight(FontWeight::MEDIUM))
+                        .on_click(cx.listener(move |s, _, _, cx| s.go(Page::Category(k), cx))),
+                );
+            }
+        }
+        if items.is_empty() {
+            graph = graph.child(art::spectrum(MUTED, false))
+        }
+        let size = bytes(total);
+        col()
+            .flex_none()
+            .px(px(if small { 16. } else { 26. }))
+            .pt(px(6.))
+            .pb(px(if short { 12. } else { 20. }))
+            .gap(px(8.))
+            .child(
+                row()
+                    .gap(px(8.))
+                    .child(
+                        label(size.clone(), if short || small { 24. } else { 32. }, TEXT)
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(
+                        label(if self.live() { "found" } else { "indexed" }, 13., SUB).pt(px(6.)),
+                    )
+                    .child(div().flex_1())
+                    .when_some(capacity, |d, (cap, free)| {
+                        d.child(label(
+                            if small {
+                                format!("{} free", bytes(free))
+                            } else {
+                                format!("{} free of {}", bytes(free), bytes(cap))
+                            },
+                            12.5,
+                            SUB,
+                        ))
+                    })
+                    .child(readout(Some(format!(
+                        "{size} indexed. Sizes include shared blocks."
+                    )))),
+            )
+            .child(graph)
+            .when(!short, |d| d.child(key))
+    }
+
+    fn heading(&self, small: bool, cx: &mut Context<Self>) -> Div {
+        let page = self.view.page;
+        let mut name = page.title().0.to_string();
+        let mut detail = String::new();
+        match page {
+            Page::Overview => name = "Largest locations".into(),
+            Page::Folder(i) => {
+                let path = self.data.path(i);
+                name = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                detail = format!(
+                    "{}   ·   {}",
+                    bytes(self.data[i].bytes),
+                    display_path(&path)
+                );
+            }
+            Page::Browse => detail = self.source(),
+            Page::Review => {
+                let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
+                detail = format!(
+                    "{} to review in Finder. Shared blocks can reduce savings.",
+                    bytes(total)
+                )
+            }
+            Page::Worktrees => {
+                let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
+                detail = format!(
+                    "{} across linked checkouts. Check for uncommitted work first.",
+                    bytes(total)
+                )
+            }
+            Page::Repos => {
+                detail = "Local Git projects, including their dependencies and build output.".into()
+            }
+            Page::Large => {
+                detail =
+                    "Files using at least 10 MB on disk. Shared blocks may remain after removal."
+                        .into()
+            }
+            Page::Duplicates => {
+                detail = if self.matches.min > 0 {
+                    format!(
+                        "SHA-256 matches · {} skipped · Data only, metadata can differ",
+                        count(self.matches.failed as usize)
+                    )
+                } else {
+                    "Same size, then same prefix, then a full SHA-256 check of file contents."
+                        .into()
+                }
+            }
+            Page::Matches(_) => {
+                detail =
+                    "Matching file contents. Compare paths and metadata before removing a copy."
+                        .into()
+            }
+            Page::Skipped => {
+                detail = format!(
+                    "{} folders inaccessible · {} entries unreadable",
+                    count(self.data.errors.len()),
+                    count(self.data.missed as usize)
+                )
+            }
+            Page::Category(k) => {
+                detail = format!("{} on disk", bytes(self.data.totals[k as usize]))
+            }
+        }
+        let mut h=col().flex_none().mx(px(if small{16.}else{26.})).gap(px(6.)).pb(px(13.))
+            .child(row().gap(px(9.))
+                .child(clip().text_size(px(if page==Page::Overview{16.}else{20.})).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                .child(label(count(self.rows.len()),12.,MUTED).flex_none())
+                .child(div().flex_1())
+                .when(page==Page::Skipped,|d|d.child(button("privacy").child(label("Privacy settings",12.,GOLD))
+                    .on_click(|_,_,cx|cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))))
+                .when(page==Page::Overview,|d|d.child(button("review").child(self.icon("sparkles",13.,GOLD)).child(label("Review cleanup",12.,GOLD))
+                    .on_click(cx.listener(|s,_,_,cx|s.go(Page::Review,cx)))))
+                .child(readout(Some(format!("{name}. {detail}")))))
+            .when(!detail.is_empty(),|d|d.child(label(detail,12.5,SUB).whitespace_normal().line_height(px(17.)).line_clamp(2).text_ellipsis()));
+        if page == Page::Duplicates && self.job.is_none() && self.data.files > 0 {
+            let mut controls = row().gap(px(6.));
+            for (min, title) in [
+                (10_000_000, "10 MB+"),
+                (1_000_000, "1 MB+"),
+                (1, "All sizes"),
+            ] {
+                controls = controls.child(
+                    button(("hash", min as usize))
+                        .bg(rgb(if self.matches.min == min {
+                            0x493723
+                        } else {
+                            LINE
+                        }))
+                        .child(label(
+                            title,
+                            12.,
+                            if self.matches.min == min { GOLD } else { TEXT },
+                        ))
+                        .tooltip(tip("Check file contents for matches"))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if s.job.is_none() {
+                                s.start(Some(min), cx)
+                            }
+                        })),
+                );
+            }
+            h = h.child(controls);
+        }
+        h
+    }
+
+    fn columns(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let mut r = row()
+            .h(px(29.))
+            .flex_none()
+            .px(px(if width < 590. { 16. } else { 26. }))
+            .bg(rgb(0x1b1c1f))
+            .border_y_1()
+            .border_color(rgb(LINE));
+        for (sort, name, w) in [
+            (Sort::Name, "Name", 0.),
+            (Sort::Last, "Last used", 106.),
+            (Sort::Size, "Size", 110.),
+        ] {
+            if sort == Sort::Last && width < 535. {
+                continue;
+            }
+            let active = self.view.sort == sort;
+            let asc = self.view.reverse == (sort == Sort::Size);
+            r=r.child(row().id(("sort",sort as usize)).h_full().gap(px(5.)).cursor_pointer()
+                .when(w==0.,|d|d.flex_1()).when(w>0.,|d|d.flex_none().w(px(w)).justify_end())
+                .text_size(px(11.5)).text_color(rgb(if active{TEXT}else{MUTED})).hover(|d|d.text_color(rgb(TEXT)))
+                .child(name)
+                .when(active,|d|d.child(self.icon(if asc{"chevron.up"}else{"chevron.down"},9.,SUB)))
+                .tooltip(tip(match sort{Sort::Last=>"Newest recorded file access or modification, including contents. Access times may be approximate.",Sort::Size=>"Allocated bytes, including shared blocks. Match groups show the size of one file.",Sort::Name=>"Sort by name"}))
+                .on_click(cx.listener(move|s,_,_,cx|{s.view.reverse=s.view.sort==sort&&!s.view.reverse;s.view.sort=sort;s.reorder(cx)})));
+        }
+        r
+    }
+
+    // The first flex measurement in a virtual row can be zero. Fit to the final column width.
+    fn fitted(
+        &self,
+        text: impl Into<SharedString>,
+        width: f32,
+        size: f32,
+        color: u32,
+        cx: &App,
+    ) -> Div {
+        let mut wrapper = cx.text_system().line_wrapper(self.font.clone(), px(size));
+        let text = wrapper.truncate_line(text.into(), px(width - 4.), "…", &mut vec![]);
+        label(text, size, color)
+            .w(px(width))
+            .whitespace_nowrap()
+            .overflow_hidden()
+    }
+    fn item(&self, pos: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let id = self.rows[pos];
+        let page = self.view.page;
+        let path = self.path(id);
+        let full = display_path(&path);
+        let mut name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "System volume".into());
+        if path == Path::new(scan::DATA) {
+            name = "Data volume".into()
+        }
+        let mut note = full.clone();
+        let mut size = String::new();
+        let mut last = String::new();
+        let mut reason = None;
+        let mut share = 0.;
+        let (mut symbol, mut color) = ("lock.fill", GOLD);
+        let skipped = page == Page::Skipped;
+        let mut open = false;
+        if skipped {
+            note = format!("{}   ·   {}", self.data.errors[id as usize].1, full);
+        } else {
+            let n = &self.data[id];
+            let k = n.kind;
+            let (cat, tint, icon) = k.style();
+            color = tint;
+            symbol = icon;
+            open = n.dir() || page == Page::Duplicates;
+            if n.dir() && k == Kind::Other {
+                symbol = "folder.fill";
+                color = 0x85bafa
+            }
+            if self.data.worktrees.contains(&id) {
+                symbol = Page::Worktrees.title().1;
+                color = GREEN;
+                let repo = path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                name = format!("{repo}   /   {name}");
+            } else if self.data.repos.contains(&id) {
+                symbol = Page::Repos.title().1;
+                color = 0xc1a4ff;
+            } else if n.dir()
+                && self.data.suggestions.contains_key(&id)
+                && let Some(parent) = path.parent().and_then(|p| p.file_name())
+            {
+                name = format!("{}   /   {name}", parent.to_string_lossy());
+            }
+            if matches!(page, Page::Worktrees | Page::Repos | Page::Overview)
+                && let Some(usage) = self.data.project_usage.get(&id)
+            {
+                let parts = usage
+                    .iter()
+                    .map(|(k, n)| format!("{} {}", k.style().0, bytes(*n)))
+                    .collect::<Vec<_>>();
+                if !parts.is_empty() {
+                    note = format!("{}   ·   {full}", parts.join("   ·   "));
+                }
+            }
+            if let Some(&shared) = self.data.shared.get(&id)
+                && shared >= 100_000_000
+            {
+                note = format!("≥ {} shared   ·   {note}", bytes(shared));
+            }
+            if page == Page::Review {
+                reason = self.data.suggestions.get(&id).copied()
+            }
+            if page == Page::Duplicates {
+                let group = &self.matches.groups[&id];
+                let shared = group
+                    .iter()
+                    .filter(|i| self.data.exclusive.get(i) == Some(&0))
+                    .count();
+                note = format!(
+                    "{} copies   ·   {}",
+                    group.len(),
+                    if shared == group.len() {
+                        "No exclusive blocks".into()
+                    } else if shared > 0 {
+                        format!("{shared} with no exclusive blocks")
+                    } else {
+                        "Compare locations".into()
+                    }
+                );
+                size = bytes(n.size);
+            } else {
+                size = bytes(n.bytes);
+                if n.ty == scan::Type::Shared {
+                    note = "Hard link · counted at another location".into()
+                } else if n.ty == scan::Type::Offline {
+                    note = "Cloud only · skipped".into()
+                } else if let Some(&private) = self.data.exclusive.get(&id)
+                    && private < n.bytes
+                {
+                    note = format!("{} exclusive   ·   {}", bytes(private), full);
+                } else if matches!(page, Page::Folder(_)) && !self.data.shared.contains_key(&id) {
+                    note = if n.dir() {
+                        format!(
+                            "{} {}   ·   {}",
+                            count(n.children.len()),
+                            if n.children.len() == 1 {
+                                "item"
+                            } else {
+                                "items"
+                            },
+                            if k == Kind::Other { "Folder" } else { cat }
+                        )
+                    } else {
+                        cat.into()
+                    };
+                }
+            }
+            last = age(n.last);
+            let max = self.rows.first().map(|&i| self.data[i].bytes).unwrap_or(0);
+            if self.view.sort == Sort::Size
+                && !self.view.reverse
+                && page != Page::Duplicates
+                && max > 0
+            {
+                share = (n.bytes as f32 / max as f32).min(1.)
+            }
+        }
+        let available = width - if width < 590. { 32. } else { 52. };
+        let label_width = available
+            - 31.
+            - if skipped {
+                0.
+            } else if width < 535. {
+                122.
+            } else {
+                240.
+            };
+        let h = if page == Page::Review { 74. } else { 56. };
+        let selected = self.view.selected == Some(pos);
+        let a11y = format!("{name}. {note}. {size}. {last}. {}", reason.unwrap_or(""));
+        let tooltip = if let Some(reason) = reason {
+            format!("{full}\n{reason}")
+        } else {
+            if width < 535. && !last.is_empty() {
+                format!("{full} · {last}")
+            } else {
+                full.clone()
+            }
+        };
+        row()
+            .relative()
+            .id(("row", pos))
+            .h(px(h))
+            .w_full()
+            .px(px(if width < 590. { 16. } else { 26. }))
+            .border_b_1()
+            .border_color(rgb(0x232427))
+            .when(selected, |d| d.bg(rgb(0x303338)))
+            .when(!selected, |d| d.hover(|d| d.bg(rgb(0x202125))))
+            .gap(px(12.))
+            .child(self.icon(symbol, 19., color))
+            .child(
+                col()
+                    .flex_none()
+                    .w(px(label_width))
+                    .gap(px(2.))
+                    .child(
+                        self.fitted(name, label_width, 13.5, TEXT, cx)
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .child(self.fitted(note, label_width, 11.5, MUTED, cx))
+                    .when_some(reason, |d, t| {
+                        d.child(self.fitted(t, label_width, 11.5, 0xecc28e, cx))
+                    }),
+            )
+            .when(!skipped, |d| {
+                d.when(width >= 535., |d| {
+                    d.child(label(last, 12., SUB).text_right().w(px(106.)).flex_none())
+                })
+                .child(
+                    col()
+                        .flex_none()
+                        .w(px(110.))
+                        .items_end()
+                        .gap(px(4.))
+                        .child(label(size, 13., TEXT).font_weight(FontWeight::MEDIUM))
+                        .when(share > 0., |d| {
+                            d.child(
+                                div()
+                                    .w(px(77.))
+                                    .h(px(3.))
+                                    .rounded(px(1.))
+                                    .bg(rgb(LINE))
+                                    .child(
+                                        div()
+                                            .w(relative(share))
+                                            .min_w(px(1.))
+                                            .h_full()
+                                            .bg(rgb(color))
+                                            .rounded(px(1.)),
+                                    ),
+                            )
+                        }),
+                )
+            })
+            .child(readout(Some(a11y)))
+            .tooltip(tip(tooltip))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    s.menu = Some((e.position, id));
+                    s.view.selected = Some(pos);
+                    cx.notify()
+                }),
+            )
+            .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                s.searching = false;
+                s.replace = false;
+                s.view.selected = Some(pos);
+                if e.modifiers().platform {
+                    cx.reveal_path(&s.path(id))
+                } else if e.click_count() == 2 || page == Page::Duplicates && open {
+                    s.enter(id, cx)
+                }
+                cx.notify()
+            }))
+    }
+    fn context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let (point, id) = self.menu?;
+        let mut panel = col()
+            .occlude()
+            .w(px(190.))
+            .p(px(5.))
+            .rounded(px(8.))
+            .shadow_lg()
+            .bg(rgb(0x292a2e))
+            .border_1()
+            .border_color(rgb(0x44454a))
+            .on_mouse_down_out(cx.listener(|s, e: &MouseDownEvent, _, cx| {
+                s.menu = None;
+                if e.button != MouseButton::Right {
+                    cx.stop_propagation()
+                }
+                cx.notify()
+            }));
+        let group = self.view.page == Page::Duplicates;
+        let dir = self.view.page != Page::Skipped && self.data[id].dir();
+        for (i, (text, icon)) in [
+            (
+                if group {
+                    "Compare copies"
+                } else {
+                    "Explore folder"
+                },
+                "folder",
+            ),
+            ("Show in Finder", "magnifyingglass"),
+            ("Copy path", "doc.on.doc"),
+            ("Scan this folder", "arrow.clockwise"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 0 && !group && !dir || i == 3 && !dir {
+                continue;
+            }
+            panel = panel.child(
+                button(("menu", i))
+                    .justify_start()
+                    .gap(px(10.))
+                    .child(self.icon(icon, 14., SUB))
+                    .child(text)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.menu = None;
+                        cx.stop_propagation();
+                        match i {
+                            0 => s.enter(id, cx),
+                            1 => cx.reveal_path(&s.path(id)),
+                            2 => s.copy(id, cx),
+                            _ => s.change_paths(vec![s.path(id)], cx),
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        Some(
+            anchored()
+                .position(point)
+                .snap_to_window_with_margin(px(6.))
+                .child(panel),
+        )
+    }
+
+    fn loading(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let small = width < 590.;
+        let job = self.job.as_ref().unwrap();
+        let mut d = col()
+            .flex_1()
+            .overflow_hidden()
+            .px(px(if small { 16. } else { 26. }))
+            .gap(px(8.))
+            .child(
+                label(
+                    if job.hash {
+                        "Checking file contents…"
+                    } else {
+                        "Largest files so far"
+                    },
+                    15.,
+                    TEXT,
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            );
+        let leaders = job.progress.leaders.lock().unwrap();
+        if leaders.is_empty() {
+            return d.child(label("Reading directories…", 12.5, MUTED));
+        }
+        let label_width = width - if small { 32. } else { 52. } - 36. - 80.;
+        for (i, (n, path)) in leaders.iter().enumerate() {
+            let p = path.clone();
+            d = d.child(
+                row()
+                    .id(("live", i))
+                    .flex_none()
+                    .h(px(46.))
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(self.icon("doc.fill", 16., MUTED))
+                    .child(
+                        col()
+                            .flex_none()
+                            .w(px(label_width))
+                            .child(
+                                self.fitted(
+                                    path.file_name()
+                                        .unwrap_or_default()
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                    label_width,
+                                    13.,
+                                    TEXT,
+                                    cx,
+                                ),
+                            )
+                            .child(self.fitted(display_path(path), label_width, 11.5, MUTED, cx)),
+                    )
+                    .child(div().text_right().w(px(80.)).child(bytes(*n)))
+                    .tooltip(tip(display_path(path)))
+                    .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                        if e.click_count() == 2 {
+                            cx.reveal_path(&p)
+                        }
+                    })),
+            );
+        }
+        d
+    }
+
+    fn empty(&self, cx: &mut Context<Self>) -> Div {
+        let text = if self.filter_task.is_some() {
+            "Filtering…"
+        } else if !self.view.query.is_empty() {
+            "No matches in this view"
+        } else if let Some(j) = &self.job {
+            if j.hash {
+                "Checking matching file contents…"
+            } else {
+                "Scanning locations…"
+            }
+        } else if self.data.count() == 0 || self.data.files == 0 && !self.data.errors.is_empty() {
+            "No readable files here"
+        } else {
+            match self.view.page {
+                Page::Review => "No generated folders to review",
+                Page::Duplicates if self.matches.min == 0 => {
+                    "Select a minimum size to check for duplicates"
+                }
+                Page::Duplicates => "No matching file contents at this size",
+                Page::Worktrees => "No linked worktrees found",
+                Page::Repos => "No repositories found",
+                Page::Large => "No files using 10 MB or more",
+                Page::Skipped => "No folders skipped",
+                _ => "No files in this view",
+            }
+        };
+        col()
+            .flex_1()
+            .justify_center()
+            .items_center()
+            .gap(px(13.))
+            .text_color(rgb(SUB))
+            .child(self.icon("tray", 28., MUTED))
+            .child(text)
+            .when(!self.view.query.is_empty(), |d| {
+                d.child(
+                    button("reset")
+                        .child(label("Clear filter", 13., GOLD))
+                        .on_click(cx.listener(|s, _, _, cx| {
+                            s.view.query.clear();
+                            s.reorder(cx)
+                        })),
+                )
+            })
+            .when(self.data.files == 0 && self.job.is_none(), |d| {
+                d.child(
+                    button("pick")
+                        .child(label("Choose locations…", 13., GOLD))
+                        .on_click(cx.listener(|s, _, _, cx| s.choose(cx))),
+                )
+            })
+    }
+
+    fn footer(&self, small: bool, cx: &mut Context<Self>) -> Div {
+        let skipped = self.data.errors.len() + self.data.missed as usize;
+        let message = if let Some(j) = &self.job {
+            let count = count(j.progress.count.load(Relaxed) as usize);
+            let secs = j.start.elapsed().as_secs_f32();
+            if j.hash {
+                format!("Checked {count} files   ·   {secs:.1}s")
+            } else {
+                format!("Scanning   ·   {count} items   ·   {secs:.1}s")
+            }
+        } else if let Some(s) = &self.notice {
+            s.clone()
+        } else {
+            format!(
+                "{} files   ·   {:.1}s",
+                count(self.data.files),
+                self.data.elapsed.as_secs_f32()
+            )
+        };
+        row()
+            .flex_none()
+            .h(px(36.))
+            .px(px(16.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(SIDE))
+            .child(dot(if self.job.is_some() || self.notice.is_some() {
+                GOLD
+            } else {
+                GREEN
+            }))
+            .child(
+                clip()
+                    .text_color(rgb(SUB))
+                    .text_size(px(11.5))
+                    .child(message.clone()),
+            )
+            .child(div().flex_1())
+            .when(!small, |d| {
+                d.child(label("Allocated sizes include shared blocks", 11.5, MUTED))
+            })
+            .when(skipped > 0, |d| {
+                d.child(
+                    button("skipped")
+                        .child(self.icon("lock", 12., GOLD))
+                        .child(label(format!("{} skipped", count(skipped)), 11.5, GOLD))
+                        .on_click(cx.listener(|s, _, _, cx| s.go(Page::Skipped, cx))),
+                )
+            })
+            .child(readout(Some(format!("{message}. {skipped} skipped."))))
+    }
+}
+
+impl Render for Strata {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let total = f32::from(w.viewport_size().width);
+        let side = total >= 850.;
+        let width = if side { total - SIDE_W } else { total };
+        let small = width < 590.;
+        let short = w.viewport_size().height < px(570.);
+        let show_live = self.live() && self.view.page == Page::Overview;
+        let overview = self.view.page == Page::Overview;
+        let mut body = col()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(self.titlebar(side, width, cx))
+            .when(overview, |d| d.child(self.chart(width, short, cx)));
+        if show_live {
+            body = body.child(self.loading(width, cx));
+        } else {
+            body = body.child(self.heading(small, cx));
+            if self.rows.is_empty() {
+                body = body.child(self.empty(cx))
+            } else {
+                if self.view.page != Page::Skipped {
+                    body = body.child(self.columns(width, cx))
+                }
+                let list = uniform_list(
+                    "items",
+                    self.rows.len(),
+                    cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                        range.map(|i| s.item(i, width, cx)).collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(self.view.scroll.clone())
+                .min_h_0()
+                .flex_1();
+                if unsafe { art::reduce_motion() } {
+                    body = body.child(list)
+                } else {
+                    body = body.child(list.with_animation(
+                        ("view", self.history.len()),
+                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
+                        |l, t| l.opacity(0.55 + t * 0.45),
+                    ))
+                }
+            }
+        }
+        row()
+            .relative()
+            .size_full()
+            .font(self.font.clone())
+            .text_color(rgb(TEXT))
+            .text_size(px(13.))
+            .bg(rgb(BG))
+            .whitespace_nowrap()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|s, _: &Choose, _, cx| s.choose(cx)))
+            .on_action(cx.listener(|s, _: &Rescan, _, cx| s.start(None, cx)))
+            .on_action(|_: &Minimize, w, _| w.minimize_window())
+            .when(side, |d| d.child(self.sidebar(cx)))
+            .child(body.child(self.footer(width < 660., cx)))
+            .when(self.nav && !side, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(rgba(0x00000055))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| {
+                                s.nav = false;
+                                cx.notify()
+                            }),
+                        ),
+                )
+                .child(
+                    self.sidebar(cx)
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .occlude()
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                            s.nav = false;
+                            cx.notify()
+                        })),
+                )
+            })
+            .children(self.context_menu(cx))
+            .child(readout(None))
+    }
+}
