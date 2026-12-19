@@ -8,7 +8,7 @@ const SUB: u32 = 0xb5b7bf;
 const MUTED: u32 = 0x93959e;
 const GOLD: u32 = 0xffb65a;
 const GREEN: u32 = 0x71dfb4;
-const SIDE_W: f32 = 205.;
+const SIDE_W: f32 = 212.;
 pub const PAGES: [Page; 7] = [
     Page::Overview,
     Page::Browse,
@@ -215,15 +215,29 @@ impl Strata {
             .min_h_0()
             .px(px(10.))
             .gap(px(2.));
+        let live = self
+            .job
+            .as_ref()
+            .filter(|_| self.live())
+            .map(|j| j.progress.folders.lock().unwrap());
         for (i, p) in PAGES.into_iter().enumerate() {
             let active = p == self.view.page;
             let (name, icon) = p.title();
-            let n = match p {
-                Page::Review => self.data.suggestions.len(),
-                Page::Worktrees => self.data.worktrees.len(),
-                Page::Repos => self.data.repos.len(),
-                Page::Duplicates => self.matches.groups.len(),
-                _ => 0,
+            let n = if let Some(live) = &live {
+                match p {
+                    Page::Review => live.cleanup.len(),
+                    Page::Worktrees => live.worktrees.len(),
+                    Page::Repos => live.repos.len(),
+                    _ => 0,
+                }
+            } else {
+                match p {
+                    Page::Review => self.data.suggestions.len(),
+                    Page::Worktrees => self.data.worktrees.len(),
+                    Page::Repos => self.data.repos.len(),
+                    Page::Duplicates => self.matches.groups.len(),
+                    _ => 0,
+                }
             };
             if i == 5 {
                 list = list.child(
@@ -250,6 +264,7 @@ impl Strata {
                     .on_click(cx.listener(move |s, _, _, cx| s.go(p, cx))),
             );
         }
+        drop(live);
         if self.totals().iter().any(|n| *n > 0) {
             list = list.child(
                 label("Categories", 11.5, MUTED)
@@ -351,7 +366,11 @@ impl Strata {
                         .min_w_0()
                         .max_w(px(width * 0.43))
                         .child(self.icon("internaldrive", 16., SUB))
-                        .child(clip().font_weight(FontWeight::MEDIUM).child(source.clone()))
+                        .child(
+                            clip()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(source.clone()),
+                        )
                         .child(self.icon("chevron.down", 9., MUTED))
                         .tooltip(tip(format!("{source} · Choose disks or folders   ⌘O")))
                         .on_click(cx.listener(|s, _, _, cx| s.choose(cx))),
@@ -439,16 +458,16 @@ impl Strata {
                     })),
             )
     }
-    fn chart(&self, width: f32, short: bool, cx: &mut Context<Self>) -> Div {
+    fn chart(&self, width: f32, show_key: bool, cx: &mut Context<Self>) -> Div {
         let items = self.categories();
         let total: u64 = items.iter().map(|(_, n)| n).sum();
         let small = width < 590.;
         let capacity = self.data.capacity;
         let mut graph = row()
-            .h(px(if short { 30. } else { 60. }))
+            .h(px(if small { 20. } else { 30. }))
             .gap(px(2.))
             .overflow_hidden();
-        let mut key = row().gap(px(12.));
+        let mut key = row().gap(px(10.));
         for (i, &(k, n)) in items.iter().enumerate() {
             let (name, color, _) = k.style();
             let ratio = n as f32 / total as f32;
@@ -475,13 +494,15 @@ impl Strata {
                         .on_click(cx.listener(move |s, _, _, cx| s.go(Page::Category(k), cx))),
                 );
             }
-            if i < (if small {
-                2
-            } else if width < 805. {
-                3
-            } else {
-                4
-            }) {
+            if show_key
+                && i < (if small {
+                    2
+                } else if width < 805. {
+                    3
+                } else {
+                    4
+                })
+            {
                 key = key.child(
                     button(("key", i))
                         .px(px(3.))
@@ -501,17 +522,26 @@ impl Strata {
             .flex_none()
             .px(px(if small { 16. } else { 26. }))
             .pt(px(6.))
-            .pb(px(if short { 12. } else { 20. }))
+            .pb(px(if show_key { 12. } else { 18. }))
             .gap(px(8.))
             .child(
                 row()
                     .gap(px(8.))
                     .child(
-                        label(size.clone(), if short || small { 24. } else { 32. }, TEXT)
+                        label(size.clone(), if small { 24. } else { 29. }, TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        label(if self.live() { "found" } else { "indexed" }, 13., SUB).pt(px(6.)),
+                        label(
+                            if self.live() || self.data.stalled > 0 {
+                                "found"
+                            } else {
+                                "in files"
+                            },
+                            13.,
+                            SUB,
+                        )
+                        .pt(px(6.)),
                     )
                     .child(div().flex_1())
                     .when_some(capacity, |d, (cap, free)| {
@@ -525,20 +555,36 @@ impl Strata {
                             SUB,
                         ))
                     })
+                    .when(
+                        !self.data.suggestions.is_empty() && (!small || capacity.is_none()),
+                        |d| {
+                            d.child(
+                                button("review")
+                                    .ml(px(6.))
+                                    .bg(rgb(0x352b21))
+                                    .child(self.icon("sparkles", 13., GOLD))
+                                    .child(
+                                        label("Review cleanup", 12., GOLD)
+                                            .font_weight(FontWeight::MEDIUM),
+                                    )
+                                    .on_click(cx.listener(|s, _, _, cx| s.go(Page::Review, cx))),
+                            )
+                        },
+                    )
                     .child(readout(Some(format!(
                         "{size} indexed. Sizes include shared blocks."
                     )))),
             )
             .child(graph)
-            .when(!short, |d| d.child(key))
+            .when(show_key, |d| d.child(key))
     }
 
     fn heading(&self, small: bool, cx: &mut Context<Self>) -> Div {
         let page = self.view.page;
         let mut name = page.title().0.to_string();
-        let mut detail = String::new();
+        let detail: String;
         match page {
-            Page::Overview => name = "Largest locations".into(),
+            Page::Overview => return div(),
             Page::Folder(i) => {
                 let path = self.data.path(i);
                 name = path
@@ -556,45 +602,37 @@ impl Strata {
             Page::Review => {
                 let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
                 detail = format!(
-                    "{} to review in Finder. Shared blocks can reduce savings.",
+                    "{} to review. Shared files may free less space.",
                     bytes(total)
                 )
             }
             Page::Worktrees => {
                 let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
                 detail = format!(
-                    "{} across linked checkouts. Check for uncommitted work first.",
+                    "{} in linked checkouts. Check for uncommitted work first.",
                     bytes(total)
                 )
             }
-            Page::Repos => {
-                detail = "Local Git projects, including their dependencies and build output.".into()
-            }
-            Page::Large => {
-                detail =
-                    "Files using at least 10 MB on disk. Shared blocks may remain after removal."
-                        .into()
-            }
+            Page::Repos => detail = "Includes dependencies and build output.".into(),
+            Page::Large => detail = "Files using at least 10 MB on disk.".into(),
             Page::Duplicates => {
                 detail = if self.matches.min > 0 {
                     format!(
-                        "SHA-256 matches · {} skipped · Data only, metadata can differ",
+                        "Identical contents verified by SHA-256   ·   {} skipped",
                         count(self.matches.failed as usize)
                     )
                 } else {
-                    "Same size, then same prefix, then a full SHA-256 check of file contents."
-                        .into()
+                    "Choose a minimum size to compare file contents with SHA-256.".into()
                 }
             }
             Page::Matches(_) => {
-                detail =
-                    "Matching file contents. Compare paths and metadata before removing a copy."
-                        .into()
+                detail = "Check the locations and metadata before removing a copy.".into()
             }
             Page::Skipped => {
                 detail = format!(
-                    "{} folders inaccessible · {} entries unreadable",
-                    count(self.data.errors.len()),
+                    "{} stalled   ·   {} inaccessible   ·   {} unreadable entries",
+                    count(self.data.stalled),
+                    count(self.data.errors.len() - self.data.stalled),
                     count(self.data.missed as usize)
                 )
             }
@@ -602,17 +640,27 @@ impl Strata {
                 detail = format!("{} on disk", bytes(self.data.totals[k as usize]))
             }
         }
-        let mut h=col().flex_none().mx(px(if small{16.}else{26.})).gap(px(6.)).pb(px(13.))
-            .child(row().gap(px(9.))
-                .child(clip().text_size(px(if page==Page::Overview{16.}else{20.})).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
-                .child(label(count(self.rows.len()),12.,MUTED).flex_none())
-                .child(div().flex_1())
-                .when(page==Page::Skipped,|d|d.child(button("privacy").child(label("Privacy settings",12.,GOLD))
-                    .on_click(|_,_,cx|cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))))
-                .when(page==Page::Overview,|d|d.child(button("review").child(self.icon("sparkles",13.,GOLD)).child(label("Review cleanup",12.,GOLD))
-                    .on_click(cx.listener(|s,_,_,cx|s.go(Page::Review,cx)))))
-                .child(readout(Some(format!("{name}. {detail}")))))
-            .when(!detail.is_empty(),|d|d.child(label(detail,12.5,SUB).whitespace_normal().line_height(px(17.)).line_clamp(2).text_ellipsis()));
+        let title = row().gap(px(8.))
+            .child(clip().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+            .child(label(count(self.rows.len()),12.,MUTED).flex_none())
+            .child(div().flex_1())
+            .when(page == Page::Skipped, |d| d.child(button("privacy")
+                .child(label("Privacy settings",12.,GOLD))
+                .on_click(|_,_,cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))))
+            .child(readout(Some(format!("{name}. {detail}"))));
+        let mut h = col()
+            .flex_none()
+            .mx(px(if small { 16. } else { 26. }))
+            .gap(px(5.))
+            .pb(px(14.))
+            .child(title)
+            .child(
+                label(detail, 12.5, SUB)
+                    .whitespace_normal()
+                    .line_height(px(17.))
+                    .line_clamp(2)
+                    .text_ellipsis(),
+            );
         if page == Page::Duplicates && self.job.is_none() && self.data.files > 0 {
             let mut controls = row().gap(px(6.));
             for (min, title) in [
@@ -646,30 +694,58 @@ impl Strata {
     }
 
     fn columns(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let overview = self.view.page == Page::Overview;
         let mut r = row()
-            .h(px(29.))
+            .h(px(if overview { 36. } else { 30. }))
             .flex_none()
             .px(px(if width < 590. { 16. } else { 26. }))
-            .bg(rgb(0x1b1c1f))
-            .border_y_1()
+            .border_b_1()
             .border_color(rgb(LINE));
         for (sort, name, w) in [
-            (Sort::Name, "Name", 0.),
+            (Sort::Name, if overview { "Locations" } else { "Name" }, 0.),
             (Sort::Last, "Last used", 106.),
-            (Sort::Size, "Size", 110.),
+            (Sort::Size, "Size", 122.),
         ] {
             if sort == Sort::Last && width < 535. {
                 continue;
             }
             let active = self.view.sort == sort;
             let asc = self.view.reverse == (sort == Sort::Size);
-            r=r.child(row().id(("sort",sort as usize)).h_full().gap(px(5.)).cursor_pointer()
-                .when(w==0.,|d|d.flex_1()).when(w>0.,|d|d.flex_none().w(px(w)).justify_end())
-                .text_size(px(11.5)).text_color(rgb(if active{TEXT}else{MUTED})).hover(|d|d.text_color(rgb(TEXT)))
+            let help = match sort {
+                Sort::Last => {
+                    "Most recent access or modification, including contents. Access times may be approximate."
+                }
+                Sort::Size => {
+                    "Allocated space includes shared blocks. Duplicate groups show the size of one file."
+                }
+                Sort::Name => "Sort by name",
+            };
+            let header = row()
+                .id(("sort", sort as usize))
+                .h_full()
+                .gap(px(5.))
+                .cursor_pointer()
+                .when(w == 0., |d| d.flex_1())
+                .when(w > 0., |d| d.flex_none().w(px(w)).justify_end())
+                .text_size(px(12.))
+                .text_color(rgb(if active { TEXT } else { MUTED }))
+                .hover(|d| d.text_color(rgb(TEXT)))
+                .when(sort == Sort::Name && overview, |d| {
+                    d.text_size(px(15.))
+                        .text_color(rgb(TEXT))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
                 .child(name)
-                .when(active,|d|d.child(self.icon(if asc{"chevron.up"}else{"chevron.down"},9.,SUB)))
-                .tooltip(tip(match sort{Sort::Last=>"Newest recorded file access or modification, including contents. Access times may be approximate.",Sort::Size=>"Allocated bytes, including shared blocks. Match groups show the size of one file.",Sort::Name=>"Sort by name"}))
-                .on_click(cx.listener(move|s,_,_,cx|{s.view.reverse=s.view.sort==sort&&!s.view.reverse;s.view.sort=sort;s.reorder(cx)})));
+                .when(active, |d| {
+                    d.child(self.icon(if asc { "chevron.up" } else { "chevron.down" }, 9., SUB))
+                })
+                .tooltip(tip(help))
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    s.view.reverse = s.view.sort == sort && !s.view.reverse;
+                    s.view.sort = sort;
+                    s.reorder(cx)
+                }));
+            r = r.child(header)
         }
         r
     }
@@ -702,7 +778,11 @@ impl Strata {
         if path == Path::new(scan::DATA) {
             name = "Data volume".into()
         }
-        let mut note = full.clone();
+        let mut note = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(display_path)
+            .unwrap_or_else(|| full.clone());
         let mut size = String::new();
         let mut last = String::new();
         let mut reason = None;
@@ -731,6 +811,13 @@ impl Strata {
                     .and_then(|p| p.file_name())
                     .unwrap_or_default()
                     .to_string_lossy();
+                // Keep long generated suffixes out of the title. Hover and Copy Path retain the full name.
+                if let Some((base, suffix)) = name.rsplit_once('-')
+                    && suffix.len() >= 16
+                    && suffix.bytes().all(|c| c.is_ascii_hexdigit())
+                {
+                    name = format!("{base}-{}…", &suffix[..4]);
+                }
                 name = format!("{repo}   /   {name}");
             } else if self.data.repos.contains(&id) {
                 symbol = Page::Repos.title().1;
@@ -749,13 +836,13 @@ impl Strata {
                     .map(|(k, n)| format!("{} {}", k.style().0, bytes(*n)))
                     .collect::<Vec<_>>();
                 if !parts.is_empty() {
-                    note = format!("{}   ·   {full}", parts.join("   ·   "));
+                    note = parts.join("   ·   ");
                 }
             }
             if let Some(&shared) = self.data.shared.get(&id)
                 && shared >= 100_000_000
             {
-                note = format!("≥ {} shared   ·   {note}", bytes(shared));
+                note = format!("{}+ shared   ·   {note}", bytes(shared));
             }
             if page == Page::Review {
                 reason = self.data.suggestions.get(&id).copied()
@@ -787,7 +874,7 @@ impl Strata {
                 } else if let Some(&private) = self.data.exclusive.get(&id)
                     && private < n.bytes
                 {
-                    note = format!("{} exclusive   ·   {}", bytes(private), full);
+                    note = format!("{} exclusive   ·   {note}", bytes(private));
                 } else if matches!(page, Page::Folder(_)) && !self.data.shared.contains_key(&id) {
                     note = if n.dir() {
                         format!(
@@ -817,7 +904,7 @@ impl Strata {
         }
         let available = width - if width < 590. { 32. } else { 52. };
         let label_width = available
-            - 31.
+            - 30.
             - if skipped {
                 0.
             } else if width < 535. {
@@ -825,9 +912,12 @@ impl Strata {
             } else {
                 240.
             };
-        let h = if page == Page::Review { 74. } else { 56. };
+        let h = if page == Page::Review { 70. } else { 52. };
         let selected = self.view.selected == Some(pos);
-        let a11y = format!("{name}. {note}. {size}. {last}. {}", reason.unwrap_or(""));
+        let a11y = format!(
+            "{name}. {note}. {size}. {last}. {}. {full}",
+            reason.unwrap_or("")
+        );
         let tooltip = if let Some(reason) = reason {
             format!("{full}\n{reason}")
         } else {
@@ -844,11 +934,11 @@ impl Strata {
             .w_full()
             .px(px(if width < 590. { 16. } else { 26. }))
             .border_b_1()
-            .border_color(rgb(0x232427))
+            .border_color(rgb(0x202124))
             .when(selected, |d| d.bg(rgb(0x303338)))
             .when(!selected, |d| d.hover(|d| d.bg(rgb(0x202125))))
             .gap(px(12.))
-            .child(self.icon(symbol, 19., color))
+            .child(self.icon(symbol, 18., color))
             .child(
                 col()
                     .flex_none()
@@ -984,67 +1074,113 @@ impl Strata {
     fn loading(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let small = width < 590.;
         let job = self.job.as_ref().unwrap();
-        let mut d = col()
+        let folders = job.progress.folders.lock().unwrap();
+        let (heading, icon, mut rows) = match self.view.page {
+            Page::Review => ("Cleanup so far", "sparkles", folders.cleanup.clone()),
+            Page::Worktrees => (
+                "Worktrees so far",
+                "arrow.triangle.branch",
+                folders.worktrees.clone(),
+            ),
+            Page::Repos => (
+                "Repositories so far",
+                "chevron.left.forwardslash.chevron.right",
+                folders.repos.clone(),
+            ),
+            _ => (
+                "Largest locations so far",
+                "chart.bar.fill",
+                folders.largest(&job.progress.leaders.lock().unwrap()),
+            ),
+        };
+        drop(folders);
+        if !self.view.query.is_empty() {
+            let query = self.view.query.to_lowercase();
+            rows = rows
+                .iter()
+                .filter(|(_, path)| display_path(path).to_lowercase().contains(&query))
+                .cloned()
+                .collect();
+        }
+        let d = col()
             .flex_1()
             .overflow_hidden()
             .px(px(if small { 16. } else { 26. }))
             .gap(px(8.))
-            .child(
-                label(
-                    if job.hash {
-                        "Checking file contents…"
-                    } else {
-                        "Largest files so far"
-                    },
-                    15.,
-                    TEXT,
-                )
-                .font_weight(FontWeight::SEMIBOLD),
-            );
-        let leaders = job.progress.leaders.lock().unwrap();
-        if leaders.is_empty() {
-            return d.child(label("Reading directories…", 12.5, MUTED));
+            .child(label(heading, 15., TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(readout(Some(heading.into())));
+        if rows.is_empty() {
+            return d.child(label(
+                if self.view.query.is_empty() {
+                    "Reading directories…"
+                } else {
+                    "No matches yet"
+                },
+                12.5,
+                MUTED,
+            ));
         }
         let label_width = width - if small { 32. } else { 52. } - 36. - 80.;
-        for (i, (n, path)) in leaders.iter().enumerate() {
-            let p = path.clone();
-            d = d.child(
-                row()
-                    .id(("live", i))
-                    .flex_none()
-                    .h(px(46.))
-                    .gap(px(10.))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(self.icon("doc.fill", 16., MUTED))
-                    .child(
-                        col()
-                            .flex_none()
-                            .w(px(label_width))
-                            .child(
-                                self.fitted(
-                                    path.file_name()
-                                        .unwrap_or_default()
-                                        .to_string_lossy()
-                                        .into_owned(),
-                                    label_width,
-                                    13.,
-                                    TEXT,
-                                    cx,
-                                ),
-                            )
-                            .child(self.fitted(display_path(path), label_width, 11.5, MUTED, cx)),
-                    )
-                    .child(div().text_right().w(px(80.)).child(bytes(*n)))
-                    .tooltip(tip(display_path(path)))
-                    .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
-                        if e.click_count() == 2 {
-                            cx.reveal_path(&p)
-                        }
-                    })),
-            );
-        }
-        d
+        d.child(
+            uniform_list(
+                "live-items",
+                rows.len(),
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let (n, path) = &rows[i];
+                            let p = path.clone();
+                            row()
+                                .id(("live", i))
+                                .flex_none()
+                                .h(px(46.))
+                                .gap(px(10.))
+                                .border_b_1()
+                                .border_color(rgb(LINE))
+                                .child(s.icon(icon, 16., MUTED))
+                                .child(
+                                    col()
+                                        .flex_none()
+                                        .w(px(label_width))
+                                        .child(
+                                            s.fitted(
+                                                path.file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                                    .into_owned(),
+                                                label_width,
+                                                13.,
+                                                TEXT,
+                                                cx,
+                                            ),
+                                        )
+                                        .child(s.fitted(
+                                            display_path(path),
+                                            label_width,
+                                            11.5,
+                                            MUTED,
+                                            cx,
+                                        )),
+                                )
+                                .child(div().text_right().w(px(80.)).child(bytes(*n)))
+                                .child(readout(Some(format!(
+                                    "{}. {}",
+                                    display_path(path),
+                                    bytes(*n)
+                                ))))
+                                .tooltip(tip(display_path(path)))
+                                .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                                    if e.click_count() == 2 {
+                                        cx.reveal_path(&p)
+                                    }
+                                }))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .min_h_0()
+            .flex_1(),
+        )
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> Div {
@@ -1063,9 +1199,7 @@ impl Strata {
         } else {
             match self.view.page {
                 Page::Review => "No generated folders to review",
-                Page::Duplicates if self.matches.min == 0 => {
-                    "Select a minimum size to check for duplicates"
-                }
+                Page::Duplicates if self.matches.min == 0 => "No files checked yet",
                 Page::Duplicates => "No matching file contents at this size",
                 Page::Worktrees => "No linked worktrees found",
                 Page::Repos => "No repositories found",
@@ -1108,14 +1242,21 @@ impl Strata {
             let secs = j.start.elapsed().as_secs_f32();
             if j.hash {
                 format!("Checked {count} files   ·   {secs:.1}s")
-            } else {
+            } else if self.live() {
                 format!("Scanning   ·   {count} items   ·   {secs:.1}s")
+            } else {
+                format!("Refreshing   ·   {count} items   ·   {secs:.1}s")
             }
         } else if let Some(s) = &self.notice {
             s.clone()
         } else {
             format!(
-                "{} files   ·   {:.1}s",
+                "{}{} files   ·   {:.1}s",
+                if self.data.stalled > 0 {
+                    "Partial   ·   "
+                } else {
+                    ""
+                },
                 count(self.data.files),
                 self.data.elapsed.as_secs_f32()
             )
@@ -1128,11 +1269,13 @@ impl Strata {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(SIDE))
-            .child(dot(if self.job.is_some() || self.notice.is_some() {
-                GOLD
-            } else {
-                GREEN
-            }))
+            .child(dot(
+                if self.job.is_some() || self.notice.is_some() || skipped > 0 {
+                    GOLD
+                } else {
+                    GREEN
+                },
+            ))
             .child(
                 clip()
                     .text_color(rgb(SUB))
@@ -1140,8 +1283,8 @@ impl Strata {
                     .child(message.clone()),
             )
             .child(div().flex_1())
-            .when(!small, |d| {
-                d.child(label("Allocated sizes include shared blocks", 11.5, MUTED))
+            .when(!small && !self.live(), |d| {
+                d.child(label("Sizes include shared space", 11.5, MUTED))
             })
             .when(skipped > 0, |d| {
                 d.child(
@@ -1162,18 +1305,26 @@ impl Render for Strata {
         let width = if side { total - SIDE_W } else { total };
         let small = width < 590.;
         let short = w.viewport_size().height < px(570.);
-        let show_live = self.live() && self.view.page == Page::Overview;
+        let show_live = self.live()
+            && matches!(
+                self.view.page,
+                Page::Overview | Page::Review | Page::Worktrees | Page::Repos
+            );
         let overview = self.view.page == Page::Overview;
         let mut body = col()
             .flex_1()
             .min_w_0()
             .h_full()
             .child(self.titlebar(side, width, cx))
-            .when(overview, |d| d.child(self.chart(width, short, cx)));
+            .when(overview, |d| {
+                d.child(self.chart(width, !side && !short, cx))
+            });
         if show_live {
             body = body.child(self.loading(width, cx));
         } else {
-            body = body.child(self.heading(small, cx));
+            if !overview {
+                body = body.child(self.heading(small, cx));
+            }
             if self.rows.is_empty() {
                 body = body.child(self.empty(cx))
             } else {

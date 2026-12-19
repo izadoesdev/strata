@@ -68,6 +68,7 @@ struct Strata {
     job: Option<Job>,
     notice: Option<String>,
     matches: Arc<Matches>,
+    hashes: Arc<duplicates::Cache>,
     view: View,
     history: Vec<View>,
     rows: Vec<u32>,
@@ -96,6 +97,7 @@ impl Strata {
             job: None,
             notice: None,
             matches: Default::default(),
+            hashes: Default::default(),
             view: Default::default(),
             history: vec![],
             rows: vec![],
@@ -129,6 +131,7 @@ impl Strata {
 
     fn change_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.paths = paths;
+        self.hashes = Default::default();
         self.data = Default::default();
         self.matches = Default::default();
         self.history.clear();
@@ -173,12 +176,18 @@ impl Strata {
         let paths = self.paths.clone();
         let old = minimum.map(|_| self.data.clone());
         let worker = progress.clone();
+        let hashes = self.hashes.clone();
         let (tx, rx) = smol::channel::bounded(1);
         std::thread::spawn(move || {
             let result = if let (Some(min), Some(index)) = (minimum, old) {
                 let files = index.candidates(min);
-                let (groups, failed) =
-                    duplicates::find(files, |id| index.path(id), &worker.cancel, &worker.count);
+                let (groups, failed) = duplicates::find(
+                    files,
+                    |id| index.path(id),
+                    &hashes,
+                    &worker.cancel,
+                    &worker.count,
+                );
                 let groups = groups.into_iter().map(|ids| (ids[0], ids)).collect();
                 Ok((
                     index,
@@ -195,19 +204,20 @@ impl Strata {
         });
         cx.spawn(async move |this, cx| {
             loop {
-                let result = match rx.try_recv() {
-                    Ok(res) => res,
-                    Err(smol::channel::TryRecvError::Closed) => Err("Scan interrupted".into()),
-                    Err(_) => {
-                        if this.update(cx, |_, cx| cx.notify()).is_err()
-                            || progress.cancel.load(Relaxed)
-                        {
-                            break;
-                        }
-                        Timer::after(Duration::from_millis(125)).await;
-                        continue;
+                let ready = smol::future::or(async { Some(rx.recv().await) }, async {
+                    Timer::after(Duration::from_millis(120)).await;
+                    None
+                })
+                .await;
+                let Some(result) = ready else {
+                    if progress.cancel.load(Relaxed)
+                        || this.update(cx, |_, cx| cx.notify()).is_err()
+                    {
+                        break;
                     }
+                    continue;
                 };
+                let result = result.unwrap_or_else(|_| Err("Scan interrupted".into()));
                 this.update(cx, |s, cx| {
                     if !s
                         .job
@@ -229,10 +239,15 @@ impl Strata {
                                     }
                                     other => other,
                                 };
-                                s.view = View {
-                                    page,
-                                    ..Default::default()
-                                };
+                                if s.view.page == page {
+                                    s.view.scroll = Default::default();
+                                    s.view.selected = None;
+                                } else {
+                                    s.view = View {
+                                        page,
+                                        ..Default::default()
+                                    };
+                                }
                                 s.reset(cx);
                             } else if s.view.page == Page::Duplicates {
                                 s.refresh(cx);

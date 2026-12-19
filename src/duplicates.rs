@@ -2,18 +2,34 @@ use crate::bulk::SF_DATALESS;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{File, Metadata},
     io::Read,
     os::{
+        fd::AsRawFd,
         macos::fs::MetadataExt as _,
         unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 const PREFIX: u64 = 16 * 1024;
-type Stamp = (u64, u64, i64, i64, i64, i64);
+type Stamp = (u64, u64, i64, i64, i64, i64, u64);
+type DigestKey = (Stamp, u32);
+
+#[derive(Default)]
+pub struct Cache(Mutex<HashMap<DigestKey, [u8; 32]>>);
+
+fn generation(file: &File) -> u32 {
+    unsafe extern "C" {
+        fn file_generation(fd: libc::c_int) -> u32;
+    }
+    unsafe { file_generation(file.as_raw_fd()) }
+}
 
 fn stamp(m: &Metadata) -> Stamp {
     (
@@ -23,6 +39,7 @@ fn stamp(m: &Metadata) -> Stamp {
         m.mtime_nsec(),
         m.ctime(),
         m.ctime_nsec(),
+        m.len(),
     )
 }
 
@@ -30,6 +47,7 @@ fn hash(
     path: PathBuf,
     size: u64,
     expected: Option<Stamp>,
+    cache: &Cache,
     cancel: &AtomicBool,
 ) -> Option<([u8; 32], Stamp)> {
     let mut file = File::options()
@@ -47,6 +65,18 @@ fn hash(
         return None;
     }
 
+    // Only reuse full hashes of large files. Prefix reads always check the current path.
+    let version = if expected.is_some() && size >= 1_000_000 {
+        generation(&file)
+    } else {
+        0
+    };
+    if version != 0
+        && let Some(digest) = cache.0.lock().unwrap().get(&(before, version)).copied()
+    {
+        return (stamp(&file.metadata().ok()?) == before && generation(&file) == version)
+            .then_some((digest, before));
+    }
     let mut remaining = if expected.is_some() {
         size
     } else {
@@ -63,13 +93,24 @@ fn hash(
         digest.update(&buffer[..len]);
         remaining -= len as u64;
     }
-    (stamp(&file.metadata().ok()?) == before).then(|| (digest.finalize().into(), before))
+    if stamp(&file.metadata().ok()?) != before {
+        return None;
+    }
+    let digest = digest.finalize().into();
+    if version != 0 {
+        if generation(&file) != version {
+            return None;
+        }
+        cache.0.lock().unwrap().insert((before, version), digest);
+    }
+    Some((digest, before))
 }
 
 /// Compare nonempty data forks by logical size, prefix, then full SHA-256.
 pub fn find(
     mut candidates: Vec<(u64, u32)>,
     path: impl Fn(u32) -> PathBuf + Sync,
+    cache: &Cache,
     cancel: &AtomicBool,
     checked: &AtomicU64,
 ) -> (Vec<Vec<u32>>, u64) {
@@ -95,7 +136,7 @@ pub fn find(
                     if cancel.load(Relaxed) {
                         return None;
                     }
-                    let result = hash(path(id), size, previous, cancel);
+                    let result = hash(path(id), size, previous, cache, cancel);
                     if cancel.load(Relaxed) {
                         return None;
                     }
@@ -160,7 +201,8 @@ mod tests {
             .join(format!("strata-hash-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let path = |id: u32| dir.join(id.to_string());
-        let mut data = vec![2; 600_000];
+        let mut data = vec![2; 1_200_000];
+        let cache = Cache::default();
         fs::write(path(1), &data).unwrap();
         fs::write(path(2), &data).unwrap();
         *data.last_mut().unwrap() = 3;
@@ -175,7 +217,7 @@ mod tests {
             .map(|id| (data.len() as u64, id))
             .collect::<Vec<_>>();
         rows.extend([(4, 6), (4, 7), (4, 8), (9, 9)]);
-        let (mut groups, failures) = find(rows.clone(), path, &cancel, &checked);
+        let (mut groups, failures) = find(rows.clone(), path, &cache, &cancel, &checked);
         for g in &mut groups {
             g.sort_unstable()
         }
@@ -183,14 +225,26 @@ mod tests {
         assert_eq!(groups, [vec![1, 2], vec![6, 7]]);
         assert_eq!(failures, 2);
         assert_eq!(checked.load(Relaxed), rows.len() as u64);
+        // Same path, size and sampled prefix, changed final byte.
+        let repeat = || {
+            let mut matches = find(rows.clone(), path, &cache, &cancel, &AtomicU64::default()).0;
+            for group in &mut matches {
+                group.sort_unstable();
+            }
+            matches.sort_unstable();
+            matches
+        };
+        assert_eq!(repeat(), groups);
+        fs::write(path(2), &data).unwrap();
+        assert_eq!(repeat(), [vec![2, 3], vec![6, 7]]);
         let state = stamp(&fs::metadata(path(1)).unwrap());
         fs::rename(path(3), path(1)).unwrap();
-        assert!(hash(path(1), data.len() as u64, Some(state), &cancel).is_none());
+        assert!(hash(path(1), data.len() as u64, Some(state), &cache, &cancel).is_none());
         let stop = |id| {
             cancel.store(true, Relaxed);
             path(id)
         };
-        assert_eq!(find(rows, stop, &cancel, &checked), (vec![], 0));
+        assert_eq!(find(rows, stop, &cache, &cancel, &checked), (vec![], 0));
         fs::remove_dir_all(dir).unwrap();
     }
 }

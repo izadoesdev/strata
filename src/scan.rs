@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const LARGE: u64 = 10_000_000;
+const LEADERS: usize = 12;
 pub const DATA: &str = "/System/Volumes/Data";
 pub const KINDS: [Kind; 14] = {
     use Kind::*;
@@ -57,11 +59,44 @@ pub fn capacity(path: &Path) -> Option<(u64, u64)> {
 #[derive(Default)]
 pub struct Progress {
     pub leaders: Mutex<Vec<(u64, PathBuf)>>,
+    pub folders: Mutex<Folders>,
     pub cancel: AtomicBool,
     pub count: AtomicU64,
     activity: AtomicU64,
     finished: AtomicBool,
     pub totals: [AtomicU64; KINDS.len()],
+}
+
+#[derive(Default)]
+pub struct Folders {
+    pub worktrees: Arc<[(u64, PathBuf)]>,
+    pub repos: Arc<[(u64, PathBuf)]>,
+    pub cleanup: Arc<[(u64, PathBuf)]>,
+}
+
+impl Folders {
+    pub fn largest(&self, files: &[(u64, PathBuf)]) -> Arc<[(u64, PathBuf)]> {
+        let mut candidates: Vec<_> = [&*self.worktrees, &*self.repos, &*self.cleanup, files]
+            .into_iter()
+            .flat_map(|list| list.iter().take(LEADERS))
+            .collect();
+        candidates.sort_unstable_by_key(|(bytes, path)| {
+            (std::cmp::Reverse(*bytes), path.as_os_str().len())
+        });
+        let mut rows: Vec<(u64, PathBuf)> = Vec::new();
+        for (bytes, path) in candidates {
+            if !rows
+                .iter()
+                .any(|(_, p)| path.starts_with(p) || p.starts_with(path))
+            {
+                rows.push((*bytes, path.clone()));
+                if rows.len() == LEADERS {
+                    break;
+                }
+            }
+        }
+        rows.into()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,6 +142,7 @@ pub struct Index {
     pub suggestions: HashMap<u32, &'static str>,
     pub errors: Vec<(PathBuf, String)>,
     pub missed: u64,
+    pub stalled: usize,
     pub elapsed: Duration,
     pub files: usize,
     pub capacity: Option<(u64, u64)>,
@@ -176,10 +212,28 @@ impl Index {
         ranked
     }
 
+    fn folders(&self) -> Folders {
+        let rows = |ids: &[u32]| {
+            let mut rows: Vec<_> = ids
+                .iter()
+                .filter(|&&i| self[i].bytes > 0)
+                .map(|&i| (self[i].bytes, self.path(i)))
+                .collect();
+            rows.sort_unstable_by_key(|r| std::cmp::Reverse(r.0));
+            rows.into()
+        };
+        Folders {
+            worktrees: rows(&self.worktrees),
+            repos: rows(&self.repos),
+            cleanup: rows(&self.suggestions.keys().copied().collect::<Vec<_>>()),
+        }
+    }
+
     fn finish(&mut self) {
         // Every parent precedes its children, even across scanner threads.
         for i in (0..self.nodes.len()).rev() {
             if self.nodes[i].ty == Type::Pending {
+                self.stalled += 1;
                 self.errors.push((
                     self.path(i as u32),
                     "Read stalled. Check macOS access prompts and rescan.".into(),
@@ -193,7 +247,7 @@ impl Index {
             let kind = n.kind;
             if !n.dir() {
                 self.files += 1;
-                if bytes >= 10_000_000 {
+                if bytes >= LARGE {
                     self.large.push(id)
                 }
             }
@@ -207,7 +261,6 @@ impl Index {
             }
             if parent != id {
                 let p = &mut self.nodes[parent as usize];
-                p.bytes += bytes;
                 p.last = p.last.max(last);
             }
         }
@@ -216,18 +269,6 @@ impl Index {
             .par_iter_mut()
             .for_each(|ids| ids.par_sort_unstable_by_key(bytes));
         self.large.sort_unstable_by_key(bytes);
-        unsafe extern "C" {
-            fn private_bytes(path: *const libc::c_char) -> u64;
-        }
-        self.exclusive = self
-            .large
-            .par_iter()
-            .filter_map(|&id| {
-                let path = CString::new(self.path(id).as_os_str().as_bytes()).ok()?;
-                let private = unsafe { private_bytes(path.as_ptr()) };
-                (private != u64::MAX).then_some((id, private))
-            })
-            .collect();
         // Summarize only verified non-exclusive blocks. Small files were never queried.
         for (&file, &private) in &self.exclusive {
             let shared = self[file].bytes.saturating_sub(private);
@@ -284,7 +325,8 @@ struct Batch {
     names: Vec<u8>,
     nodes: Vec<Node>,
     links: Vec<(usize, u64)>,
-    directories: Vec<(usize, PathBuf)>,
+    directories: Vec<(usize, PathBuf, Kind)>,
+    exclusive: Vec<(usize, u64)>,
 }
 
 thread_local! {static READER: RefCell<(Reader,Batch)> = RefCell::default();}
@@ -295,6 +337,7 @@ struct Builder {
     links: HashSet<(u64, u64)>,
     too_large: bool,
     sealed: bool,
+    deferred: Vec<Job>,
 }
 
 struct Job {
@@ -302,6 +345,15 @@ struct Job {
     id: u32,
     dev: u64,
     kind: Kind,
+}
+
+fn exclusive_size(path: &Path) -> Option<u64> {
+    unsafe extern "C" {
+        fn private_bytes(path: *const libc::c_char) -> u64;
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let private = unsafe { private_bytes(path.as_ptr()) };
+    (private != u64::MAX).then_some(private)
 }
 
 fn linked_worktree(path: &Path) -> bool {
@@ -324,6 +376,40 @@ fn linked_worktree(path: &Path) -> bool {
             .parent()
             .is_some_and(|p| p.ends_with("worktrees"))
     })
+}
+
+// Only ordering changes. All selected roots and all non-cloud children are still queued.
+fn may_prompt(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(OsStr::to_str))
+    else {
+        return false;
+    };
+    if parent == Path::new(DATA) || parent == Path::new("/") {
+        return name.starts_with('.') || matches!(name, "Library" | "private");
+    }
+    if parent.parent().is_some_and(|p| p.ends_with("Users")) {
+        return matches!(
+            name,
+            "Desktop" | "Documents" | "Downloads" | "Movies" | "Music" | "Pictures" | ".Trash"
+        );
+    }
+    if parent.ends_with("Library")
+        && parent
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|p| p.ends_with("Users"))
+    {
+        return !matches!(
+            name,
+            "Developer" | "Application Support" | "Caches" | "Logs" | "pnpm"
+        );
+    }
+    (parent.ends_with("Library/Application Support") || parent.ends_with("Library/Caches"))
+        && (name.starts_with("com.apple.")
+            || matches!(
+                name,
+                "AddressBook" | "CallHistoryDB" | "MobileSync" | "CloudDocs"
+            ))
 }
 
 fn walk<'a>(
@@ -385,7 +471,7 @@ fn walk<'a>(
             };
             if e.dir {
                 if !e.offline {
-                    b.directories.push((i, path.join(e.name)));
+                    b.directories.push((i, path.join(e.name), kind));
                 } else {
                     node.ty = Type::Offline
                 }
@@ -393,12 +479,18 @@ fn walk<'a>(
                 if kind == Kind::Other {
                     node.kind = kind::file(e.name)
                 }
+                if e.allocated >= LARGE
+                    && !e.offline
+                    && let Some(size) = exclusive_size(&path.join(e.name))
+                {
+                    b.exclusive.push((i, size));
+                }
                 if e.allocated >= 100_000_000 {
                     let mut leaders = progress.leaders.lock().unwrap();
-                    if leaders.len() < 12 || leaders[11].0 < e.allocated {
+                    if leaders.len() < LEADERS || leaders[LEADERS - 1].0 < e.allocated {
                         leaders.push((e.allocated, path.join(e.name)));
                         leaders.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-                        leaders.truncate(12);
+                        leaders.truncate(LEADERS);
                     }
                 }
                 if e.links > 1 {
@@ -410,13 +502,14 @@ fn walk<'a>(
             b.nodes.push(node);
         });
         let worktree = git == Some(false) && linked_worktree(&path);
-        for (i, p) in &b.directories {
+        for (i, p, child_kind) in &mut b.directories {
             if kind == Kind::Other {
-                b.nodes[*i].kind = if unity_assets && project_settings && p.ends_with("Library") {
+                *child_kind = if unity_assets && project_settings && p.ends_with("Library") {
                     Kind::Builds
                 } else {
                     kind::folder(p, cargo).unwrap_or(Kind::Other)
-                }
+                };
+                b.nodes[*i].kind = *child_kind;
             }
         }
         let mut state = builder.lock().unwrap();
@@ -438,6 +531,19 @@ fn walk<'a>(
             }
         }
         let index = &mut state.index;
+        // Roll up each directory batch once, so folder sizes are usable during the walk.
+        let bytes: u64 = totals.iter().sum();
+        if bytes > 0 {
+            let mut current = id;
+            loop {
+                let node = &mut index.nodes[current as usize];
+                node.bytes += bytes;
+                if node.parent == current {
+                    break;
+                }
+                current = node.parent;
+            }
+        }
         index.nodes[id as usize].ty = Type::Folder;
         if git.is_some() && kind == Kind::Other {
             if worktree {
@@ -457,29 +563,43 @@ fn walk<'a>(
         index.nodes[id as usize].children = start as u32..(start + count) as u32;
         index.nodes.append(&mut b.nodes);
         index.names.append(&mut b.names);
-        for (i, p) in b.directories.drain(..) {
-            let child = (start + i) as u32;
-            let k = index[child].kind;
-            if kind == Kind::Other
-                && let Some(reason) = kind::suggestion(&p, k)
-            {
-                index.suggestions.insert(child, reason);
+        for (i, bytes) in b.exclusive.drain(..) {
+            let file = (start + i) as u32;
+            if index[file].ty == Type::File {
+                index.exclusive.insert(file, bytes);
             }
-            scope.spawn(move |scope| {
-                walk(
-                    scope,
-                    builder,
-                    progress,
-                    Job {
-                        path: p,
-                        id: child,
-                        dev,
-                        kind: k,
-                    },
-                )
+        }
+        if kind == Kind::Other {
+            for (i, p, k) in &b.directories {
+                if let Some(reason) = kind::suggestion(p, *k) {
+                    index.suggestions.insert((start + i) as u32, reason);
+                }
+            }
+        }
+        if !b.directories.is_empty() && matches!(kind, Kind::Other | Kind::Caches) {
+            b.directories.retain_mut(|(i, p, k)| {
+                if !may_prompt(p) {
+                    return true;
+                }
+                state.deferred.push(Job {
+                    path: std::mem::take(p),
+                    id: (start + *i) as u32,
+                    dev,
+                    kind: *k,
+                });
+                false
             });
         }
         drop(state);
+        for (i, path, kind) in b.directories.drain(..) {
+            let job = Job {
+                path,
+                id: (start + i) as u32,
+                dev,
+                kind,
+            };
+            scope.spawn(move |s| walk(s, builder, progress, job));
+        }
         progress.count.fetch_add(count as u64, Relaxed);
         progress.activity.fetch_add(1, Relaxed);
         for (i, n) in totals.into_iter().enumerate() {
@@ -576,30 +696,52 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
     // A macOS privacy prompt can suspend open(2) indefinitely. Publish a partial index
     // when all workers stall, retaining every unfinished directory for the skipped list.
     let builder = Arc::new(Mutex::new(state));
-    let work = builder.clone();
-    let signal = progress.clone();
     let (done, rx) = mpsc::channel();
     let workers = rayon::ThreadPoolBuilder::new()
         .build()
         .map_err(|e| e.to_string())?;
-    workers.spawn(move || {
-        rayon::scope(|scope| {
-            for job in jobs {
-                let (b, signal) = (&work, &signal);
-                scope.spawn(move |s| walk(s, b, signal, job));
-            }
-        });
-        done.send(()).ok();
-    });
     let mut last = 0;
     let mut since = Instant::now();
-    while let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(200)) {
+    let mut publish = start;
+    let mut pending = 0;
+    while !progress.cancel.load(Relaxed) {
+        if !jobs.is_empty() {
+            let work = builder.clone();
+            let signal = progress.clone();
+            let done = done.clone();
+            let batch = std::mem::take(&mut jobs);
+            pending += 1;
+            workers.spawn(move || {
+                rayon::scope(|scope| {
+                    for job in batch {
+                        let (b, signal) = (&work, &signal);
+                        scope.spawn(move |s| walk(s, b, signal, job));
+                    }
+                });
+                done.send(()).ok();
+            });
+        }
+        if pending == 0 {
+            break;
+        }
+        if rx.recv_timeout(Duration::from_millis(100)).is_ok() {
+            pending -= 1;
+        }
         let activity = progress.activity.load(Relaxed);
         if activity != last {
             last = activity;
             since = Instant::now();
+            if since >= publish {
+                let folders = builder.lock().unwrap().index.folders();
+                *progress.folders.lock().unwrap() = folders;
+                publish = since + Duration::from_millis(600);
+            }
         }
-        if since.elapsed() >= Duration::from_secs(4) || progress.cancel.load(Relaxed) {
+        // A single blocked worker shouldn't hold up the next batch.
+        if pending == 0 || since.elapsed() >= Duration::from_millis(400) {
+            jobs = std::mem::take(&mut builder.lock().unwrap().deferred);
+        }
+        if since.elapsed() >= Duration::from_secs(4) {
             break;
         }
     }
@@ -626,6 +768,31 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn delayed_folders_are_counted_and_updated() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("strata-delayed-{}", std::process::id()));
+        let docs = root.join("Users/tester/Documents");
+        let cache = root.join("Users/tester/Library/Caches/com.apple.example");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(docs.join("note"), b"notes").unwrap();
+        fs::write(cache.join("part"), vec![1; 16384]).unwrap();
+        let inspect = || scan(std::slice::from_ref(&root), &Arc::default()).unwrap();
+        let first = inspect();
+        assert_eq!(first.files, 2);
+        assert!(first.errors.is_empty());
+        assert_eq!(first.total(), first[first.roots[0]].bytes);
+        assert_eq!(first.total(), inspect().total());
+        fs::remove_file(cache.join("part")).unwrap();
+        let next = inspect();
+        assert_eq!(next.files, 1);
+        assert!(next.total() < first.total());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn overlapping_roots_hard_links_projects_and_recovery() {
@@ -683,6 +850,15 @@ mod tests {
         assert!(s.repos.iter().any(|&i| s.path(i) == repo));
         assert_eq!(s.project_usage[&s.worktrees[0]][0].0, Kind::Packages);
         assert_eq!(s.worktrees.len(), 1);
+        let folders = s.folders();
+        assert_eq!(
+            folders.worktrees[0],
+            (s[s.worktrees[0]].bytes, checkout.clone())
+        );
+        assert_eq!(folders.cleanup.len(), 2);
+        let largest = folders.largest(&[(100, checkout.join("node_modules/dep/dup"))]);
+        assert_eq!(largest.len(), 2);
+        assert_eq!(largest.iter().map(|r| r.0).sum::<u64>(), s.total());
         assert_eq!(s.path(s.worktrees[0]), checkout);
         assert_eq!(s.suggestions.len(), 2);
         assert!(
@@ -700,6 +876,7 @@ mod tests {
         let (groups, skips) = crate::duplicates::find(
             files,
             |i| s.path(i),
+            &Default::default(),
             &AtomicBool::default(),
             &AtomicU64::default(),
         );

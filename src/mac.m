@@ -66,3 +66,13 @@ uint64_t private_bytes(const char *path) {
         || !(result.valid.forkattr & ATTR_CMNEXT_PRIVATESIZE)) return UINT64_MAX;
     return result.bytes;
 }
+
+// A zero generation (including an mmap writer) cannot validate a previous digest.
+uint32_t file_generation(int fd) {
+    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_GEN_COUNT };
+    struct { uint32_t length; attribute_set_t valid; uint32_t generation; } result = {0};
+    if (fgetattrlist(fd, &attrs, &result, sizeof result, FSOPT_ATTR_CMN_EXTENDED)
+        || !(result.valid.commonattr & ATTR_CMN_GEN_COUNT)) return 0;
+    return result.generation;
+}
