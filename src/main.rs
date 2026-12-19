@@ -1,10 +1,14 @@
 mod art;
 mod bulk;
+mod cli;
+mod commands;
 mod duplicates;
 mod kind;
 mod scan;
+mod trash;
 mod ui;
 
+use commands::{Command, PaletteState, Selection};
 use gpui::{prelude::*, *};
 use kind::Kind;
 use scan::{Index, Progress};
@@ -15,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Copy, Clone, PartialEq, Eq, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
 enum Page {
     #[default]
     Overview,
@@ -53,6 +57,36 @@ struct Job {
     progress: Arc<Progress>,
     start: Instant,
     hash: bool,
+    result: smol::channel::Receiver<ScanResult>,
+}
+
+type ScanResult = Result<(Arc<Index>, Arc<Matches>), String>;
+
+impl Job {
+    fn scan(paths: Vec<PathBuf>) -> Self {
+        Self::spawn(false, move |worker| {
+            scan::prepare().map_err(|e| {
+                format!("Could not disable cloud downloads or access time writes. {e}")
+            })?;
+            scan::scan(&paths, worker).map(|index| (Arc::new(index), Arc::default()))
+        })
+    }
+
+    fn spawn(hash: bool, work: impl FnOnce(&Arc<Progress>) -> ScanResult + Send + 'static) -> Self {
+        let (tx, result) = smol::channel::bounded(1);
+        let progress = Arc::new(Progress::live());
+        let worker = progress.clone();
+        let start = Instant::now();
+        std::thread::spawn(move || {
+            tx.send_blocking(work(&worker)).ok();
+        });
+        Self {
+            progress,
+            start,
+            hash,
+            result,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -60,6 +94,11 @@ struct Matches {
     groups: HashMap<u32, Vec<u32>>,
     failed: u64,
     min: u64,
+}
+
+enum Target {
+    Item(u32),
+    Live(PathBuf),
 }
 
 struct Strata {
@@ -75,7 +114,10 @@ struct Strata {
     filter_task: Option<Task<()>>,
     searching: bool,
     replace: bool,
-    menu: Option<(Point<Pixels>, u32)>,
+    menu: Option<(Point<Pixels>, Target)>,
+    palette: Option<PaletteState>,
+    selection: Selection,
+    moving: bool,
     nav: bool,
     focus: FocusHandle,
     icons: art::Icons,
@@ -83,7 +125,7 @@ struct Strata {
 }
 
 impl Strata {
-    fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(paths: Vec<PathBuf>, initial: Job, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window);
         let mut font = font(".SystemUIFont");
@@ -105,9 +147,12 @@ impl Strata {
             searching: false,
             replace: false,
             menu: None,
+            palette: None,
+            selection: Default::default(),
+            moving: false,
             nav: false,
         };
-        app.start(None, cx);
+        app.watch(initial, cx);
         app
     }
 
@@ -158,28 +203,12 @@ impl Strata {
 
     fn start(&mut self, minimum: Option<u64>, cx: &mut Context<Self>) {
         self.stop(cx);
-        if let Err(e) = scan::prepare() {
-            self.notice = Some(format!(
-                "Could not disable cloud downloads or access time writes. {e}"
-            ));
-            cx.notify();
-            return;
-        }
+        self.clear_selection();
         self.notice = None;
-        self.menu = None;
-        let progress = Arc::new(Progress::default());
-        self.job = Some(Job {
-            progress: progress.clone(),
-            start: Instant::now(),
-            hash: minimum.is_some(),
-        });
-        let paths = self.paths.clone();
-        let old = minimum.map(|_| self.data.clone());
-        let worker = progress.clone();
-        let hashes = self.hashes.clone();
-        let (tx, rx) = smol::channel::bounded(1);
-        std::thread::spawn(move || {
-            let result = if let (Some(min), Some(index)) = (minimum, old) {
+        let job = if let Some(min) = minimum {
+            let index = self.data.clone();
+            let hashes = self.hashes.clone();
+            Job::spawn(true, move |worker| {
                 let files = index.candidates(min);
                 let (groups, failed) = duplicates::find(
                     files,
@@ -197,11 +226,21 @@ impl Strata {
                         min,
                     }),
                 ))
-            } else {
-                scan::scan(&paths, &worker).map(|index| (Arc::new(index), Arc::default()))
-            };
-            tx.send_blocking(result).ok();
-        });
+            })
+        } else {
+            Job::scan(self.paths.clone())
+        };
+        self.watch(job, cx);
+    }
+
+    fn watch(&mut self, job: Job, cx: &mut Context<Self>) {
+        let progress = job.progress.clone();
+        let rx = job.result.clone();
+        let hash = job.hash;
+        self.job = Some(job);
+        if let Ok(result) = rx.try_recv() {
+            return self.accept(result, hash, cx);
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 let ready = smol::future::or(async { Some(rx.recv().await) }, async {
@@ -226,36 +265,7 @@ impl Strata {
                     {
                         return;
                     }
-                    s.job = None;
-                    match result {
-                        Ok((index, matches)) => {
-                            s.data = index;
-                            s.matches = matches;
-                            if minimum.is_none() {
-                                s.history.clear();
-                                let page = match s.view.page {
-                                    Page::Folder(_) | Page::Matches(_) | Page::Skipped => {
-                                        Page::Overview
-                                    }
-                                    other => other,
-                                };
-                                if s.view.page == page {
-                                    s.view.scroll = Default::default();
-                                    s.view.selected = None;
-                                } else {
-                                    s.view = View {
-                                        page,
-                                        ..Default::default()
-                                    };
-                                }
-                                s.reset(cx);
-                            } else if s.view.page == Page::Duplicates {
-                                s.refresh(cx);
-                            }
-                        }
-                        Err(e) => s.notice = Some(e),
-                    }
-                    cx.notify();
+                    s.accept(result, hash, cx);
                 })
                 .ok();
                 break;
@@ -263,6 +273,37 @@ impl Strata {
         })
         .detach();
         cx.notify();
+    }
+
+    fn accept(&mut self, result: ScanResult, hash: bool, cx: &mut Context<Self>) {
+        self.job = None;
+        match result {
+            Ok((index, matches)) => {
+                self.data = index;
+                self.matches = matches;
+                if !hash {
+                    self.history.clear();
+                    let page = match self.view.page {
+                        Page::Folder(_) | Page::Matches(_) | Page::Skipped => Page::Overview,
+                        other => other,
+                    };
+                    if self.view.page == page {
+                        self.view.scroll = Default::default();
+                        self.view.selected = None;
+                    } else {
+                        self.view = View {
+                            page,
+                            ..Default::default()
+                        };
+                    }
+                    self.reset(cx);
+                } else if self.view.page == Page::Duplicates {
+                    self.refresh(cx);
+                }
+            }
+            Err(e) => self.notice = Some(e),
+        }
+        cx.notify()
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -292,6 +333,7 @@ impl Strata {
         self.refresh(cx);
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        self.clear_selection();
         let page = self.view.page;
         let data = &self.data;
         let ids = match page {
@@ -378,8 +420,6 @@ impl Strata {
     }
     fn reorder(&mut self, cx: &mut Context<Self>) {
         self.view.scroll = Default::default();
-        self.view.selected = None;
-        self.menu = None;
         self.refresh(cx);
     }
 
@@ -400,33 +440,15 @@ impl Strata {
         }
     }
 
-    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &event.keystroke;
+        if self.palette.is_some() && !k.modifiers.platform {
+            return self.palette_key(k, w, cx);
+        }
         let selected = self.view.selected.and_then(|i| self.rows.get(i)).copied();
         let key = k.key.as_str();
         if k.modifiers.platform {
             match key {
-                "f" => {
-                    self.searching = true;
-                    self.replace = true;
-                    cx.notify();
-                    return;
-                }
-                "a" if self.searching => {
-                    self.replace = true;
-                    cx.notify();
-                    return;
-                }
-                "c" if self.searching && self.replace => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(self.view.query.clone()));
-                    return;
-                }
-                "c" => {
-                    if let Some(i) = selected {
-                        self.copy(i, cx)
-                    }
-                    return;
-                }
                 "v" => {
                     if let Some(s) = cx.read_from_clipboard().and_then(|c| c.text()) {
                         self.searching = true;
@@ -438,16 +460,6 @@ impl Strata {
                             .push_str(s.lines().next().unwrap_or("").trim());
                     }
                 }
-                "[" => return self.back(cx),
-                "r" if k.modifiers.shift => {
-                    if let Some(i) = selected {
-                        cx.reveal_path(&self.path(i))
-                    }
-                    return;
-                }
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" => {
-                    return self.go(ui::PAGES[(key.as_bytes()[0] - b'1') as usize], cx);
-                }
                 _ => return,
             }
         } else if !k.modifiers.control {
@@ -455,6 +467,11 @@ impl Strata {
                 "escape" if self.nav || self.menu.is_some() => {
                     self.nav = false;
                     self.menu = None;
+                    cx.notify();
+                    return;
+                }
+                "escape" if self.selection.count > 0 => {
+                    self.clear_selection();
                     cx.notify();
                     return;
                 }
@@ -471,6 +488,11 @@ impl Strata {
                         self.view.query.pop();
                     }
                 }
+                "space" if !self.searching && self.view.selected.is_some() => {
+                    self.select(self.view.selected.unwrap(), true, false);
+                    cx.notify();
+                    return;
+                }
                 "enter" | "right" => {
                     if let Some(i) = selected.or(self.rows.first().copied()) {
                         self.enter(i, cx)
@@ -486,7 +508,7 @@ impl Strata {
                             i.saturating_sub(1)
                         }
                     });
-                    self.view.selected = Some(i);
+                    self.select(i, false, k.modifiers.shift);
                     self.view.scroll.scroll_to_item(
                         i,
                         if down {
@@ -524,14 +546,6 @@ impl Strata {
         self.replace = false;
         self.reorder(cx);
     }
-
-    fn copy(&mut self, i: u32, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(
-            self.path(i).to_string_lossy().into_owned(),
-        ));
-        self.menu = None;
-        cx.notify();
-    }
 }
 
 fn display_path(path: &Path) -> String {
@@ -548,16 +562,25 @@ fn display_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-actions!(strata, [Quit, Minimize, Hide, Choose, Rescan]);
+actions!(strata, [Quit, Minimize, Hide]);
 fn main() {
+    if cli::run() {
+        return;
+    }
     let mut paths: Vec<_> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+        .skip(if std::env::args_os().nth(1).is_some_and(|s| s == "open") {
+            2
+        } else {
+            1
+        })
+        .filter(|s| !s.as_encoded_bytes().starts_with(b"-psn_"))
+        .map(|path| std::path::absolute(&path).unwrap_or_else(|_| path.into()))
         .collect();
     if paths.is_empty() {
         paths.push(PathBuf::from("/"))
     }
+    // AppKit can wait on macOS window restoration before the launch callback.
+    let initial = Job::scan(paths.clone());
     Application::new().run(move |cx| {
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.on_action(|_: &Hide, cx| cx.hide());
@@ -566,41 +589,32 @@ fn main() {
             KeyBinding::new("cmd-w", Quit, None),
             KeyBinding::new("cmd-h", Hide, None),
             KeyBinding::new("cmd-m", Minimize, None),
-            KeyBinding::new("cmd-o", Choose, None),
-            KeyBinding::new("cmd-r", Rescan, None),
         ]);
-        cx.set_menus(vec![
-            Menu {
-                name: "Strata".into(),
-                items: vec![
-                    MenuItem::action("Hide Strata", Hide),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Strata", Quit),
-                ],
-            },
-            Menu {
-                name: "File".into(),
-                items: vec![
-                    MenuItem::action("Scan Drives or Folders…", Choose),
-                    MenuItem::action("Rescan", Rescan),
-                ],
-            },
-            Menu {
-                name: "Window".into(),
-                items: vec![MenuItem::action("Minimize", Minimize)],
-            },
-        ]);
+        let mut menus = vec![Menu {
+            name: "Strata".into(),
+            items: vec![
+                MenuItem::action("Hide Strata", Hide),
+                MenuItem::separator(),
+                MenuItem::action("Quit Strata", Quit),
+            ],
+        }];
+        menus.extend(Command::menus(cx));
+        menus.push(Menu {
+            name: "Window".into(),
+            items: vec![MenuItem::action("Minimize", Minimize)],
+        });
+        cx.set_menus(menus);
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit()
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1040.), px(740.)), cx);
+        let bounds = Bounds::centered(None, size(px(760.), px(540.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(395.), px(402.))),
+                window_min_size: Some(size(px(380.), px(348.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Strata".into()),
                     appears_transparent: true,
@@ -608,7 +622,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |w, cx| cx.new(|cx| Strata::new(paths, w, cx)),
+            |w, cx| cx.new(|cx| Strata::new(paths, initial, w, cx)),
         )
         .expect("Cannot open Strata");
         cx.activate(true);

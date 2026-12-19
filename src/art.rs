@@ -3,7 +3,6 @@ use image::{Frame, RgbaImage};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, sync::Arc};
 
 unsafe extern "C" {
-    pub fn reduce_motion() -> bool;
     fn strata_icon(key: *const libc::c_char, pixels: *mut u8, side: i32) -> bool;
     fn strata_readout(value: *const libc::c_char, x: f64, y: f64, width: f64, height: f64);
 }

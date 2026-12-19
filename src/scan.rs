@@ -63,7 +63,8 @@ pub struct Progress {
     pub cancel: AtomicBool,
     pub count: AtomicU64,
     activity: AtomicU64,
-    finished: AtomicBool,
+    pub finished: AtomicBool,
+    pub live: bool,
     pub totals: [AtomicU64; KINDS.len()],
 }
 
@@ -72,6 +73,15 @@ pub struct Folders {
     pub worktrees: Arc<[(u64, PathBuf)]>,
     pub repos: Arc<[(u64, PathBuf)]>,
     pub cleanup: Arc<[(u64, PathBuf)]>,
+}
+
+impl Progress {
+    pub fn live() -> Self {
+        Self {
+            live: true,
+            ..Default::default()
+        }
+    }
 }
 
 impl Folders {
@@ -111,6 +121,8 @@ pub enum Type {
 pub struct Node {
     pub bytes: u64,
     pub size: u64,
+    pub inode: u64,
+    pub incomplete: bool,
     pub parent: u32,
     name: u32,
     pub last: u32,
@@ -130,6 +142,7 @@ pub struct Index {
     nodes: Vec<Node>,
     names: Vec<u8>,
     pub roots: Vec<u32>,
+    devices: Vec<u32>,
     pub totals: [u64; KINDS.len()],
     pub by_kind: [Vec<u32>; KINDS.len()],
     pub exclusive: HashMap<u32, u64>,
@@ -143,6 +156,7 @@ pub struct Index {
     pub errors: Vec<(PathBuf, String)>,
     pub missed: u64,
     pub stalled: usize,
+    pub stopped: bool,
     pub elapsed: Duration,
     pub files: usize,
     pub capacity: Option<(u64, u64)>,
@@ -173,6 +187,14 @@ impl Index {
             stack.push(self[i].parent);
         }
         stack.iter().rev().map(|&i| self.name(i)).collect()
+    }
+
+    pub fn device(&self, mut id: u32) -> u32 {
+        while self[id].parent != id {
+            id = self[id].parent;
+        }
+        // All roots are allocated before the first worker starts.
+        self.devices[id as usize]
     }
 
     pub fn candidates(&self, min: u64) -> Vec<(u64, u32)> {
@@ -233,10 +255,16 @@ impl Index {
         // Every parent precedes its children, even across scanner threads.
         for i in (0..self.nodes.len()).rev() {
             if self.nodes[i].ty == Type::Pending {
+                self.nodes[i].incomplete = true;
                 self.stalled += 1;
                 self.errors.push((
                     self.path(i as u32),
-                    "Read stalled. Check macOS access prompts and rescan.".into(),
+                    if self.stopped {
+                        "Scan ended before reading this folder."
+                    } else {
+                        "Read stalled. Check macOS access prompts and rescan."
+                    }
+                    .into(),
                 ));
             }
             let n = &self.nodes[i];
@@ -260,7 +288,9 @@ impl Index {
                 }
             }
             if parent != id {
+                let incomplete = n.incomplete;
                 let p = &mut self.nodes[parent as usize];
+                p.incomplete |= incomplete;
                 p.last = p.last.max(last);
             }
         }
@@ -453,6 +483,8 @@ fn walk<'a>(
             let mut node = Node {
                 bytes: if e.dir { 0 } else { e.allocated },
                 size: e.size,
+                inode: e.inode,
+                incomplete: e.offline,
                 parent: id,
                 name: b.names.len() as u32,
                 last: e
@@ -485,7 +517,7 @@ fn walk<'a>(
                 {
                     b.exclusive.push((i, size));
                 }
-                if e.allocated >= 100_000_000 {
+                if progress.live && e.allocated >= 100_000_000 {
                     let mut leaders = progress.leaders.lock().unwrap();
                     if leaders.len() < LEADERS || leaders[LEADERS - 1].0 < e.allocated {
                         leaders.push((e.allocated, path.join(e.name)));
@@ -552,6 +584,7 @@ fn walk<'a>(
                 index.repos.push(id)
             }
         }
+        index.nodes[id as usize].incomplete = !matches!(result, Ok(0));
         match result {
             Err(e) => index.errors.push((path, e.to_string())),
             Ok(missed) => index.missed += missed,
@@ -666,10 +699,13 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
         )
         .unwrap_or(Kind::Other);
         index.roots.push(id);
+        index.devices.push(dev as u32);
         index.nodes.push(Node {
             parent: id,
             bytes: 0,
             size: 0,
+            inode: 0,
+            incomplete: false,
             children: 0..0,
             ty: Type::Pending,
             last: 0,
@@ -704,7 +740,7 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
     let mut since = Instant::now();
     let mut publish = start;
     let mut pending = 0;
-    while !progress.cancel.load(Relaxed) {
+    while !progress.cancel.load(Relaxed) && !progress.finished.load(Relaxed) {
         if !jobs.is_empty() {
             let work = builder.clone();
             let signal = progress.clone();
@@ -731,7 +767,7 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
         if activity != last {
             last = activity;
             since = Instant::now();
-            if since >= publish {
+            if progress.live && since >= publish {
                 let folders = builder.lock().unwrap().index.folders();
                 *progress.folders.lock().unwrap() = folders;
                 publish = since + Duration::from_millis(600);
@@ -745,7 +781,7 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
             break;
         }
     }
-    progress.finished.store(true, Relaxed);
+    let stopped = progress.finished.swap(true, Relaxed);
     let mut locked = builder.lock().unwrap();
     let state = std::mem::take(&mut *locked);
     locked.sealed = true;
@@ -759,6 +795,7 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
     }
     drop(state.links);
     let mut index = state.index;
+    index.stopped = stopped;
     index.finish();
     index.elapsed = start.elapsed();
     Ok(index)
@@ -768,6 +805,17 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn finish_early_keeps_a_partial_index_instead_of_cancelling() {
+        let root = std::env::current_dir().unwrap();
+        let progress = Arc::new(Progress::live());
+        progress.finished.store(true, Relaxed);
+        let index = scan(std::slice::from_ref(&root), &progress).unwrap();
+        assert!(index.stopped && index[index.roots[0]].incomplete);
+        assert_eq!(index.stalled, 1);
+        assert_eq!(index.errors[0].0, root.canonicalize().unwrap());
+    }
 
     #[test]
     fn delayed_folders_are_counted_and_updated() {

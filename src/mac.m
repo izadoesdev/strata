@@ -34,7 +34,7 @@ void strata_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"Storage";
-        view.accessibilityHelp = @"Command O chooses drives. Command R scans again. Command F filters. Use arrow keys to select and navigate. Command Shift R reveals the selection in Finder.";
+        view.accessibilityHelp = @"Command O chooses drives. Command R scans again. Command F filters. Command K lists commands. Use arrow keys to select and navigate. Command A selects all. Command Delete reviews items for Trash. Command Shift R reveals the selection in Finder.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];
@@ -49,10 +49,6 @@ void strata_readout(const char *value, double x, double y, double width, double 
     NSAccessibilityElement *item = items[next++];
     item.accessibilityFrameInParentSpace = NSMakeRect(x, NSHeight(view.bounds) - y - height, width, height);
     item.accessibilityValue = [NSString stringWithUTF8String:value];
-}
-
-bool reduce_motion(void) {
-    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }
 
 #include <sys/attr.h>
@@ -75,4 +71,44 @@ uint32_t file_generation(int fd) {
     if (fgetattrlist(fd, &attrs, &result, sizeof result, FSOPT_ATTR_CMN_EXTENDED)
         || !(result.valid.commonattr & ATTR_CMN_GEN_COUNT)) return 0;
     return result.generation;
+}
+
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+
+bool strata_trash(const char *path, uint32_t dev, uint64_t inode, char *output, size_t capacity) {
+    @autoreleasepool {
+        int fd = open(path, O_NOFOLLOW_ANY | O_EVTONLY | O_CLOEXEC);
+        struct stat info;
+        if (fd < 0 || fstat(fd, &info) < 0) {
+            strlcpy(output, strerror(errno), capacity);
+            if (fd >= 0) close(fd);
+            return false;
+        }
+        bool dir = S_ISDIR(info.st_mode);
+        struct attrlist attrs = { .bitmapcount=ATTR_BIT_MAP_COUNT, .dirattr=ATTR_DIR_MOUNTSTATUS };
+        struct { uint32_t length, status; } mount = {0};
+        if ((uint32_t)info.st_dev != dev || info.st_ino != inode ||
+            (!dir && !S_ISREG(info.st_mode)) ||
+            (info.st_flags & (SF_NOUNLINK | SF_RESTRICTED | SF_FIRMLINK | SF_DATALESS)) ||
+            (dir && (fgetattrlist(fd, &attrs, &mount, sizeof mount, 0) || mount.status))) {
+            close(fd);
+            strlcpy(output, "This item changed or is protected. Scan again.", capacity);
+            return false;
+        }
+        NSURL *url = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:dir relativeToURL:nil];
+        NSURL *destination = nil;
+        NSError *error = nil;
+        bool moved = url && [NSFileManager.defaultManager trashItemAtURL:url
+                                              resultingItemURL:&destination error:&error];
+        close(fd);
+        if (moved) {
+            strlcpy(output, destination.fileSystemRepresentation ?: "", capacity);
+        } else {
+            strlcpy(output, error.localizedDescription.UTF8String ?: "Unable to move to Trash.", capacity);
+        }
+        return moved;
+    }
 }

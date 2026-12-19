@@ -1,4 +1,5 @@
 APP = target/Strata.app
+CLI = $(HOME)/.local/bin/strata
 DEST = $(HOME)/Applications/Strata.app
 
 .PHONY: bundle install test
@@ -17,3 +18,7 @@ test:
 install: bundle
 	ditto --hfsCompression "$(APP)" "$(DEST)"
 	codesign --verify --strict --deep "$(DEST)"
+	mkdir -p "$$(dirname "$(CLI)")"
+	@if [ "$$(readlink "$(CLI)")" != "$(DEST)/Contents/MacOS/Strata" ]; then \
+		ln -s "$(DEST)/Contents/MacOS/Strata" "$(CLI)"; \
+	fi

@@ -20,7 +20,7 @@ pub const PAGES: [Page; 7] = [
 ];
 
 impl Kind {
-    fn style(self) -> (&'static str, u32, &'static str) {
+    pub(super) fn style(self) -> (&'static str, u32, &'static str) {
         use Kind::*;
         match self {
             Builds => ("Builds", 0xff9b69, "hammer.fill"),
@@ -46,7 +46,7 @@ impl Kind {
 }
 
 impl Page {
-    fn title(self) -> (&'static str, &'static str) {
+    pub(super) fn title(self) -> (&'static str, &'static str) {
         match self {
             Self::Overview => ("Overview", "chart.bar.xaxis"),
             Self::Browse => ("Browse", "folder"),
@@ -63,7 +63,7 @@ impl Page {
     }
 }
 
-fn bytes(n: u64) -> String {
+pub(super) fn bytes(n: u64) -> String {
     let mut val = n as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB", "TB", "PB"] {
@@ -298,7 +298,7 @@ impl Strata {
             .bg(rgb(SIDE))
             .border_r_1()
             .border_color(rgb(LINE))
-            .child(drag().h(px(52.)).flex_none())
+            .child(drag().h(px(46.)).flex_none())
             .child(list.pb(px(14.)))
             .child(
                 col()
@@ -334,10 +334,11 @@ impl Strata {
     fn titlebar(&self, side: bool, width: f32, cx: &mut Context<Self>) -> Div {
         let small = width < 580.;
         let scanning = self.job.is_some();
+        let finish = self.job.as_ref().is_some_and(|j| !j.hash);
         let source = self.source();
         row()
             .flex_none()
-            .h(px(52.))
+            .h(px(46.))
             .px(px(if small { 10. } else { 19. }))
             .gap(px(6.))
             .when(!side, |d| {
@@ -381,7 +382,7 @@ impl Strata {
                 button("filter")
                     .min_w_0()
                     .flex_shrink()
-                    .w(px(if small { 115. } else { 172. }))
+                    .w(px(if small { 96. } else { 146. }))
                     .justify_start()
                     .bg(rgb(0x202124))
                     .border_1()
@@ -435,8 +436,24 @@ impl Strata {
                     })),
             )
             .child(
+                button("commands")
+                    .child(self.icon("command", 14., TEXT))
+                    .when(width >= 680., |d| d.child(label("Commands", 12., TEXT)))
+                    .when((475. ..680.).contains(&width), |d| {
+                        d.child(label("K", 12., SUB))
+                    })
+                    .tooltip(tip("Commands   ⌘K"))
+                    .on_click(cx.listener(|s, _, w, cx| s.execute(&Command::Palette, w, cx))),
+            )
+            .child(
                 button("rescan")
-                    .tooltip(tip(if scanning { "Stop" } else { "Rescan   ⌘R" }))
+                    .tooltip(tip(if finish {
+                        "Use results so far   ⌘."
+                    } else if scanning {
+                        "Stop checking"
+                    } else {
+                        "Rescan   ⌘R"
+                    }))
                     .child(self.icon(
                         if scanning {
                             "stop.circle"
@@ -447,10 +464,22 @@ impl Strata {
                         if scanning { GOLD } else { SUB },
                     ))
                     .when(!small, |d| {
-                        d.child(label(if scanning { "Stop" } else { "Rescan" }, 12.5, SUB))
+                        d.child(label(
+                            if finish {
+                                "Use results"
+                            } else if scanning {
+                                "Stop"
+                            } else {
+                                "Rescan"
+                            },
+                            12.5,
+                            SUB,
+                        ))
                     })
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        if s.job.is_some() {
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        if s.job.as_ref().is_some_and(|j| !j.hash) {
+                            s.execute(&Command::Finish, w, cx)
+                        } else if s.job.is_some() {
                             s.stop(cx)
                         } else {
                             s.start(None, cx)
@@ -464,7 +493,7 @@ impl Strata {
         let small = width < 590.;
         let capacity = self.data.capacity;
         let mut graph = row()
-            .h(px(if small { 20. } else { 30. }))
+            .h(px(if small { 15. } else { 20. }))
             .gap(px(2.))
             .overflow_hidden();
         let mut key = row().gap(px(10.));
@@ -520,15 +549,15 @@ impl Strata {
         let size = bytes(total);
         col()
             .flex_none()
-            .px(px(if small { 16. } else { 26. }))
-            .pt(px(6.))
-            .pb(px(if show_key { 12. } else { 18. }))
+            .px(px(if small { 12. } else { 18. }))
+            .pt(px(3.))
+            .pb(px(if show_key { 6. } else { 10. }))
             .gap(px(8.))
             .child(
                 row()
                     .gap(px(8.))
                     .child(
-                        label(size.clone(), if small { 24. } else { 29. }, TEXT)
+                        label(size.clone(), if small { 21. } else { 24. }, TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
@@ -630,8 +659,13 @@ impl Strata {
             }
             Page::Skipped => {
                 detail = format!(
-                    "{} stalled   ·   {} inaccessible   ·   {} unreadable entries",
+                    "{} {}   ·   {} inaccessible   ·   {} unreadable entries",
                     count(self.data.stalled),
+                    if self.data.stopped {
+                        "unfinished"
+                    } else {
+                        "stalled"
+                    },
                     count(self.data.errors.len() - self.data.stalled),
                     count(self.data.missed as usize)
                 )
@@ -644,15 +678,18 @@ impl Strata {
             .child(clip().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
             .child(label(count(self.rows.len()),12.,MUTED).flex_none())
             .child(div().flex_1())
+            .when(matches!(page,Page::Matches(_)), |d| d.child(button("keep")
+                .child(label("Select all but newest",12.,GOLD))
+                .on_click(cx.listener(|s,_,w,cx|s.execute(&Command::KeepNewest,w,cx)))))
             .when(page == Page::Skipped, |d| d.child(button("privacy")
                 .child(label("Privacy settings",12.,GOLD))
                 .on_click(|_,_,cx| cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"))))
             .child(readout(Some(format!("{name}. {detail}"))));
         let mut h = col()
             .flex_none()
-            .mx(px(if small { 16. } else { 26. }))
+            .mx(px(if small { 12. } else { 18. }))
             .gap(px(5.))
-            .pb(px(14.))
+            .pb(px(8.))
             .child(title)
             .child(
                 label(detail, 12.5, SUB)
@@ -693,18 +730,60 @@ impl Strata {
         h
     }
 
+    fn check(&self, checked: bool, partial: bool) -> Div {
+        self.icon(
+            if partial {
+                "minus.square.fill"
+            } else if checked {
+                "checkmark.square.fill"
+            } else {
+                "square"
+            },
+            16.,
+            if partial || checked { GOLD } else { MUTED },
+        )
+    }
+
     fn columns(&self, width: f32, cx: &mut Context<Self>) -> Div {
         let overview = self.view.page == Page::Overview;
         let mut r = row()
-            .h(px(if overview { 36. } else { 30. }))
+            .h(px(if overview { 32. } else { 27. }))
             .flex_none()
-            .px(px(if width < 590. { 16. } else { 26. }))
+            .px(px(if width < 590. { 12. } else { 18. }))
             .border_b_1()
             .border_color(rgb(LINE));
+        if self.selectable() {
+            let all = self.selection.count == self.rows.len();
+            r = r.child(
+                button("select-all")
+                    .p_0()
+                    .w(px(18.))
+                    .h(px(25.))
+                    .mr(px(8.))
+                    .child(self.check(all, !all && self.selection.count > 0))
+                    .tooltip(tip(if all {
+                        "Deselect all   ⇧⌘A"
+                    } else {
+                        "Select all   ⌘A"
+                    }))
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        s.searching = false;
+                        s.execute(
+                            if all {
+                                &Command::NoneSelected
+                            } else {
+                                &Command::All
+                            },
+                            w,
+                            cx,
+                        )
+                    })),
+            );
+        }
         for (sort, name, w) in [
             (Sort::Name, if overview { "Locations" } else { "Name" }, 0.),
-            (Sort::Last, "Last used", 106.),
-            (Sort::Size, "Size", 122.),
+            (Sort::Last, "Last used", 88.),
+            (Sort::Size, "Size", 96.),
         ] {
             if sort == Sort::Last && width < 535. {
                 continue;
@@ -747,7 +826,7 @@ impl Strata {
                 }));
             r = r.child(header)
         }
-        r
+        r.child(div().flex_none().w(px(32.)))
     }
 
     // The first flex measurement in a virtual row can be zero. Fit to the final column width.
@@ -902,18 +981,20 @@ impl Strata {
                 share = (n.bytes as f32 / max as f32).min(1.)
             }
         }
-        let available = width - if width < 590. { 32. } else { 52. };
+        let available = width - if width < 590. { 24. } else { 36. };
         let label_width = available
-            - 30.
+            - 26.
+            - 32.
+            - if self.selectable() { 26. } else { 0. }
             - if skipped {
                 0.
             } else if width < 535. {
-                122.
+                96.
             } else {
-                240.
+                192.
             };
-        let h = if page == Page::Review { 70. } else { 52. };
-        let selected = self.view.selected == Some(pos);
+        let h = if page == Page::Review { 58. } else { 43. };
+        let selected = self.selection.has(pos) || self.view.selected == Some(pos);
         let a11y = format!(
             "{name}. {note}. {size}. {last}. {}. {full}",
             reason.unwrap_or("")
@@ -932,20 +1013,39 @@ impl Strata {
             .id(("row", pos))
             .h(px(h))
             .w_full()
-            .px(px(if width < 590. { 16. } else { 26. }))
+            .px(px(if width < 590. { 12. } else { 18. }))
             .border_b_1()
             .border_color(rgb(0x202124))
             .when(selected, |d| d.bg(rgb(0x303338)))
             .when(!selected, |d| d.hover(|d| d.bg(rgb(0x202125))))
-            .gap(px(12.))
+            .gap(px(8.))
+            .when(self.selectable(), |d| {
+                d.child(
+                    button(("check", pos))
+                        .p_0()
+                        .w(px(18.))
+                        .h(px(30.))
+                        .child(self.check(self.selection.has(pos), false))
+                        .tooltip(tip(if self.selection.has(pos) {
+                            "Deselect item"
+                        } else {
+                            "Select item"
+                        }))
+                        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            s.select(pos, true, e.modifiers().shift);
+                            cx.notify()
+                        })),
+                )
+            })
             .child(self.icon(symbol, 18., color))
             .child(
                 col()
                     .flex_none()
                     .w(px(label_width))
-                    .gap(px(2.))
+                    .gap(px(1.))
                     .child(
-                        self.fitted(name, label_width, 13.5, TEXT, cx)
+                        self.fitted(name, label_width, 13., TEXT, cx)
                             .font_weight(FontWeight::MEDIUM),
                     )
                     .child(self.fitted(note, label_width, 11.5, MUTED, cx))
@@ -955,12 +1055,12 @@ impl Strata {
             )
             .when(!skipped, |d| {
                 d.when(width >= 535., |d| {
-                    d.child(label(last, 12., SUB).text_right().w(px(106.)).flex_none())
+                    d.child(label(last, 12., SUB).text_right().w(px(88.)).flex_none())
                 })
                 .child(
                     col()
                         .flex_none()
-                        .w(px(110.))
+                        .w(px(88.))
                         .items_end()
                         .gap(px(4.))
                         .child(label(size, 13., TEXT).font_weight(FontWeight::MEDIUM))
@@ -983,33 +1083,48 @@ impl Strata {
                         }),
                 )
             })
-            .child(readout(Some(a11y)))
+            .child(
+                button(("more", pos))
+                    .p_0()
+                    .w(px(24.))
+                    .child(self.icon("ellipsis", 15., SUB))
+                    .tooltip(tip("Actions"))
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        s.show_menu(pos, e.position(), cx)
+                    })),
+            )
+            .child(readout(Some(if selected {
+                format!("Selected. {a11y}")
+            } else {
+                a11y
+            })))
             .tooltip(tip(tooltip))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    s.menu = Some((e.position, id));
-                    s.view.selected = Some(pos);
-                    cx.notify()
-                }),
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| s.show_menu(pos, e.position, cx)),
             )
             .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
-                s.searching = false;
-                s.replace = false;
-                s.view.selected = Some(pos);
-                if e.modifiers().platform {
-                    cx.reveal_path(&s.path(id))
-                } else if e.click_count() == 2 || page == Page::Duplicates && open {
+                let mods = e.modifiers();
+                if mods.control {
+                    return s.show_menu(pos, e.position(), cx);
+                }
+                s.select(pos, mods.platform, mods.shift);
+                if !mods.platform
+                    && !mods.shift
+                    && (e.click_count() == 2 || page == Page::Duplicates && open)
+                {
                     s.enter(id, cx)
                 }
                 cx.notify()
             }))
     }
+
     fn context_menu(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let (point, id) = self.menu?;
+        let (at, target) = self.menu.as_ref()?;
         let mut panel = col()
             .occlude()
-            .w(px(190.))
+            .w(px(204.))
             .p(px(5.))
             .rounded(px(8.))
             .shadow_lg()
@@ -1024,48 +1139,70 @@ impl Strata {
                 cx.notify()
             }));
         let group = self.view.page == Page::Duplicates;
-        let dir = self.view.page != Page::Skipped && self.data[id].dir();
-        for (i, (text, icon)) in [
-            (
-                if group {
-                    "Compare copies"
-                } else {
-                    "Explore folder"
-                },
-                "folder",
-            ),
-            ("Show in Finder", "magnifyingglass"),
-            ("Copy path", "doc.on.doc"),
-            ("Scan this folder", "arrow.clockwise"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if i == 0 && !group && !dir || i == 3 && !dir {
-                continue;
+        let mut items = vec![Command::Reveal, Command::Copy];
+        match target {
+            Target::Live(_) => items.push(Command::Finish),
+            Target::Item(id) => {
+                if group || self.view.page != Page::Skipped && self.data[*id].dir() {
+                    items.insert(0, Command::Open);
+                    if !group {
+                        items.push(Command::Focus)
+                    }
+                }
+                if self.selectable() {
+                    items.push(Command::All);
+                }
+                if self.selection.count > 0 && self.job.is_none() {
+                    items.push(Command::Trash)
+                }
+            }
+        }
+        for (i, cmd) in items.into_iter().enumerate() {
+            let (name, icon, _) = cmd.info();
+            let color = if cmd == Command::Trash {
+                0xff958d
+            } else {
+                TEXT
+            };
+            let title = match cmd {
+                Command::Open if group => "Compare copies".into(),
+                Command::Open => "Explore folder".into(),
+                Command::Copy if self.selection.count < 2 => "Copy path".into(),
+                Command::Trash if self.selection.count > 1 => {
+                    format!("Trash {} items…", count(self.selection.count))
+                }
+                _ => name.to_string(),
+            };
+            if cmd == Command::Trash {
+                panel = panel.child(div().my(px(3.)).h(px(1.)).bg(rgb(0x44454a)))
             }
             panel = panel.child(
-                button(("menu", i))
+                button(("action", i))
                     .justify_start()
-                    .gap(px(10.))
-                    .child(self.icon(icon, 14., SUB))
-                    .child(text)
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.menu = None;
+                    .gap(px(9.))
+                    .h(px(27.))
+                    .child(self.icon(icon, 14., color))
+                    .child(label(title, 12.5, color))
+                    .on_click(cx.listener(move |s, _, w, cx| {
                         cx.stop_propagation();
-                        match i {
-                            0 => s.enter(id, cx),
-                            1 => cx.reveal_path(&s.path(id)),
-                            2 => s.copy(id, cx),
-                            _ => s.change_paths(vec![s.path(id)], cx),
+                        if let Some((_, Target::Live(p))) = s.menu.take() {
+                            match cmd {
+                                Command::Reveal => cx.reveal_path(&p),
+                                Command::Copy => cx.write_to_clipboard(ClipboardItem::new_string(
+                                    p.to_string_lossy().into_owned(),
+                                )),
+                                _ => s.execute(&cmd, w, cx),
+                            }
+                            cx.notify()
+                        } else {
+                            s.execute(&cmd, w, cx)
                         }
-                        cx.notify()
                     })),
             );
         }
         Some(
             anchored()
-                .position(point)
+                .position(*at)
                 .snap_to_window_with_margin(px(6.))
                 .child(panel),
         )
@@ -1105,7 +1242,7 @@ impl Strata {
         let d = col()
             .flex_1()
             .overflow_hidden()
-            .px(px(if small { 16. } else { 26. }))
+            .px(px(if small { 12. } else { 18. }))
             .gap(px(8.))
             .child(label(heading, 15., TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(readout(Some(heading.into())));
@@ -1120,7 +1257,7 @@ impl Strata {
                 MUTED,
             ));
         }
-        let label_width = width - if small { 32. } else { 52. } - 36. - 80.;
+        let label_width = width - if small { 24. } else { 36. } - 36. - 80. - 34.;
         d.child(
             uniform_list(
                 "live-items",
@@ -1130,6 +1267,8 @@ impl Strata {
                         .map(|i| {
                             let (n, path) = &rows[i];
                             let p = path.clone();
+                            let menu_path = p.clone();
+                            let button_path = p.clone();
                             row()
                                 .id(("live", i))
                                 .flex_none()
@@ -1163,6 +1302,29 @@ impl Strata {
                                         )),
                                 )
                                 .child(div().text_right().w(px(80.)).child(bytes(*n)))
+                                .child(
+                                    button(("live-more", i))
+                                        .p_0()
+                                        .w(px(24.))
+                                        .child(s.icon("ellipsis", 15., SUB))
+                                        .tooltip(tip("Actions"))
+                                        .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            s.menu = Some((
+                                                e.position(),
+                                                Target::Live(button_path.clone()),
+                                            ));
+                                            cx.notify()
+                                        })),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                                        s.menu =
+                                            Some((e.position, Target::Live(menu_path.clone())));
+                                        cx.notify()
+                                    }),
+                                )
                                 .child(readout(Some(format!(
                                     "{}. {}",
                                     display_path(path),
@@ -1180,6 +1342,111 @@ impl Strata {
             )
             .min_h_0()
             .flex_1(),
+        )
+    }
+
+    fn palette_panel(&self, width: f32, height: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let state = self.palette.as_ref()?;
+        let commands = self.commands();
+        let cursor = state.cursor.min(commands.len().saturating_sub(1));
+        let query = state.query.clone();
+        let h = ((height - 126.) / 32.).floor().clamp(3., 10.);
+        let mut panel = col()
+            .occlude()
+            .w(px((width - 32.).min(428.)))
+            .p(px(6.))
+            .rounded(px(11.))
+            .shadow_lg()
+            .bg(rgb(0x222327))
+            .border_1()
+            .border_color(rgb(0x48494f))
+            .on_mouse_down_out(cx.listener(|s, _, _, cx| {
+                cx.stop_propagation();
+                s.palette = None;
+                cx.notify()
+            }))
+            .child(
+                row()
+                    .px(px(11.))
+                    .h(px(40.))
+                    .gap(px(10.))
+                    .mb(px(4.))
+                    .border_b_1()
+                    .border_color(rgb(0x3b3d42))
+                    .child(self.icon("command", 16., GOLD))
+                    .child(
+                        clip()
+                            .flex_1()
+                            .text_size(px(14.))
+                            .text_color(rgb(if query.is_empty() { MUTED } else { TEXT }))
+                            .child(if query.is_empty() {
+                                "Search commands…".to_string()
+                            } else {
+                                format!("{query}│")
+                            }),
+                    )
+                    .child(
+                        button("close-commands")
+                            .h(px(23.))
+                            .child(label("Esc", 11., SUB))
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.palette = None;
+                                cx.notify()
+                            })),
+                    ),
+            );
+        if commands.is_empty() {
+            panel = panel.child(label("No matching commands", 13., SUB).p(px(14.)))
+        } else {
+            let rows = commands.len();
+            let list = uniform_list(
+                "commands-list",
+                rows,
+                cx.processor(move |s, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let cmd = commands[i];
+                            let (title, icon, keys) = cmd.info();
+                            let shortcut = keys
+                                .replace("cmd-shift-", "⇧⌘")
+                                .replace("cmd-", "⌘")
+                                .replace("backspace", "⌫")
+                                .replace("down", "↓")
+                                .to_uppercase();
+                            let tint = if cmd == Command::Trash {
+                                0xff958d
+                            } else if i == cursor {
+                                GOLD
+                            } else {
+                                SUB
+                            };
+                            button(("command", i))
+                                .w_full()
+                                .h(px(32.))
+                                .gap(px(10.))
+                                .when(i == cursor, |d| d.bg(rgb(0x393b41)))
+                                .child(s.icon(icon, 15., tint))
+                                .child(label(title, 13., TEXT))
+                                .child(div().flex_1())
+                                .child(label(shortcut, 12., SUB))
+                                .on_click(cx.listener(move |s, _, w, cx| s.execute(&cmd, w, cx)))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(state.scroll.clone())
+            .h(px(h.min(rows as f32) * 32.));
+            panel = panel.child(list)
+        }
+        Some(
+            col()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(rgba(0x00000070))
+                .pt(px(52.))
+                .items_center()
+                .child(panel),
         )
     }
 
@@ -1237,6 +1504,58 @@ impl Strata {
 
     fn footer(&self, small: bool, cx: &mut Context<Self>) -> Div {
         let skipped = self.data.errors.len() + self.data.missed as usize;
+        if self.selection.count > 0 && self.job.is_none() {
+            return row()
+                .flex_none()
+                .h(px(40.))
+                .px(px(12.))
+                .gap(px(8.))
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(SIDE))
+                .child(
+                    button("deselect")
+                        .p_0()
+                        .w(px(20.))
+                        .child(self.icon("xmark.circle.fill", 15., SUB))
+                        .tooltip(tip("Clear selection   Esc"))
+                        .on_click(
+                            cx.listener(|s, _, w, cx| s.execute(&Command::NoneSelected, w, cx)),
+                        ),
+                )
+                .child(label(
+                    format!("{} selected", count(self.selection.count)),
+                    12.5,
+                    TEXT,
+                ))
+                .child(label(bytes(self.selection.bytes), 12., SUB))
+                .child(div().flex_1())
+                .when(!small, |d| {
+                    d.child(
+                        button("copy-selection")
+                            .child(self.icon("doc.on.doc", 13., SUB))
+                            .child(label("Copy paths", 12., SUB))
+                            .on_click(cx.listener(|s, _, w, cx| s.execute(&Command::Copy, w, cx))),
+                    )
+                })
+                .child(
+                    button("trash")
+                        .h(px(28.))
+                        .bg(rgb(0x492c2d))
+                        .child(self.icon("trash", 14., 0xff9e99))
+                        .child(label(
+                            if self.moving {
+                                "Moving…"
+                            } else {
+                                "Move to Trash"
+                            },
+                            12.5,
+                            0xffaaa4,
+                        ))
+                        .tooltip(tip("Move to Trash   ⌘⌫"))
+                        .on_click(cx.listener(|s, _, w, cx| s.execute(&Command::Trash, w, cx))),
+                );
+        }
         let message = if let Some(j) = &self.job {
             let count = count(j.progress.count.load(Relaxed) as usize);
             let secs = j.start.elapsed().as_secs_f32();
@@ -1263,8 +1582,8 @@ impl Strata {
         };
         row()
             .flex_none()
-            .h(px(36.))
-            .px(px(16.))
+            .h(px(31.))
+            .px(px(14.))
             .gap(px(8.))
             .border_t_1()
             .border_color(rgb(LINE))
@@ -1304,7 +1623,7 @@ impl Render for Strata {
         let side = total >= 850.;
         let width = if side { total - SIDE_W } else { total };
         let small = width < 590.;
-        let short = w.viewport_size().height < px(570.);
+        let short = w.viewport_size().height < px(500.);
         let show_live = self.live()
             && matches!(
                 self.view.page,
@@ -1341,15 +1660,7 @@ impl Render for Strata {
                 .track_scroll(self.view.scroll.clone())
                 .min_h_0()
                 .flex_1();
-                if unsafe { art::reduce_motion() } {
-                    body = body.child(list)
-                } else {
-                    body = body.child(list.with_animation(
-                        ("view", self.history.len()),
-                        Animation::new(Duration::from_millis(140)).with_easing(ease_out_quint()),
-                        |l, t| l.opacity(0.55 + t * 0.45),
-                    ))
-                }
+                body = body.child(list);
             }
         }
         row()
@@ -1362,8 +1673,7 @@ impl Render for Strata {
             .whitespace_nowrap()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
-            .on_action(cx.listener(|s, _: &Choose, _, cx| s.choose(cx)))
-            .on_action(cx.listener(|s, _: &Rescan, _, cx| s.start(None, cx)))
+            .on_action(cx.listener(Self::execute))
             .on_action(|_: &Minimize, w, _| w.minimize_window())
             .when(side, |d| d.child(self.sidebar(cx)))
             .child(body.child(self.footer(width < 660., cx)))
@@ -1395,6 +1705,7 @@ impl Render for Strata {
                 )
             })
             .children(self.context_menu(cx))
+            .children(self.palette_panel(total, f32::from(w.viewport_size().height), cx))
             .child(readout(None))
     }
 }
