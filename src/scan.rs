@@ -230,11 +230,11 @@ impl Index {
         self.devices[id as usize]
     }
 
-    pub fn candidates(&self, min: u64) -> Vec<(u64, u32)> {
+    pub fn candidates(&self, sizes: std::ops::Range<u64>) -> Vec<(u64, u32)> {
         self.nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.ty == Type::File && n.size >= min && n.size > 0)
+            .filter(|(_, n)| n.ty == Type::File && n.size > 0 && sizes.contains(&n.size))
             .map(|(i, n)| (n.size, i as u32))
             .collect()
     }
@@ -997,7 +997,7 @@ mod tests {
             s.total(),
             s.highlights.iter().map(|&i| s[i].bytes).sum::<u64>()
         );
-        let files = s.candidates(30000);
+        let files = s.candidates(30000..u64::MAX);
         assert_eq!(files.len(), 2);
         let (groups, skips) = crate::duplicates::find(
             files,

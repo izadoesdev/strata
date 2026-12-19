@@ -1,4 +1,5 @@
 use crate::{
+    cache::Cache,
     duplicates,
     scan::{self, Index},
     ui::{age, bytes, usage_note},
@@ -10,6 +11,7 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
+    sync::atomic::Ordering::Relaxed,
 };
 
 const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
@@ -23,14 +25,16 @@ const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
   worktrees    Linked Git worktrees
   cleanup      Review cleanup suggestions and cautions
   categories   Usage by category
-  duplicates   Verify matching file contents with SHA-256
+  duplicates   Verify file contents with SHA-256, reusing unchanged hashes
+               Pass --no-cache to force fresh reads without saving hashes
 
 Paths default to /. Ranked lists show 10 results unless you pass --limit N.
 --min-bytes N filters by disk usage. Duplicates use file length and skip empty files.
 Use --older-than DAYS with top, large, projects, worktrees or cleanup to hide recent
 items and unknown dates. Last use includes changes and access to files inside folders.
     strata cleanup ~/Dev --older-than 30 --min-bytes 100000000
-Reports are read-only. Use -- before paths beginning with a dash.
+Reports leave scanned files untouched. Hashes stay in the local Strata cache.
+Use -- before paths beginning with a dash.
 --json prints one object. Partial results exit 1. Invalid arguments exit 2.
 With query, send one array per line such as [\"top\",\"--limit\",\"3\"] or [\"cleanup\"].
 Send [\"rescan\"] to pick up changes. End input to discard the index.
@@ -56,6 +60,7 @@ struct Query {
     min: Option<u64>,
     older_than: Option<u32>,
     json: bool,
+    no_cache: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
@@ -67,6 +72,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
                 break;
             }
             Some("--json") => q.json = true,
+            Some("--no-cache") => q.no_cache = true,
             Some("--limit") => {
                 q.limit = args.next().and_then(|n| n.to_str()?.parse().ok());
                 if matches!(q.limit, None | Some(0)) {
@@ -106,6 +112,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
         && matches!(q.command.as_str(), "status" | "scan" | "query" | "help")
     {
         return Err("--min-bytes and --limit only apply to ranked lists".into());
+    }
+    if q.no_cache && q.command != "duplicates" {
+        return Err("--no-cache applies to duplicates".into());
     }
     if q.older_than.is_some()
         && !matches!(
@@ -266,7 +275,7 @@ fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::R
             {
                 writeln!(out, "{}", usage_note(index, used))?;
             }
-            skipped += ranked(&q, index, out, &mut rows)?;
+            skipped += ranked(&q, index, out, &mut rows, &mut summary)?;
         }
     }
     if skipped != 0 {
@@ -285,6 +294,7 @@ fn ranked(
     index: &Index,
     out: &mut impl Write,
     rows: &mut Vec<Value>,
+    summary: &mut Value,
 ) -> std::io::Result<u64> {
     let limit = q
         .limit
@@ -310,13 +320,35 @@ fn ranked(
             return Ok(0);
         }
         "duplicates" => {
+            let start = std::time::Instant::now();
+            let cache = if q.no_cache {
+                Cache::default()
+            } else {
+                Cache::open(Default::default())
+            };
             let (mut groups, failed) = duplicates::find(
-                index.candidates(q.min.unwrap_or(1)),
+                index.candidates(q.min.unwrap_or(1)..u64::MAX),
                 |id| index.path(id),
-                &Default::default(),
+                &cache,
                 &Default::default(),
                 &Default::default(),
             );
+            let hits = cache.stats.reused.load(Relaxed);
+            let read = cache.stats.bytes_read.load(Relaxed);
+            let elapsed = start.elapsed().as_secs_f64();
+            if q.json {
+                summary["check_ms"] = json!(elapsed * 1000.);
+                summary["cache_enabled"] = cache.enabled().into();
+                summary["cache_hits"] = hits.into();
+                summary["bytes_read"] = read.into();
+            } else {
+                writeln!(
+                    out,
+                    "{hits} cached   {} read   {} duplicate groups   {elapsed:.3}s",
+                    bytes(read),
+                    groups.len()
+                )?;
+            }
             groups.sort_unstable_by_key(|ids| Reverse(index[ids[0]].size));
             for ids in groups.into_iter().take(limit) {
                 let size = index[ids[0]].size;
@@ -420,6 +452,7 @@ mod tests {
         assert!(q.json);
         for bad in [
             "top --limit 0",
+            "scan --no-cache",
             "scan --min-bytes 1",
             "categories --older-than 7",
             "cleanup --older-than 0",

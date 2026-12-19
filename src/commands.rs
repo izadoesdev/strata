@@ -9,6 +9,8 @@ pub enum Command {
     Startup,
     Rescan,
     Finish,
+    AutoCheck,
+    Recheck,
     Filter,
     All,
     NoneSelected,
@@ -26,7 +28,7 @@ pub enum Command {
 use Command::*;
 
 const FILE: &[Command] = &[
-    Choose, Startup, Rescan, Finish, Open, Focus, Generated, Reveal, Trash,
+    Choose, Startup, Rescan, Finish, AutoCheck, Recheck, Open, Focus, Generated, Reveal, Trash,
 ];
 const EDIT: &[Command] = &[Filter, All, NoneSelected, KeepNewest, Copy];
 
@@ -38,6 +40,8 @@ impl Command {
             Startup => ("Scan startup disk", "internaldrive", ""),
             Rescan => ("Rescan", "arrow.clockwise", "cmd-r"),
             Finish => ("Use results so far", "stop.circle", "cmd-."),
+            AutoCheck => ("Toggle automatic duplicate checks", "bolt", ""),
+            Recheck => ("Recheck duplicates", "arrow.clockwise", "cmd-shift-d"),
             Filter => ("Filter this view", "magnifyingglass", "cmd-f"),
             All => ("Select all", "checkmark.square", "cmd-a"),
             NoneSelected => ("Deselect all", "square", "cmd-shift-a"),
@@ -215,13 +219,14 @@ impl Strata {
         let available = |cmd: &Command| match cmd {
             Back => !self.history.is_empty(),
             Finish => self.job.is_some(),
+            Recheck => self.job.is_none() && self.data.files > 0,
             All => self.selectable() && !self.rows.is_empty(),
             NoneSelected => self.selection.count > 0,
             KeepNewest => matches!(self.view.page, Page::Matches(_)),
             Copy | Reveal | Open => selected.is_some(),
             Focus => dir,
             Generated => self.can_review(),
-            Trash => self.selection.count > 0 && self.job.is_none(),
+            Trash => self.selection.count > 0 && !self.scanning(),
             _ => true,
         };
         [
@@ -240,7 +245,14 @@ impl Strata {
         ]
         .into_iter()
         .chain(ui::PAGES.map(View))
-        .chain([Choose, Startup, Rescan, View(Page::Skipped)])
+        .chain([
+            Choose,
+            Startup,
+            Rescan,
+            Recheck,
+            AutoCheck,
+            View(Page::Skipped),
+        ])
         .chain(scan::KINDS.map(|k| View(Page::Category(k))))
         .filter(available)
         .filter(|c| c.info().0.to_lowercase().contains(&query))
@@ -261,7 +273,29 @@ impl Strata {
             }
             Choose => self.choose(cx),
             Startup => self.change_paths(vec!["/".into()], cx),
-            Rescan => self.start(None, cx),
+            Rescan => self.rescan(cx),
+            AutoCheck => {
+                self.auto_check = !self.auto_check;
+                unsafe { strata_set_auto_check(self.auto_check) };
+                if self.auto_check
+                    && (self.matches.min == 0
+                        || self.matches.min == AUTO_MIN && self.matches.partial)
+                {
+                    self.check_duplicates(AUTO_MIN, cx);
+                } else if !self.auto_check
+                    && self.job.as_ref().is_some_and(|j| j.hash)
+                    && self.matches.min == AUTO_MIN
+                {
+                    self.stop(cx);
+                }
+            }
+            Recheck if self.job.is_none() && self.data.files > 0 => {
+                if self.view.page != Page::Duplicates {
+                    self.go(Page::Duplicates, cx);
+                }
+                let min = self.view.min_bytes.max(self.matches.min);
+                self.check_duplicates(if min == 0 { AUTO_MIN } else { min }, cx);
+            }
             Finish => {
                 if let Some(job) = &self.job {
                     if job.hash {
@@ -403,7 +437,7 @@ impl Strata {
     }
 
     fn confirm_trash(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.moving || self.selection.count == 0 || self.job.is_some() {
+        if self.moving || self.selection.count == 0 || self.scanning() {
             return;
         }
         let ids: Vec<_> = self.selection.ids(&self.rows).collect();
@@ -445,7 +479,7 @@ impl Strata {
         );
         let data = self.data.clone();
         let verify = match self.view.page {
-            Page::Matches(id) => Some((self.matches.groups[&id].clone(), self.hashes.clone())),
+            Page::Matches(id) => Some(self.matches.groups[&id].clone()),
             _ => None,
         };
         self.moving = true;
@@ -461,8 +495,8 @@ impl Strata {
             let worker = data.clone();
             let (moved, failed, first) = smol::unblock(move || {
                 let mut moved = HashSet::new();
-                if let Some((group, cache)) = verify
-                    && !still_matches(&worker, &group, &cache)
+                if let Some(group) = verify
+                    && !still_matches(&worker, &group)
                 {
                     return (
                         moved,
@@ -502,7 +536,7 @@ impl Strata {
                 if Arc::ptr_eq(&s.data, &data) && !moved.is_empty() {
                     s.clear_selection();
                     s.rows.retain(|i| !moved.contains(i));
-                    s.start(None, cx);
+                    s.rescan(cx);
                     s.notice = Some(format!("Moved {} to Trash", moved.len()));
                 }
                 cx.notify()
@@ -514,11 +548,11 @@ impl Strata {
 }
 
 // The copy the user kept may have changed while the results were open.
-fn still_matches(data: &Index, ids: &[u32], cache: &duplicates::Cache) -> bool {
+fn still_matches(data: &Index, ids: &[u32]) -> bool {
     let (groups, failed) = duplicates::find(
         ids.iter().map(|&i| (data[i].size, i)).collect(),
         |i| data.path(i),
-        cache,
+        &Default::default(),
         &Default::default(),
         &Default::default(),
     );
@@ -626,12 +660,11 @@ mod tests {
         assert!(trash_plan(&scan, &matches, &[dir, copy]).is_err());
         assert_eq!(trash_plan(&scan, &matches, &[source, dir]).unwrap(), [dir]);
         assert_eq!(trash_plan(&scan, &matches, &[copy]).unwrap(), [copy]);
-        let cache = Default::default();
-        assert!(still_matches(&scan, &[source, copy], &cache));
+        assert!(still_matches(&scan, &[source, copy]));
         fs::write(root.join("copy"), b"diff").unwrap();
-        assert!(!still_matches(&scan, &[source, copy], &cache));
+        assert!(!still_matches(&scan, &[source, copy]));
         fs::remove_file(root.join("copy")).unwrap();
-        assert!(!still_matches(&scan, &[source, copy], &cache));
+        assert!(!still_matches(&scan, &[source, copy]));
         fs::remove_dir_all(root).unwrap();
     }
 }

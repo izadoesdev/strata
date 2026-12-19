@@ -52,6 +52,8 @@ void strata_readout(const char *value, double x, double y, double width, double 
 }
 
 #include <sys/attr.h>
+#include <uuid/uuid.h>
+#include <pthread/qos.h>
 #include <unistd.h>
 // On APFS, capacity minus free counts the entire container, including sibling volumes.
 uint64_t volume_bytes(const char *path) {
@@ -71,6 +73,28 @@ uint64_t private_bytes(const char *path) {
     if (getattrlist(path, &attrs, &result, sizeof result, FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW_ANY)
         || !(result.valid.forkattr & ATTR_CMNEXT_PRIVATESIZE)) return UINT64_MAX;
     return result.bytes;
+}
+
+bool file_volume(int fd, uint8_t *uuid) {
+    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID };
+    struct { uint32_t length; attribute_set_t valid; uuid_t uuid; } result = {0};
+    if (fgetattrlist(fd, &attrs, &result, sizeof result, 0)
+        || !(result.valid.volattr & ATTR_VOL_UUID) || uuid_is_null(result.uuid)) return false;
+    uuid_copy(uuid, result.uuid);
+    return true;
+}
+
+bool strata_auto_check(void) {
+    return ![NSUserDefaults.standardUserDefaults boolForKey:@"DisableAutoCheck"];
+}
+
+void strata_set_auto_check(bool enabled) {
+    [NSUserDefaults.standardUserDefaults setBool:!enabled forKey:@"DisableAutoCheck"];
+}
+
+void strata_background_worker(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 }
 
 // A zero generation (including an mmap writer) cannot validate a previous digest.

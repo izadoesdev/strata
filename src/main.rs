@@ -1,5 +1,6 @@
 mod art;
 mod bulk;
+mod cache;
 mod cli;
 mod commands;
 mod duplicates;
@@ -18,6 +19,13 @@ use std::{
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
+
+const AUTO_MIN: u64 = 10_000_000;
+
+unsafe extern "C" {
+    fn strata_auto_check() -> bool;
+    fn strata_set_auto_check(enabled: bool);
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
 enum Page {
@@ -67,7 +75,7 @@ struct Job {
 type ScanResult = Result<Outcome, String>;
 enum Outcome {
     Scanned(Arc<Index>),
-    Hashed { failed: u64 },
+    Hashed { min: u64, failed: u64 },
 }
 
 impl Job {
@@ -104,6 +112,8 @@ struct Matches {
     min: u64,
     extra: u64,
     partial: bool,
+    stats: Arc<cache::Stats>,
+    elapsed: Duration,
 }
 
 impl Matches {
@@ -127,7 +137,7 @@ struct Strata {
     job: Option<Job>,
     notice: Option<String>,
     matches: Arc<Matches>,
-    hashes: Arc<duplicates::Cache>,
+    auto_check: bool,
     view: View,
     history: Vec<View>,
     rows: Vec<u32>,
@@ -159,7 +169,7 @@ impl Strata {
             job: None,
             notice: None,
             matches: Default::default(),
-            hashes: Default::default(),
+            auto_check: unsafe { strata_auto_check() },
             view: Default::default(),
             history: vec![],
             rows: vec![],
@@ -197,12 +207,15 @@ impl Strata {
     fn change_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.stop(cx);
         self.paths = paths;
-        self.hashes = Default::default();
         self.data = Default::default();
         self.matches = Default::default();
         self.history.clear();
         self.go(Page::Overview, cx);
-        self.start(None, cx);
+        self.rescan(cx);
+    }
+
+    fn scanning(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| !job.hash)
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -228,36 +241,75 @@ impl Strata {
         }
     }
 
-    fn start(&mut self, minimum: Option<u64>, cx: &mut Context<Self>) {
+    fn rescan(&mut self, cx: &mut Context<Self>) {
         self.stop(cx);
         self.clear_selection();
         self.notice = None;
-        let job = if let Some(min) = minimum {
-            self.matches = Arc::new(Matches {
-                min,
-                partial: true,
-                ..Default::default()
-            });
-            self.history.retain(|v| !matches!(v.page, Page::Matches(_)));
+        self.watch(Job::scan(self.paths.clone()), cx);
+    }
+
+    fn check_size(&mut self, min: u64, cx: &mut Context<Self>) {
+        if self.scanning() || self.view.page != Page::Duplicates {
+            return;
+        }
+        let previous = self.matches.min;
+        if previous == 0 || (self.matches.partial && self.job.is_none()) {
+            self.check_duplicates(min, cx);
+            return;
+        }
+        self.view.min_bytes = if min > previous { min } else { 0 };
+        if min < previous {
+            // Equal-size files never span bands. Finish the current band, then extend downwards.
+            let matches = Arc::make_mut(&mut self.matches);
+            matches.min = min;
+            matches.partial = true;
+            if self.job.is_none() {
+                self.check_band(min, previous, cx);
+            }
+        }
+        self.reorder(cx);
+    }
+
+    fn check_duplicates(&mut self, min: u64, cx: &mut Context<Self>) {
+        if self.job.is_some() || self.data.files == 0 {
+            return;
+        }
+        if matches!(self.view.page, Page::Matches(_)) {
+            self.go(Page::Duplicates, cx);
+        }
+        self.matches = Arc::new(Matches {
+            min,
+            partial: true,
+            ..Default::default()
+        });
+        self.history.retain(|v| !matches!(v.page, Page::Matches(_)));
+        if self.view.page == Page::Duplicates {
+            self.notice = None;
+            self.view.min_bytes = 0;
             self.reorder(cx);
-            let index = self.data.clone();
-            let hashes = self.hashes.clone();
-            Job::spawn(true, move |worker| {
-                let files = index.candidates(min);
-                worker.candidates.store(files.len() as u64, Relaxed);
-                let failed = duplicates::find_streaming(
-                    files,
-                    |id| index.path(id),
-                    &hashes,
-                    &worker.cancel,
-                    &worker.count,
-                    |group| worker.verified.lock().unwrap().push(group),
-                );
-                Ok(Outcome::Hashed { failed })
-            })
-        } else {
-            Job::scan(self.paths.clone())
-        };
+        }
+        self.check_band(min, u64::MAX, cx);
+    }
+
+    fn check_band(&mut self, min: u64, end: u64, cx: &mut Context<Self>) {
+        let stats = self.matches.stats.clone();
+        let background = self.view.page != Page::Duplicates;
+        let index = self.data.clone();
+        let job = Job::spawn(true, move |worker| {
+            let files = index.candidates(min..end);
+            worker.candidates.store(files.len() as u64, Relaxed);
+            let cache = cache::Cache::open(stats);
+            let failed = duplicates::find_streaming(
+                files,
+                |id| index.path(id),
+                &cache,
+                &worker.cancel,
+                &worker.count,
+                min == AUTO_MIN && background,
+                |group| worker.verified.lock().unwrap().push(group),
+            );
+            Ok(Outcome::Hashed { min, failed })
+        });
         self.watch(job, cx);
     }
 
@@ -323,7 +375,7 @@ impl Strata {
             && !self.view.reverse;
         let matches = Arc::make_mut(&mut self.matches);
         for group in groups {
-            if append {
+            if append && self.data[group[0]].size >= self.view.min_bytes {
                 self.rows.push(group[0]);
             }
             matches.add(&self.data, group);
@@ -338,6 +390,7 @@ impl Strata {
             && job.hash
         {
             self.publish_matches(&job.progress, cx);
+            Arc::make_mut(&mut self.matches).elapsed += job.start.elapsed();
         }
         match result {
             Ok(Outcome::Scanned(index)) => {
@@ -353,12 +406,22 @@ impl Strata {
                     self.view = View::default();
                 }
                 self.view.scroll = Default::default();
+                if self.view.page == Page::Duplicates {
+                    self.view.min_bytes = 0;
+                }
                 self.reset(cx);
+                if self.auto_check && !self.data.stopped {
+                    self.check_duplicates(AUTO_MIN, cx);
+                }
             }
-            Ok(Outcome::Hashed { failed }) => {
+            Ok(Outcome::Hashed { min, failed }) => {
                 let matches = Arc::make_mut(&mut self.matches);
-                matches.failed = failed;
-                matches.partial = false;
+                matches.failed += failed;
+                let requested = matches.min;
+                matches.partial = requested < min;
+                if requested < min {
+                    return self.check_band(requested, min, cx);
+                }
                 if self.view.page == Page::Duplicates {
                     self.refresh(cx);
                 }
@@ -435,7 +498,9 @@ impl Strata {
         let data = data.clone();
         let matches = self.matches.clone();
         let work = move |mut ids: Vec<u32>| {
-            if min_bytes > 0 || cutoff.is_some() {
+            if page == Page::Duplicates && min_bytes > 0 {
+                ids.retain(|&i| data[i].size >= min_bytes);
+            } else if min_bytes > 0 || cutoff.is_some() {
                 ids.retain(|&i| data[i].bytes >= min_bytes && data[i].idle_before(cutoff));
             }
             if !query.is_empty() {

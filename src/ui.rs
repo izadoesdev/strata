@@ -350,8 +350,9 @@ impl Strata {
 
     fn titlebar(&self, side: bool, width: f32, cx: &mut Context<Self>) -> Div {
         let small = width < 580.;
-        let scanning = self.job.is_some();
-        let finish = self.job.as_ref().is_some_and(|j| !j.hash);
+        let finish = self.scanning();
+        let scanning = finish
+            || self.job.is_some() && matches!(self.view.page, Page::Duplicates | Page::Matches(_));
         let source = self.source();
         row()
             .flex_none()
@@ -493,11 +494,11 @@ impl Strata {
                             SUB,
                         ))
                     })
-                    .on_click(cx.listener(|s, _, w, cx| {
-                        if s.job.is_some() {
+                    .on_click(cx.listener(move |s, _, w, cx| {
+                        if scanning {
                             s.execute(&Command::Finish, w, cx)
                         } else {
-                            s.start(None, cx)
+                            s.rescan(cx)
                         }
                     })),
             )
@@ -823,9 +824,21 @@ impl Strata {
                     } else {
                         format!("{} skipped", count(self.matches.failed as usize))
                     };
+                    let extra =
+                        if self.view.min_bytes > self.matches.min || !self.view.query.is_empty() {
+                            self.rows.iter().fold(0u64, |sum, &i| {
+                                sum.saturating_add(
+                                    self.data[i]
+                                        .size
+                                        .saturating_mul(self.matches.groups[&i].len() as u64 - 1),
+                                )
+                            })
+                        } else {
+                            self.matches.extra
+                        };
                     format!(
                         "{} in extra copies   ·   SHA-256 verified   ·   {status}",
-                        bytes(self.matches.extra)
+                        bytes(extra)
                     )
                 };
             }
@@ -902,33 +915,71 @@ impl Strata {
                     ),
             );
         }
-        if page == Page::Duplicates && self.job.is_none() && self.data.files > 0 {
-            let mut controls = row().gap(px(6.));
-            for (min, title) in [
-                (10_000_000, "10 MB+"),
-                (1_000_000, "1 MB+"),
-                (1, "All sizes"),
-            ] {
+        if page == Page::Duplicates && !self.scanning() && self.data.files > 0 {
+            let mut controls = row().gap(px(5.));
+            let visible = self.view.min_bytes.max(self.matches.min);
+            for (min, title) in [(AUTO_MIN, "10 MB+"), (1_000_000, "1 MB+"), (1, "All sizes")] {
+                let active = visible == min;
                 controls = controls.child(
                     button(("hash", min as usize))
-                        .bg(rgb(if self.matches.min == min {
-                            0x493723
-                        } else {
-                            LINE
-                        }))
-                        .child(label(
-                            title,
-                            12.,
-                            if self.matches.min == min { GOLD } else { TEXT },
+                        .h(px(26.))
+                        .bg(rgb(if active { 0x493723 } else { LINE }))
+                        .child(label(title, 12., if active { GOLD } else { TEXT }))
+                        .tooltip(tip(
+                            "Show matches of this size. Only unchecked sizes need more work.",
                         ))
-                        .tooltip(tip("Check file contents for matches"))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if s.job.is_none() {
-                                s.start(Some(min), cx)
-                            }
-                        })),
+                        .on_click(cx.listener(move |s, _, _, cx| s.check_size(min, cx))),
                 );
             }
+            let color = if self.auto_check { GOLD } else { SUB };
+            controls = controls
+                .child(div().flex_1())
+                .child(
+                    button("auto-check")
+                        .h(px(26.))
+                        .child(self.icon(
+                            if self.auto_check {
+                                "checkmark.square.fill"
+                            } else {
+                                "square"
+                            },
+                            14.,
+                            color,
+                        ))
+                        .child(label(
+                            if small { "Auto" } else { "Auto 10 MB+" },
+                            12.,
+                            color,
+                        ))
+                        .tooltip(tip(
+                            "Check files of 10 MB or larger in the background after each scan",
+                        ))
+                        .on_click(cx.listener(|s, _, w, cx| s.execute(&Command::AutoCheck, w, cx))),
+                )
+                .when(self.job.is_none(), |d| {
+                    d.child(
+                        button("verify")
+                            .h(px(26.))
+                            .child(self.icon("arrow.clockwise", 13., SUB))
+                            .when(!small, |d| {
+                                d.child(label(
+                                    if self.matches.partial {
+                                        "Resume"
+                                    } else {
+                                        "Recheck"
+                                    },
+                                    12.,
+                                    SUB,
+                                ))
+                            })
+                            .tooltip(tip(
+                                "Recheck files from this scan, reusing unchanged hashes   ⇧⌘D",
+                            ))
+                            .on_click(
+                                cx.listener(|s, _, w, cx| s.execute(&Command::Recheck, w, cx)),
+                            ),
+                    )
+                });
             h = h.child(controls);
         }
         h
@@ -1369,7 +1420,7 @@ impl Strata {
                 if self.selectable() {
                     items.push(Command::All);
                 }
-                if self.selection.count > 0 && self.job.is_none() {
+                if self.selection.count > 0 && !self.scanning() {
                     items.push(Command::Trash)
                 }
             }
@@ -1668,13 +1719,23 @@ impl Strata {
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> Div {
-        let filtered =
-            !self.view.query.is_empty() || self.view.idle_days > 0 || self.view.min_bytes > 0;
+        let filtered = !self.view.query.is_empty()
+            || self.view.idle_days > 0
+            || self.view.min_bytes
+                > if self.view.page == Page::Duplicates {
+                    self.matches.min
+                } else {
+                    0
+                };
         let text = if self.filter_task.is_some() {
             "Filtering…"
         } else if filtered {
             "No matches in this view"
-        } else if let Some(j) = &self.job {
+        } else if let Some(j) = self
+            .job
+            .as_ref()
+            .filter(|j| !j.hash || self.view.page == Page::Duplicates)
+        {
             if j.hash {
                 "Checking matching file contents…"
             } else {
@@ -1686,6 +1747,7 @@ impl Strata {
             match self.view.page {
                 Page::Review => "No generated folders to review",
                 Page::Duplicates if self.matches.min == 0 => "No files checked yet",
+                Page::Duplicates if self.matches.partial => "Stopped before finding any matches",
                 Page::Duplicates => "No matching file contents at this size",
                 Page::Worktrees => "No linked worktrees found",
                 Page::Repos => "No repositories found",
@@ -1726,7 +1788,7 @@ impl Strata {
 
     fn footer(&self, small: bool, cx: &mut Context<Self>) -> Div {
         let skipped = self.data.errors.len() + self.data.missed as usize;
-        if self.selection.count > 0 && self.job.is_none() {
+        if self.selection.count > 0 && !self.scanning() {
             return row()
                 .flex_none()
                 .h(px(40.))
@@ -1788,9 +1850,15 @@ impl Strata {
                 let total = j.progress.candidates.load(Relaxed);
                 if total == 0 {
                     "Grouping files by size…".into()
+                } else if self.view.page == Page::Duplicates {
+                    format!(
+                        "{count} of {}   ·   {} read   ·   {secs:.1}s",
+                        self::count(total as usize),
+                        bytes(self.matches.stats.bytes_read.load(Relaxed))
+                    )
                 } else {
                     format!(
-                        "Checked {count} of {}   ·   {secs:.1}s",
+                        "Duplicates   ·   {count} of {}   ·   {secs:.1}s",
                         self::count(total as usize)
                     )
                 }
@@ -1801,6 +1869,13 @@ impl Strata {
             }
         } else if let Some(s) = &self.notice {
             s.clone()
+        } else if self.view.page == Page::Duplicates && self.matches.min > 0 {
+            format!(
+                "{} cached   ·   {} read   ·   {:.2}s",
+                count(self.matches.stats.reused.load(Relaxed) as usize),
+                bytes(self.matches.stats.bytes_read.load(Relaxed)),
+                self.matches.elapsed.as_secs_f32()
+            )
         } else {
             format!(
                 "{}{} files   ·   {:.1}s",
@@ -1835,7 +1910,24 @@ impl Strata {
                     .child(message.clone()),
             )
             .child(div().flex_1())
-            .when(!small && !self.live(), |d| {
+            .when(
+                self.job.as_ref().is_some_and(|j| j.hash)
+                    && !matches!(self.view.page, Page::Duplicates | Page::Matches(_)),
+                |d| {
+                    d.child(
+                        button("checking")
+                            .h(px(24.))
+                            .child(label(
+                                format!("{} groups", count(self.matches.groups.len())),
+                                11.5,
+                                GOLD,
+                            ))
+                            .tooltip(tip("View duplicates"))
+                            .on_click(cx.listener(|s, _, _, cx| s.go(Page::Duplicates, cx))),
+                    )
+                },
+            )
+            .when(!small && self.job.is_none(), |d| {
                 d.child(label(
                     if self.view.page == Page::Duplicates {
                         "Logical sizes include shared blocks"
