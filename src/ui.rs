@@ -76,6 +76,23 @@ pub(super) fn bytes(n: u64) -> String {
     let p = usize::from(val < 100. && unit != "B");
     format!("{val:.p$} {unit}")
 }
+pub(super) fn usage_note(index: &Index, used: u64) -> String {
+    let mut note = format!("macOS reports {} used. ", bytes(used));
+    if let Some(n) = index.system_and_data {
+        note.push_str(&format!(
+            "{} is outside the System and Data volumes. ",
+            bytes(used - n)
+        ));
+    }
+    let volumes = index.system_and_data.unwrap_or(used);
+    let total = index.total();
+    if volumes != total {
+        let comparison = if volumes > total { "less" } else { "more" };
+        note.push_str(&format!("Files account for {} {comparison} than the scanned volumes. Skipped paths, snapshots and shared blocks can affect the totals.", bytes(volumes.abs_diff(total))));
+    }
+    note
+}
+
 fn count(n: usize) -> String {
     if n < 1000 {
         n.to_string()
@@ -83,7 +100,7 @@ fn count(n: usize) -> String {
         format!("{},{:03}", count(n / 1000), n % 1000)
     }
 }
-fn age(time: u32) -> String {
+pub(super) fn age(time: u32) -> String {
     if time == 0 {
         return "Unknown".into();
     }
@@ -450,7 +467,7 @@ impl Strata {
                     .tooltip(tip(if finish {
                         "Use results so far   ⌘."
                     } else if scanning {
-                        "Stop checking"
+                        "Stop and keep verified matches   ⌘."
                     } else {
                         "Rescan   ⌘R"
                     }))
@@ -477,10 +494,8 @@ impl Strata {
                         ))
                     })
                     .on_click(cx.listener(|s, _, w, cx| {
-                        if s.job.as_ref().is_some_and(|j| !j.hash) {
+                        if s.job.is_some() {
                             s.execute(&Command::Finish, w, cx)
-                        } else if s.job.is_some() {
-                            s.stop(cx)
                         } else {
                             s.start(None, cx)
                         }
@@ -492,6 +507,7 @@ impl Strata {
         let total: u64 = items.iter().map(|(_, n)| n).sum();
         let small = width < 590.;
         let capacity = self.data.capacity;
+        let used = self.data.startup_used();
         let mut graph = row()
             .h(px(if small { 15. } else { 20. }))
             .gap(px(2.))
@@ -574,6 +590,27 @@ impl Strata {
                     )
                     .child(div().flex_1())
                     .when_some(capacity, |d, (cap, free)| {
+                        if let Some(used) = used {
+                            let mut summary = format!("{} free", bytes(free));
+                            if !small {
+                                summary.push_str(&format!(
+                                    "   ·   {} difference",
+                                    bytes(used.abs_diff(total))
+                                ));
+                            }
+                            let color = if self.view.show_usage { GOLD } else { SUB };
+                            return d.child(
+                                button("usage")
+                                    .px(px(4.))
+                                    .child(label(summary, 12., SUB))
+                                    .child(self.icon("info.circle", 14., color))
+                                    .tooltip(tip("Compare the scan with macOS disk usage"))
+                                    .on_click(cx.listener(|s, _, _, cx| {
+                                        s.view.show_usage = !s.view.show_usage;
+                                        cx.notify()
+                                    })),
+                            );
+                        }
                         d.child(label(
                             if small {
                                 format!("{} free", bytes(free))
@@ -605,7 +642,128 @@ impl Strata {
                     )))),
             )
             .child(graph)
-            .when(show_key, |d| d.child(key))
+            .when(show_key && !self.view.show_usage, |d| d.child(key))
+            .when_some(used.filter(|_| self.view.show_usage), |d, used| {
+                let note = usage_note(&self.data, used);
+                d.child(
+                    row()
+                        .gap(px(9.))
+                        .p(px(9.))
+                        .rounded(px(6.))
+                        .bg(rgb(SIDE))
+                        .child(
+                            label(note.clone(), 12., SUB)
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .line_height(px(16.)),
+                        )
+                        .child(
+                            button("collapse")
+                                .p_0()
+                                .w(px(18.))
+                                .child(self.icon("xmark", 11., MUTED))
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.view.show_usage = false;
+                                    cx.notify()
+                                })),
+                        )
+                        .child(readout(Some(note))),
+                )
+            })
+    }
+
+    fn tabs(&self, width: f32, cx: &mut Context<Self>) -> Div {
+        let mut tabs = row()
+            .flex_none()
+            .px(px(if width < 550. { 9. } else { 16. }))
+            .gap(px(4.))
+            .h(px(31.))
+            .mb(px(7.));
+        for (i, page) in PAGES.into_iter().enumerate() {
+            if width < 540. && matches!(page, Page::Browse | Page::Large | Page::Repos) {
+                continue;
+            }
+            let active = page == self.view.page
+                || matches!(
+                    (page, self.view.page),
+                    (Page::Duplicates, Page::Matches(_)) | (Page::Browse, Page::Folder(_))
+                );
+            let (name, icon) = page.title();
+            let color = if active { GOLD } else { SUB };
+            let title = if page == Page::Repos { "Repos" } else { name };
+            tabs = tabs.child(
+                button(("tab", i))
+                    .h(px(27.))
+                    .px(px(7.))
+                    .gap(px(5.))
+                    .when(active, |d| d.bg(rgb(0x382f24)))
+                    .when(width >= 670. || (425. ..540.).contains(&width), |d| {
+                        d.child(self.icon(icon, 13., color))
+                    })
+                    .child(label(title, 12., color).font_weight(FontWeight::MEDIUM))
+                    .tooltip(tip(format!("{name}   ⌘{}", i + 1)))
+                    .on_click(cx.listener(move |s, _, _, cx| s.go(page, cx))),
+            );
+        }
+        tabs
+    }
+
+    fn filters(&self, cx: &mut Context<Self>) -> Div {
+        let mut filters = row().flex_none().gap(px(4.));
+        for (i, (text, min, days)) in [
+            ("100 MB+", 100_000_000, 0),
+            ("1 GB+", 1_000_000_000, 0),
+            ("30d idle", 0, 30),
+            ("90d idle", 0, 90),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let active = if days > 0 {
+                self.view.idle_days == days
+            } else {
+                self.view.min_bytes == min
+            };
+            if i == 2 {
+                filters = filters.child(div().w(px(1.)).h(px(14.)).mx(px(3.)).bg(rgb(LINE)))
+            }
+            let tip_text = if days > 0 {
+                format!(
+                    "Last access or modification more than {days} days ago. Unknown dates are excluded."
+                )
+            } else {
+                format!("At least {} allocated on disk", bytes(min))
+            };
+            filters = filters.child(
+                button(("filter-size-age", i))
+                    .h(px(24.))
+                    .px(px(7.))
+                    .bg(rgb(if active { 0x443423 } else { 0x242529 }))
+                    .child(label(text, 11.5, if active { GOLD } else { SUB }))
+                    .tooltip(tip(tip_text))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if days > 0 {
+                            s.view.idle_days = if active { 0 } else { days }
+                        } else {
+                            s.view.min_bytes = if active { 0 } else { min }
+                        }
+                        s.searching = false;
+                        s.reorder(cx)
+                    })),
+            );
+        }
+        filters
+    }
+
+    fn generated_button(&self, small: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        button("generated")
+            .h(px(27.))
+            .bg(rgb(0x382f24))
+            .child(self.icon("hammer", 14., GOLD))
+            .when(!small, |d| d.child(label("Review generated", 12., GOLD)))
+            .tooltip(tip("Review generated files in these projects   ⇧⌘G"))
+            .on_click(cx.listener(|s, _, w, cx| s.execute(&Command::Generated, w, cx)))
     }
 
     fn heading(&self, small: bool, cx: &mut Context<Self>) -> Div {
@@ -630,10 +788,20 @@ impl Strata {
             Page::Browse => detail = self.source(),
             Page::Review => {
                 let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
-                detail = format!(
-                    "{} to review. Shared files may free less space.",
-                    bytes(total)
-                )
+                if self.view.projects.is_empty() {
+                    detail = format!(
+                        "{} to review. Shared files may free less space.",
+                        bytes(total)
+                    );
+                } else {
+                    name = "Generated files".into();
+                    let scope = if self.view.projects.len() == 1 {
+                        display_path(&self.data.path(self.view.projects[0]))
+                    } else {
+                        format!("{} projects", count(self.view.projects.len()))
+                    };
+                    detail = format!("{} to review   ·   {scope}", bytes(total));
+                }
             }
             Page::Worktrees => {
                 let total: u64 = self.rows.iter().map(|&i| self.data[i].bytes).sum();
@@ -642,17 +810,24 @@ impl Strata {
                     bytes(total)
                 )
             }
-            Page::Repos => detail = "Includes dependencies and build output.".into(),
+            Page::Repos => detail = "Select projects to review just their generated files.".into(),
             Page::Large => detail = "Files using at least 10 MB on disk.".into(),
             Page::Duplicates => {
-                detail = if self.matches.min > 0 {
-                    format!(
-                        "Identical contents verified by SHA-256   ·   {} skipped",
-                        count(self.matches.failed as usize)
-                    )
-                } else {
+                detail = if self.matches.min == 0 {
                     "Choose a minimum size to compare file contents with SHA-256.".into()
-                }
+                } else {
+                    let status = if self.job.as_ref().is_some_and(|j| j.hash) {
+                        "Checking…".into()
+                    } else if self.matches.partial {
+                        "Partial check".into()
+                    } else {
+                        format!("{} skipped", count(self.matches.failed as usize))
+                    };
+                    format!(
+                        "{} in extra copies   ·   SHA-256 verified   ·   {status}",
+                        bytes(self.matches.extra)
+                    )
+                };
             }
             Page::Matches(_) => {
                 detail = "Check the locations and metadata before removing a copy.".into()
@@ -674,10 +849,16 @@ impl Strata {
                 detail = format!("{} on disk", bytes(self.data.totals[k as usize]))
             }
         }
+        let filters = matches!(
+            page,
+            Page::Review | Page::Worktrees | Page::Repos | Page::Large | Page::Category(_)
+        );
         let title = row().gap(px(8.))
             .child(clip().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).child(name.clone()))
             .child(label(count(self.rows.len()),12.,MUTED).flex_none())
             .child(div().flex_1())
+            .when(filters && !small,|d|d.child(self.filters(cx)))
+            .when(matches!(page,Page::Folder(_)) && self.selection.count==0 && self.can_review(), |d| d.child(self.generated_button(small,cx)))
             .when(matches!(page,Page::Matches(_)), |d| d.child(button("keep")
                 .child(label("Select all but newest",12.,GOLD))
                 .on_click(cx.listener(|s,_,w,cx|s.execute(&Command::KeepNewest,w,cx)))))
@@ -698,6 +879,29 @@ impl Strata {
                     .line_clamp(2)
                     .text_ellipsis(),
             );
+        if filters && small {
+            h = h.child(self.filters(cx))
+        }
+        if page == Page::Duplicates
+            && let Some(job) = self.job.as_ref().filter(|j| j.hash)
+        {
+            let total = job.progress.candidates.load(Relaxed).max(1);
+            let ratio = (job.progress.count.load(Relaxed) as f32 / total as f32).min(1.);
+            h = h.child(
+                div()
+                    .h(px(3.))
+                    .w_full()
+                    .bg(rgb(LINE))
+                    .rounded(px(2.))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(ratio))
+                            .bg(rgb(GOLD))
+                            .rounded(px(2.)),
+                    ),
+            );
+        }
         if page == Page::Duplicates && self.job.is_none() && self.data.files > 0 {
             let mut controls = row().gap(px(6.));
             for (min, title) in [
@@ -783,7 +987,15 @@ impl Strata {
         for (sort, name, w) in [
             (Sort::Name, if overview { "Locations" } else { "Name" }, 0.),
             (Sort::Last, "Last used", 88.),
-            (Sort::Size, "Size", 96.),
+            (
+                Sort::Size,
+                if self.view.page == Page::Duplicates {
+                    "Size each"
+                } else {
+                    "Size"
+                },
+                96.,
+            ),
         ] {
             if sort == Sort::Last && width < 535. {
                 continue;
@@ -882,7 +1094,8 @@ impl Strata {
                 symbol = "folder.fill";
                 color = 0x85bafa
             }
-            if self.data.worktrees.contains(&id) {
+            let project = self.data.projects.get(&id);
+            if project.is_some_and(|p| p.worktree) {
                 symbol = Page::Worktrees.title().1;
                 color = GREEN;
                 let repo = path
@@ -898,7 +1111,7 @@ impl Strata {
                     name = format!("{base}-{}…", &suffix[..4]);
                 }
                 name = format!("{repo}   /   {name}");
-            } else if self.data.repos.contains(&id) {
+            } else if project.is_some() {
                 symbol = Page::Repos.title().1;
                 color = 0xc1a4ff;
             } else if n.dir()
@@ -908,9 +1121,10 @@ impl Strata {
                 name = format!("{}   /   {name}", parent.to_string_lossy());
             }
             if matches!(page, Page::Worktrees | Page::Repos | Page::Overview)
-                && let Some(usage) = self.data.project_usage.get(&id)
+                && let Some(project) = project
             {
-                let parts = usage
+                let parts = project
+                    .usage
                     .iter()
                     .map(|(k, n)| format!("{} {}", k.style().0, bytes(*n)))
                     .collect::<Vec<_>>();
@@ -1148,6 +1362,9 @@ impl Strata {
                     if !group {
                         items.push(Command::Focus)
                     }
+                }
+                if self.can_review() {
+                    items.push(Command::Generated)
                 }
                 if self.selectable() {
                     items.push(Command::All);
@@ -1451,9 +1668,11 @@ impl Strata {
     }
 
     fn empty(&self, cx: &mut Context<Self>) -> Div {
+        let filtered =
+            !self.view.query.is_empty() || self.view.idle_days > 0 || self.view.min_bytes > 0;
         let text = if self.filter_task.is_some() {
             "Filtering…"
-        } else if !self.view.query.is_empty() {
+        } else if filtered {
             "No matches in this view"
         } else if let Some(j) = &self.job {
             if j.hash {
@@ -1483,12 +1702,15 @@ impl Strata {
             .text_color(rgb(SUB))
             .child(self.icon("tray", 28., MUTED))
             .child(text)
-            .when(!self.view.query.is_empty(), |d| {
+            .when(filtered, |d| {
                 d.child(
                     button("reset")
-                        .child(label("Clear filter", 13., GOLD))
+                        .child(label("Clear filters", 13., GOLD))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.view.query.clear();
+                            s.view.min_bytes = 0;
+                            s.view.idle_days = 0;
+                            s.searching = false;
                             s.reorder(cx)
                         })),
                 )
@@ -1530,6 +1752,9 @@ impl Strata {
                 ))
                 .child(label(bytes(self.selection.bytes), 12., SUB))
                 .child(div().flex_1())
+                .when(self.can_review(), |d| {
+                    d.child(self.generated_button(small, cx))
+                })
                 .when(!small, |d| {
                     d.child(
                         button("copy-selection")
@@ -1560,7 +1785,15 @@ impl Strata {
             let count = count(j.progress.count.load(Relaxed) as usize);
             let secs = j.start.elapsed().as_secs_f32();
             if j.hash {
-                format!("Checked {count} files   ·   {secs:.1}s")
+                let total = j.progress.candidates.load(Relaxed);
+                if total == 0 {
+                    "Grouping files by size…".into()
+                } else {
+                    format!(
+                        "Checked {count} of {}   ·   {secs:.1}s",
+                        self::count(total as usize)
+                    )
+                }
             } else if self.live() {
                 format!("Scanning   ·   {count} items   ·   {secs:.1}s")
             } else {
@@ -1603,7 +1836,15 @@ impl Strata {
             )
             .child(div().flex_1())
             .when(!small && !self.live(), |d| {
-                d.child(label("Sizes include shared space", 11.5, MUTED))
+                d.child(label(
+                    if self.view.page == Page::Duplicates {
+                        "Logical sizes include shared blocks"
+                    } else {
+                        "Sizes include shared space"
+                    },
+                    11.5,
+                    MUTED,
+                ))
             })
             .when(skipped > 0, |d| {
                 d.child(
@@ -1635,6 +1876,7 @@ impl Render for Strata {
             .min_w_0()
             .h_full()
             .child(self.titlebar(side, width, cx))
+            .when(!side, |d| d.child(self.tabs(width, cx)))
             .when(overview, |d| {
                 d.child(self.chart(width, !side && !short, cx))
             });

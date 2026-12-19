@@ -34,7 +34,7 @@ void strata_readout(const char *value, double x, double y, double width, double 
         view.accessibilityElement = YES;
         view.accessibilityRole = NSAccessibilityGroupRole;
         view.accessibilityLabel = @"Storage";
-        view.accessibilityHelp = @"Command O chooses drives. Command R scans again. Command F filters. Command K lists commands. Use arrow keys to select and navigate. Command A selects all. Command Delete reviews items for Trash. Command Shift R reveals the selection in Finder.";
+        view.accessibilityHelp = @"Command O chooses drives. Command R scans again. Command F filters. Command K lists commands. Use arrow keys to select and navigate. Command A selects all. Command Shift G reviews generated files in selected projects. Command period keeps the results so far. Command Delete reviews items for Trash. Command Shift R reveals the selection in Finder.";
     }
     if (!value) {
         if (items.count > next) [items removeObjectsInRange:NSMakeRange(next, items.count - next)];
@@ -53,6 +53,16 @@ void strata_readout(const char *value, double x, double y, double width, double 
 
 #include <sys/attr.h>
 #include <unistd.h>
+// On APFS, capacity minus free counts the entire container, including sibling volumes.
+uint64_t volume_bytes(const char *path) {
+    struct attrlist attrs = { .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS, .volattr = ATTR_VOL_INFO | ATTR_VOL_SPACEUSED };
+    struct { uint32_t length; attribute_set_t valid; off_t bytes; } result = {0};
+    if (getattrlist(path, &attrs, &result, sizeof result, FSOPT_NOFOLLOW_ANY)
+        || !(result.valid.volattr & ATTR_VOL_SPACEUSED) || result.bytes < 0) return UINT64_MAX;
+    return (uint64_t)result.bytes;
+}
+
 // Exclusive allocation is expensive. Request it only for large files.
 uint64_t private_bytes(const char *path) {
     struct attrlist attrs = { .bitmapcount=ATTR_BIT_MAP_COUNT,

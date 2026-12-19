@@ -8,7 +8,7 @@ use std::{
     os::{
         fd::AsRawFd,
         macos::fs::MetadataExt as _,
-        unix::fs::{MetadataExt, OpenOptionsExt},
+        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::PathBuf,
     sync::{
@@ -17,7 +17,8 @@ use std::{
     },
 };
 
-const PREFIX: u64 = 16 * 1024;
+const SAMPLE: u64 = 16 * 1024;
+const LARGE: u64 = 1_000_000;
 type Stamp = (u64, u64, i64, i64, i64, i64, u64);
 type DigestKey = (Stamp, u32);
 
@@ -65,8 +66,8 @@ fn hash(
         return None;
     }
 
-    // Only reuse full hashes of large files. Prefix reads always check the current path.
-    let version = if expected.is_some() && size >= 1_000_000 {
+    // Only reuse full hashes of large files. Samples always check the current path.
+    let version = if expected.is_some() && size >= LARGE {
         generation(&file)
     } else {
         0
@@ -77,10 +78,14 @@ fn hash(
         return (stamp(&file.metadata().ok()?) == before && generation(&file) == version)
             .then_some((digest, before));
     }
+    // Archives and build outputs often have identical headers. Split the same sample across both ends.
+    let both_ends = expected.is_none() && size >= LARGE;
     let mut remaining = if expected.is_some() {
         size
+    } else if both_ends {
+        SAMPLE / 2
     } else {
-        size.min(PREFIX)
+        size.min(SAMPLE)
     };
     let mut buffer = vec![0; remaining.min(256 * 1024) as usize];
     let mut digest = Sha256::new();
@@ -92,6 +97,10 @@ fn hash(
         file.read_exact(&mut buffer[..len]).ok()?;
         digest.update(&buffer[..len]);
         remaining -= len as u64;
+    }
+    if both_ends {
+        file.read_exact_at(&mut buffer, size - SAMPLE / 2).ok()?;
+        digest.update(&buffer);
     }
     if stamp(&file.metadata().ok()?) != before {
         return None;
@@ -106,31 +115,52 @@ fn hash(
     Some((digest, before))
 }
 
-/// Compare nonempty data forks by logical size, prefix, then full SHA-256.
+/// Compare nonempty data forks by logical size, sample, then full SHA-256.
 pub fn find(
-    mut candidates: Vec<(u64, u32)>,
+    candidates: Vec<(u64, u32)>,
     path: impl Fn(u32) -> PathBuf + Sync,
     cache: &Cache,
     cancel: &AtomicBool,
     checked: &AtomicU64,
 ) -> (Vec<Vec<u32>>, u64) {
+    let groups = Mutex::new(Vec::new());
+    let failed = find_streaming(candidates, path, cache, cancel, checked, |group| {
+        groups.lock().unwrap().push(group);
+    });
+    if cancel.load(Relaxed) {
+        (vec![], 0)
+    } else {
+        (groups.into_inner().unwrap(), failed)
+    }
+}
+
+/// Publish complete groups as workers verify them. Completion order can differ from size order.
+pub fn find_streaming(
+    mut candidates: Vec<(u64, u32)>,
+    path: impl Fn(u32) -> PathBuf + Sync,
+    cache: &Cache,
+    cancel: &AtomicBool,
+    checked: &AtomicU64,
+    publish: impl Fn(Vec<u32>) + Sync,
+) -> u64 {
     if cancel.load(Relaxed) || candidates.is_empty() {
-        return (vec![], 0);
+        return 0;
     }
     let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(4).build() else {
-        return (vec![], candidates.len() as u64);
+        return candidates.len() as u64;
     };
     let failed = AtomicU64::new(0);
-    let groups = pool.install(|| {
-        candidates.par_sort_unstable();
+    pool.install(|| {
+        candidates.par_sort_unstable_by_key(|&(size, _)| std::cmp::Reverse(size));
         candidates
-            .par_chunk_by(|a, b| a.0 == b.0)
-            .take_any_while(|_| !cancel.load(Relaxed))
-            .flat_map_iter(|files| {
+            .chunk_by(|a, b| a.0 == b.0)
+            .take_while(|_| !cancel.load(Relaxed))
+            .par_bridge()
+            .for_each(|files| {
                 let size = files[0].0;
                 if size == 0 || files.len() == 1 {
                     checked.fetch_add(files.len() as u64, Relaxed);
-                    return vec![];
+                    return;
                 }
                 let read = |id, previous| {
                     if cancel.load(Relaxed) {
@@ -143,7 +173,7 @@ pub fn find(
                     if result.is_none() {
                         failed.fetch_add(1, Relaxed);
                     }
-                    if previous.is_some() || size <= PREFIX {
+                    if previous.is_some() || size <= SAMPLE {
                         checked.fetch_add(1, Relaxed);
                     }
                     result.map(|(digest, stamp)| (digest, stamp, id))
@@ -154,14 +184,13 @@ pub fn find(
                     .collect();
                 samples.sort_unstable();
                 samples.dedup_by_key(|(_, s, _)| (s.0, s.1));
-                let mut groups = vec![];
                 let mut eliminated = files.len();
                 for same in samples.chunk_by(|a, b| a.0 == b.0).filter(|s| s.len() > 1) {
                     if cancel.load(Relaxed) {
-                        return vec![];
+                        return;
                     }
-                    if size <= PREFIX {
-                        groups.push(same.iter().map(|r| r.2).collect());
+                    if size <= SAMPLE {
+                        publish(same.iter().map(|r| r.2).collect());
                         continue;
                     }
                     eliminated -= same.len();
@@ -171,21 +200,18 @@ pub fn find(
                         .collect();
                     full.sort_unstable();
                     for matches in full.chunk_by(|a, b| a.0 == b.0).filter(|s| s.len() > 1) {
-                        groups.push(matches.iter().map(|r| r.2).collect());
+                        if cancel.load(Relaxed) {
+                            return;
+                        }
+                        publish(matches.iter().map(|r| r.2).collect());
                     }
                 }
-                if size > PREFIX && !cancel.load(Relaxed) {
+                if size > SAMPLE && !cancel.load(Relaxed) {
                     checked.fetch_add(eliminated as u64, Relaxed);
                 }
-                groups
-            })
-            .collect()
+            });
     });
-    if cancel.load(Relaxed) {
-        (vec![], 0)
-    } else {
-        (groups, failed.into_inner())
-    }
+    failed.into_inner()
 }
 
 #[cfg(test)]
@@ -205,6 +231,9 @@ mod tests {
         let cache = Cache::default();
         fs::write(path(1), &data).unwrap();
         fs::write(path(2), &data).unwrap();
+        let mut middle = data.clone();
+        middle[600_000] = 3;
+        fs::write(path(10), &middle).unwrap();
         *data.last_mut().unwrap() = 3;
         fs::write(path(3), &data).unwrap();
         fs::hard_link(path(1), path(4)).unwrap();
@@ -216,8 +245,19 @@ mod tests {
         let mut rows = (1..=5)
             .map(|id| (data.len() as u64, id))
             .collect::<Vec<_>>();
-        rows.extend([(4, 6), (4, 7), (4, 8), (9, 9)]);
-        let (mut groups, failures) = find(rows.clone(), path, &cache, &cancel, &checked);
+        rows.extend([(4, 6), (4, 7), (4, 8), (9, 9), (data.len() as u64, 10)]);
+        let sample = |id| {
+            hash(path(id), data.len() as u64, None, &cache, &cancel)
+                .unwrap()
+                .0
+        };
+        assert_ne!(sample(1), sample(3));
+        assert_eq!(sample(1), sample(10));
+        let streamed = Mutex::new(Vec::new());
+        let failures = find_streaming(rows.clone(), path, &cache, &cancel, &checked, |group| {
+            streamed.lock().unwrap().push(group);
+        });
+        let mut groups = streamed.into_inner().unwrap();
         for g in &mut groups {
             g.sort_unstable()
         }
@@ -225,7 +265,7 @@ mod tests {
         assert_eq!(groups, [vec![1, 2], vec![6, 7]]);
         assert_eq!(failures, 2);
         assert_eq!(checked.load(Relaxed), rows.len() as u64);
-        // Same path, size and sampled prefix, changed final byte.
+        // Same path and size, changed final byte.
         let repeat = || {
             let mut matches = find(rows.clone(), path, &cache, &cancel, &AtomicU64::default()).0;
             for group in &mut matches {

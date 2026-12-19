@@ -1,7 +1,7 @@
 use crate::{
     duplicates,
     scan::{self, Index},
-    ui::bytes,
+    ui::{age, bytes, usage_note},
 };
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +18,7 @@ const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
   status       Volume capacity and free space, no scan (default)
   scan         File count and disk usage by root
   top          Largest folders, projects and files
+  large        Files using at least 10 MB on disk
   projects     Git repositories and linked worktrees
   worktrees    Linked Git worktrees
   cleanup      Review cleanup suggestions and cautions
@@ -25,7 +26,10 @@ const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
   duplicates   Verify matching file contents with SHA-256
 
 Paths default to /. Ranked lists show 10 results unless you pass --limit N.
-Duplicate checks include all nonempty files. Use --min-bytes 10000000 to start at 10 MB.
+--min-bytes N filters by disk usage. Duplicates use file length and skip empty files.
+Use --older-than DAYS with top, large, projects, worktrees or cleanup to hide recent
+items and unknown dates. Last use includes changes and access to files inside folders.
+    strata cleanup ~/Dev --older-than 30 --min-bytes 100000000
 Reports are read-only. Use -- before paths beginning with a dash.
 --json prints one object. Partial results exit 1. Invalid arguments exit 2.
 With query, send one array per line such as [\"top\",\"--limit\",\"3\"] or [\"cleanup\"].
@@ -36,6 +40,7 @@ const REPORTS: &[&str] = &[
     "status",
     "scan",
     "top",
+    "large",
     "projects",
     "worktrees",
     "cleanup",
@@ -49,6 +54,7 @@ struct Query {
     paths: Vec<PathBuf>,
     limit: Option<usize>,
     min: Option<u64>,
+    older_than: Option<u32>,
     json: bool,
 }
 
@@ -73,6 +79,12 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
                     return Err("--min-bytes needs a byte count".into());
                 }
             }
+            Some("--older-than") => {
+                q.older_than = args.next().and_then(|n| n.to_str()?.parse().ok());
+                if matches!(q.older_than, None | Some(0)) {
+                    return Err("--older-than needs a positive number of days".into());
+                }
+            }
             Some(s @ ("--help" | "-h" | "--version" | "-V")) => {
                 q.command = s.to_owned();
                 return Ok(q);
@@ -90,11 +102,18 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
     if q.command.is_empty() {
         q.command = "status".into();
     }
-    if q.min.is_some() && q.command != "duplicates" {
-        return Err("--min-bytes only applies to duplicates".into());
+    if (q.min.is_some() || q.limit.is_some())
+        && matches!(q.command.as_str(), "status" | "scan" | "query" | "help")
+    {
+        return Err("--min-bytes and --limit only apply to ranked lists".into());
     }
-    if q.limit.is_some() && matches!(q.command.as_str(), "status" | "scan" | "query") {
-        return Err("--limit only applies to ranked lists".into());
+    if q.older_than.is_some()
+        && !matches!(
+            q.command.as_str(),
+            "top" | "large" | "projects" | "worktrees" | "cleanup"
+        )
+    {
+        return Err("--older-than applies to top, large, projects, worktrees and cleanup".into());
     }
     Ok(q)
 }
@@ -224,6 +243,15 @@ fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::R
                 summary["bytes"] = index.total().into();
                 summary["scan_ms"] = json!(if reused { 0. } else { elapsed * 1000. });
                 summary["reused"] = reused.into();
+                if let Some(used) = index.startup_used() {
+                    summary["volume_used_bytes"] = used.into();
+                    if let Some(n) = index.system_and_data {
+                        summary["system_and_data_bytes"] = n.into();
+                        summary["outside_system_and_data_bytes"] = (used - n).into();
+                    }
+                    summary["used_minus_indexed_bytes"] =
+                        json!(i128::from(used) - i128::from(index.total()));
+                }
             } else {
                 let total = bytes(index.total());
                 writeln!(
@@ -231,6 +259,12 @@ fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::R
                     "{total} on disk   {} files   {elapsed:.3}s",
                     index.files
                 )?;
+            }
+            if !q.json
+                && q.command == "scan"
+                && let Some(used) = index.startup_used()
+            {
+                writeln!(out, "{}", usage_note(index, used))?;
             }
             skipped += ranked(&q, index, out, &mut rows)?;
         }
@@ -252,14 +286,18 @@ fn ranked(
     out: &mut impl Write,
     rows: &mut Vec<Value>,
 ) -> std::io::Result<u64> {
-    let limit = q.limit.unwrap_or(10);
-    let mut ids = match q.command.as_str() {
+    let limit = q
+        .limit
+        .unwrap_or(if q.command == "scan" { usize::MAX } else { 10 });
+    let min = q.min.unwrap_or(0);
+    let mut sorted: Vec<u32>;
+    let ids = match q.command.as_str() {
         "categories" => {
             let mut kinds = scan::KINDS;
             kinds.sort_by_key(|&k| Reverse(index.totals[k as usize]));
             for k in kinds.into_iter().take(limit) {
                 let size = index.totals[k as usize];
-                if size == 0 {
+                if size == 0 || size < min {
                     break;
                 }
                 let category = k.style().0;
@@ -296,41 +334,73 @@ fn ranked(
             }
             return Ok(failed);
         }
-        "scan" => index.roots.clone(),
-        "top" => index.highlights.iter().take(limit).copied().collect(),
-        "cleanup" => index.suggestions.keys().copied().collect(),
-        "worktrees" => index.worktrees.clone(),
-        "projects" => [index.repos.as_slice(), &index.worktrees].concat(),
-        _ => unreachable!(),
+        "scan" => &index.roots,
+        "top" => &index.highlights,
+        "large" => &index.large,
+        _ => {
+            sorted = match q.command.as_str() {
+                "cleanup" => index.suggestions.keys().copied().collect(),
+                "worktrees" => index.worktrees.clone(),
+                "projects" => [index.repos.as_slice(), &index.worktrees].concat(),
+                _ => unreachable!(),
+            };
+            sorted.sort_unstable_by_key(|&id| Reverse(index[id].bytes));
+            &sorted
+        }
     };
-    if q.command != "scan" && q.command != "top" {
-        ids.sort_unstable_by_key(|&id| Reverse(index[id].bytes));
-        ids.truncate(limit);
-    }
-    for id in ids {
+    let before = q.older_than.map(scan::last_used_before);
+    for id in ids
+        .iter()
+        .copied()
+        .take_while(|&id| index[id].bytes >= min)
+        .filter(|&i| index[i].idle_before(before))
+        .take(limit)
+    {
         let path = index.path(id);
         let node = &index[id];
+        let project = index.projects.get(&id);
         let note = if q.command == "cleanup" {
             index.suggestions[&id]
-        } else if index.worktrees.contains(&id) {
-            "Git worktree"
-        } else if index.repos.contains(&id) {
-            "Git repository"
+        } else if let Some(p) = project {
+            if p.worktree {
+                "Git worktree"
+            } else {
+                "Git repository"
+            }
         } else {
             ""
         };
         if q.json {
-            rows.push(json!({
+            let mut row = json!({
                 "bytes": node.bytes, "path": path.to_string_lossy(), "last_used": node.last,
                 "known_shared_bytes": index.shared.get(&id), "note": note
-            }));
+            });
+            if let Some(p) = project {
+                row["generated_bytes"] = p.generated_bytes.into();
+                row["top_categories"] = p
+                    .usage
+                    .iter()
+                    .map(|(kind, n)| json!({"category":kind.style().0, "bytes":n}))
+                    .collect();
+            }
+            rows.push(row);
         } else {
-            writeln!(
-                out,
-                "{:>10}   {}   {note}",
-                bytes(node.bytes),
-                path.display()
-            )?;
+            write!(out, "{:>10}   {}", bytes(node.bytes), path.display())?;
+            if q.command != "scan" {
+                write!(out, "   {}", age(node.last))?;
+            }
+            if !note.is_empty() {
+                write!(out, "   {note}")?;
+            }
+            if let Some(p) = project {
+                if p.generated_bytes > 0 {
+                    write!(out, "   {} generated", bytes(p.generated_bytes))?;
+                }
+                for (kind, n) in &p.usage {
+                    write!(out, "   {} {}", kind.style().0, bytes(*n))?;
+                }
+            }
+            writeln!(out)?;
         }
     }
     Ok(0)
@@ -350,7 +420,11 @@ mod tests {
         assert!(q.json);
         for bad in [
             "top --limit 0",
-            "top --min-bytes 1",
+            "scan --min-bytes 1",
+            "categories --older-than 7",
+            "cleanup --older-than 0",
+            "worktrees --older-than -7",
+            "duplicates --older-than 10",
             "duplicates --min-bytes",
             "trash",
         ] {
@@ -380,6 +454,60 @@ mod tests {
         assert_eq!(results[2]["rows"][0]["bytes"], results[0]["bytes"]);
         assert_eq!(results[3]["reused"], false);
         fs::remove_dir_all(root).unwrap()
+    }
+
+    #[test]
+    fn filters_before_limit_and_reports_project_usage() {
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("strata-ranked-{}", std::process::id()));
+        let branch = root.join("branch");
+        let packages = branch.join("node_modules");
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(
+            branch.join(".git"),
+            b"gitdir: ../main/.git/worktrees/branch",
+        )
+        .unwrap();
+        fs::write(packages.join("data"), vec![1; 65536]).unwrap();
+        let old = root.join("old.zip");
+        fs::write(&old, vec![2; 32768]).unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(time).set_accessed(time))
+            .unwrap();
+        let lines = br#"["top","--older-than","14","--limit","1"]
+["top","--older-than","14","--min-bytes","60000"]
+["worktrees","--min-bytes","60000"]
+["categories","--min-bytes","60000"]
+["large"]
+"#;
+        let mut out = vec![];
+        assert!(query(std::slice::from_ref(&root), &lines[..], &mut out).unwrap());
+        let reports: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+            .into_iter()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(reports[0]["rows"][0]["path"], old.to_str().unwrap());
+        assert_eq!(reports[1]["rows"], json!([]));
+        assert_eq!(reports[2]["rows"][0]["path"], branch.to_str().unwrap());
+        assert!(reports[2].get("volume_used_bytes").is_none());
+        assert_eq!(
+            reports[2]["rows"][0]["generated_bytes"],
+            reports[3]["rows"][0]["bytes"]
+        );
+        assert_eq!(reports[3]["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            reports[2]["rows"][0]["top_categories"][0],
+            reports[3]["rows"][0]
+        );
+        assert_eq!(reports[3]["rows"][0]["category"], "Dependencies");
+        assert_eq!(reports[4]["rows"], json!([]));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

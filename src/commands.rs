@@ -20,11 +20,14 @@ pub enum Command {
     Back,
     View(Page),
     KeepNewest,
+    Generated,
 }
 
 use Command::*;
 
-const FILE: &[Command] = &[Choose, Startup, Rescan, Finish, Open, Focus, Reveal, Trash];
+const FILE: &[Command] = &[
+    Choose, Startup, Rescan, Finish, Open, Focus, Generated, Reveal, Trash,
+];
 const EDIT: &[Command] = &[Filter, All, NoneSelected, KeepNewest, Copy];
 
 impl Command {
@@ -43,6 +46,7 @@ impl Command {
             Reveal => ("Show in Finder", "magnifyingglass", "cmd-shift-r"),
             Open => ("Open selection", "arrow.up.right.square", "cmd-down"),
             Focus => ("Scan this folder", "scope", ""),
+            Generated => ("Review generated files", "hammer", "cmd-shift-g"),
             Trash => ("Move to Trash…", "trash", "cmd-backspace"),
             Back => ("Back", "chevron.left", "cmd-["),
             View(p) => {
@@ -185,6 +189,21 @@ impl Strata {
         self.menu = None;
     }
 
+    pub fn can_review(&self) -> bool {
+        let generated = |id| {
+            self.data
+                .projects
+                .get(&id)
+                .is_some_and(|p| !p.generated.is_empty())
+        };
+        if self.selection.count == 0 {
+            return matches!(self.view.page,Page::Folder(id) if generated(id));
+        }
+        matches!(
+            self.view.page,
+            Page::Worktrees | Page::Repos | Page::Overview | Page::Folder(_)
+        ) && self.selection.ids(&self.rows).any(generated)
+    }
     pub fn commands(&self) -> Vec<Command> {
         let query = self
             .palette
@@ -195,12 +214,13 @@ impl Strata {
         let dir = selected.is_some_and(|id| self.view.page != Page::Skipped && self.data[id].dir());
         let available = |cmd: &Command| match cmd {
             Back => !self.history.is_empty(),
-            Finish => self.job.as_ref().is_some_and(|j| !j.hash),
+            Finish => self.job.is_some(),
             All => self.selectable() && !self.rows.is_empty(),
             NoneSelected => self.selection.count > 0,
             KeepNewest => matches!(self.view.page, Page::Matches(_)),
             Copy | Reveal | Open => selected.is_some(),
             Focus => dir,
+            Generated => self.can_review(),
             Trash => self.selection.count > 0 && self.job.is_none(),
             _ => true,
         };
@@ -212,6 +232,7 @@ impl Strata {
             All,
             KeepNewest,
             Focus,
+            Generated,
             Trash,
             NoneSelected,
             Filter,
@@ -242,10 +263,12 @@ impl Strata {
             Startup => self.change_paths(vec!["/".into()], cx),
             Rescan => self.start(None, cx),
             Finish => {
-                if let Some(job) = &self.job
-                    && !job.hash
-                {
-                    job.progress.finished.store(true, Relaxed);
+                if let Some(job) = &self.job {
+                    if job.hash {
+                        self.stop(cx)
+                    } else {
+                        job.progress.finished.store(true, Relaxed)
+                    }
                 }
             }
             Filter => {
@@ -311,6 +334,32 @@ impl Strata {
                 {
                     self.change_paths(vec![self.path(i)], cx)
                 }
+            }
+            Generated if self.can_review() => {
+                let projects = if self.selection.count == 0 {
+                    let Page::Folder(i) = self.view.page else {
+                        return;
+                    };
+                    vec![i]
+                } else {
+                    self.selection
+                        .ids(&self.rows)
+                        .filter(|id| {
+                            self.data
+                                .projects
+                                .get(id)
+                                .is_some_and(|p| !p.generated.is_empty())
+                        })
+                        .collect()
+                };
+                self.push_view(
+                    super::View {
+                        page: Page::Review,
+                        projects,
+                        ..Default::default()
+                    },
+                    cx,
+                )
             }
             Trash => self.confirm_trash(w, cx),
             Back => self.back(cx),
@@ -395,6 +444,10 @@ impl Strata {
             cx,
         );
         let data = self.data.clone();
+        let verify = match self.view.page {
+            Page::Matches(id) => Some((self.matches.groups[&id].clone(), self.hashes.clone())),
+            _ => None,
+        };
         self.moving = true;
         cx.spawn_in(w, async move |this, cx| {
             if confirm.await != Ok(1) {
@@ -408,6 +461,17 @@ impl Strata {
             let worker = data.clone();
             let (moved, failed, first) = smol::unblock(move || {
                 let mut moved = HashSet::new();
+                if let Some((group, cache)) = verify
+                    && !still_matches(&worker, &group, &cache)
+                {
+                    return (
+                        moved,
+                        plan.len(),
+                        Some(
+                            "Copies changed or became unavailable. Check duplicates again.".into(),
+                        ),
+                    );
+                }
                 let mut first = None;
                 for &i in &plan {
                     let path = worker.path(i);
@@ -447,6 +511,18 @@ impl Strata {
         })
         .detach();
     }
+}
+
+// The copy the user kept may have changed while the results were open.
+fn still_matches(data: &Index, ids: &[u32], cache: &duplicates::Cache) -> bool {
+    let (groups, failed) = duplicates::find(
+        ids.iter().map(|&i| (data[i].size, i)).collect(),
+        |i| data.path(i),
+        cache,
+        &Default::default(),
+        &Default::default(),
+    );
+    failed == 0 && groups.first().is_some_and(|group| group.len() == ids.len())
 }
 
 fn trash_plan(data: &Index, matches: &Matches, ids: &[u32]) -> Result<Vec<u32>, &'static str> {
@@ -497,7 +573,7 @@ fn trash_plan(data: &Index, matches: &Matches, ids: &[u32]) -> Result<Vec<u32>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{Matches, Selection, scan, trash_plan};
+    use super::{Matches, Selection, scan, still_matches, trash_plan};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
 
@@ -550,6 +626,12 @@ mod tests {
         assert!(trash_plan(&scan, &matches, &[dir, copy]).is_err());
         assert_eq!(trash_plan(&scan, &matches, &[source, dir]).unwrap(), [dir]);
         assert_eq!(trash_plan(&scan, &matches, &[copy]).unwrap(), [copy]);
+        let cache = Default::default();
+        assert!(still_matches(&scan, &[source, copy], &cache));
+        fs::write(root.join("copy"), b"diff").unwrap();
+        assert!(!still_matches(&scan, &[source, copy], &cache));
+        fs::remove_file(root.join("copy")).unwrap();
+        assert!(!still_matches(&scan, &[source, copy], &cache));
         fs::remove_dir_all(root).unwrap();
     }
 }

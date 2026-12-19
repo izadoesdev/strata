@@ -49,6 +49,10 @@ struct View {
     sort: Sort,
     reverse: bool,
     query: String,
+    min_bytes: u64,
+    idle_days: u32,
+    projects: Vec<u32>,
+    show_usage: bool,
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
 }
@@ -60,7 +64,11 @@ struct Job {
     result: smol::channel::Receiver<ScanResult>,
 }
 
-type ScanResult = Result<(Arc<Index>, Arc<Matches>), String>;
+type ScanResult = Result<Outcome, String>;
+enum Outcome {
+    Scanned(Arc<Index>),
+    Hashed { failed: u64 },
+}
 
 impl Job {
     fn scan(paths: Vec<PathBuf>) -> Self {
@@ -68,7 +76,7 @@ impl Job {
             scan::prepare().map_err(|e| {
                 format!("Could not disable cloud downloads or access time writes. {e}")
             })?;
-            scan::scan(&paths, worker).map(|index| (Arc::new(index), Arc::default()))
+            scan::scan(&paths, worker).map(|index| Outcome::Scanned(Arc::new(index)))
         })
     }
 
@@ -89,11 +97,23 @@ impl Job {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Matches {
     groups: HashMap<u32, Vec<u32>>,
     failed: u64,
     min: u64,
+    extra: u64,
+    partial: bool,
+}
+
+impl Matches {
+    fn add(&mut self, index: &Index, group: Vec<u32>) {
+        let id = group[0];
+        self.extra = self
+            .extra
+            .saturating_add(index[id].size.saturating_mul(group.len() as u64 - 1));
+        self.groups.insert(id, group);
+    }
 }
 
 enum Target {
@@ -175,6 +195,7 @@ impl Strata {
     }
 
     fn change_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.stop(cx);
         self.paths = paths;
         self.hashes = Default::default();
         self.data = Default::default();
@@ -187,9 +208,15 @@ impl Strata {
     fn stop(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.job.take() {
             job.progress.cancel.store(true, Relaxed);
+            if job.hash {
+                self.publish_matches(&job.progress, cx);
+                if self.view.page == Page::Duplicates {
+                    self.refresh(cx);
+                }
+            }
             self.notice = Some(
                 if job.hash {
-                    "Hash check stopped"
+                    "Check stopped · Verified matches kept"
                 } else if self.data.count() > 0 {
                     "Scan stopped · Showing previous results"
                 } else {
@@ -206,26 +233,27 @@ impl Strata {
         self.clear_selection();
         self.notice = None;
         let job = if let Some(min) = minimum {
+            self.matches = Arc::new(Matches {
+                min,
+                partial: true,
+                ..Default::default()
+            });
+            self.history.retain(|v| !matches!(v.page, Page::Matches(_)));
+            self.reorder(cx);
             let index = self.data.clone();
             let hashes = self.hashes.clone();
             Job::spawn(true, move |worker| {
                 let files = index.candidates(min);
-                let (groups, failed) = duplicates::find(
+                worker.candidates.store(files.len() as u64, Relaxed);
+                let failed = duplicates::find_streaming(
                     files,
                     |id| index.path(id),
                     &hashes,
                     &worker.cancel,
                     &worker.count,
+                    |group| worker.verified.lock().unwrap().push(group),
                 );
-                let groups = groups.into_iter().map(|ids| (ids[0], ids)).collect();
-                Ok((
-                    index,
-                    Arc::new(Matches {
-                        groups,
-                        failed,
-                        min,
-                    }),
-                ))
+                Ok(Outcome::Hashed { failed })
             })
         } else {
             Job::scan(self.paths.clone())
@@ -239,7 +267,7 @@ impl Strata {
         let hash = job.hash;
         self.job = Some(job);
         if let Ok(result) = rx.try_recv() {
-            return self.accept(result, hash, cx);
+            return self.accept(result, cx);
         }
         cx.spawn(async move |this, cx| {
             loop {
@@ -250,7 +278,14 @@ impl Strata {
                 .await;
                 let Some(result) = ready else {
                     if progress.cancel.load(Relaxed)
-                        || this.update(cx, |_, cx| cx.notify()).is_err()
+                        || this
+                            .update(cx, |s, cx| {
+                                if hash && s.filter_task.is_none() && s.menu.is_none() {
+                                    s.publish_matches(&progress, cx);
+                                }
+                                cx.notify();
+                            })
+                            .is_err()
                     {
                         break;
                     }
@@ -265,7 +300,7 @@ impl Strata {
                     {
                         return;
                     }
-                    s.accept(result, hash, cx);
+                    s.accept(result, cx);
                 })
                 .ok();
                 break;
@@ -275,29 +310,56 @@ impl Strata {
         cx.notify();
     }
 
-    fn accept(&mut self, result: ScanResult, hash: bool, cx: &mut Context<Self>) {
-        self.job = None;
+    fn publish_matches(&mut self, progress: &Progress, cx: &mut Context<Self>) {
+        let groups = std::mem::take(&mut *progress.verified.lock().unwrap());
+        if groups.is_empty() {
+            return;
+        }
+        // Append live results so a group never moves under the pointer. Sort once at completion.
+        let list = self.view.page == Page::Duplicates;
+        let append = list
+            && self.view.query.is_empty()
+            && self.view.sort == Sort::Size
+            && !self.view.reverse;
+        let matches = Arc::make_mut(&mut self.matches);
+        for group in groups {
+            if append {
+                self.rows.push(group[0]);
+            }
+            matches.add(&self.data, group);
+        }
+        if list && !append {
+            self.refresh(cx)
+        }
+    }
+
+    fn accept(&mut self, result: ScanResult, cx: &mut Context<Self>) {
+        if let Some(job) = self.job.take()
+            && job.hash
+        {
+            self.publish_matches(&job.progress, cx);
+        }
         match result {
-            Ok((index, matches)) => {
+            Ok(Outcome::Scanned(index)) => {
                 self.data = index;
-                self.matches = matches;
-                if !hash {
-                    self.history.clear();
-                    let page = match self.view.page {
-                        Page::Folder(_) | Page::Matches(_) | Page::Skipped => Page::Overview,
-                        other => other,
-                    };
-                    if self.view.page == page {
-                        self.view.scroll = Default::default();
-                        self.view.selected = None;
-                    } else {
-                        self.view = View {
-                            page,
-                            ..Default::default()
-                        };
-                    }
-                    self.reset(cx);
-                } else if self.view.page == Page::Duplicates {
+                self.matches = Default::default();
+                self.history.clear();
+                if !self.view.projects.is_empty()
+                    || matches!(
+                        self.view.page,
+                        Page::Folder(_) | Page::Matches(_) | Page::Skipped
+                    )
+                {
+                    self.view = View::default();
+                }
+                self.view.scroll = Default::default();
+                self.reset(cx);
+            }
+            Ok(Outcome::Hashed { failed }) => {
+                let matches = Arc::make_mut(&mut self.matches);
+                matches.failed = failed;
+                matches.partial = false;
+                if self.view.page == Page::Duplicates {
                     self.refresh(cx);
                 }
             }
@@ -307,14 +369,19 @@ impl Strata {
     }
 
     fn go(&mut self, page: Page, cx: &mut Context<Self>) {
-        let prev = std::mem::replace(
-            &mut self.view,
+        self.push_view(
             View {
                 page,
                 ..Default::default()
             },
-        );
-        if prev.page != page && self.data.count() > 0 {
+            cx,
+        )
+    }
+    fn push_view(&mut self, view: View, cx: &mut Context<Self>) {
+        let prev = std::mem::replace(&mut self.view, view);
+        if (prev.page != self.view.page || prev.projects != self.view.projects)
+            && self.data.count() > 0
+        {
             self.history.push(prev)
         }
         self.reset(cx);
@@ -340,6 +407,17 @@ impl Strata {
             Page::Overview => data.highlights.clone(),
             Page::Browse => data.roots.clone(),
             Page::Folder(id) => data[id].children.clone().collect(),
+            Page::Review if !self.view.projects.is_empty() => {
+                let mut ids: Vec<_> = self
+                    .view
+                    .projects
+                    .iter()
+                    .flat_map(|i| data.projects[i].generated.iter().copied())
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                ids
+            }
             Page::Review => data.suggestions.keys().copied().collect(),
             Page::Worktrees => data.worktrees.clone(),
             Page::Repos => data.repos.clone(),
@@ -352,9 +430,14 @@ impl Strata {
         let query = self.view.query.to_lowercase();
         let sort = self.view.sort;
         let reverse = self.view.reverse;
+        let min_bytes = self.view.min_bytes;
+        let cutoff = (self.view.idle_days > 0).then(|| scan::last_used_before(self.view.idle_days));
         let data = data.clone();
         let matches = self.matches.clone();
         let work = move |mut ids: Vec<u32>| {
+            if min_bytes > 0 || cutoff.is_some() {
+                ids.retain(|&i| data[i].bytes >= min_bytes && data[i].idle_before(cutoff));
+            }
             if !query.is_empty() {
                 ids.retain(|&i| {
                     if page == Page::Skipped {
@@ -401,10 +484,18 @@ impl Strata {
             ids
         };
         self.filter_task = None;
-        if ids.len() > 40_000 && (self.view.sort != Sort::Size || !self.view.query.is_empty()) {
+        let typing = !self.view.query.is_empty();
+        if ids.len() > 40_000
+            && (self.view.sort != Sort::Size
+                || !self.view.query.is_empty()
+                || min_bytes > 0
+                || cutoff.is_some())
+        {
             self.rows.clear();
             self.filter_task = Some(cx.spawn(async move |this, cx| {
-                Timer::after(Duration::from_millis(120)).await;
+                if typing {
+                    Timer::after(Duration::from_millis(65)).await;
+                }
                 let rows = smol::unblock(move || work(ids)).await;
                 this.update(cx, |s, cx| {
                     s.rows = rows;
@@ -467,6 +558,11 @@ impl Strata {
                 "escape" if self.nav || self.menu.is_some() => {
                     self.nav = false;
                     self.menu = None;
+                    cx.notify();
+                    return;
+                }
+                "escape" if self.view.show_usage => {
+                    self.view.show_usage = false;
                     cx.notify();
                     return;
                 }

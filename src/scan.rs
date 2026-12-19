@@ -33,6 +33,15 @@ pub const KINDS: [Kind; 14] = {
     ]
 };
 
+pub fn last_used_before(days: u32) -> u32 {
+    std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(u64::from(days) * 86_400)
+        .min(u32::MAX as u64) as u32
+}
+
 pub fn prepare() -> std::io::Result<()> {
     unsafe extern "C" {
         fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32;
@@ -44,6 +53,15 @@ pub fn prepare() -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn volume_used(path: &Path) -> Option<u64> {
+    unsafe extern "C" {
+        fn volume_bytes(path: *const libc::c_char) -> u64;
+    }
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let bytes = unsafe { volume_bytes(path.as_ptr()) };
+    (bytes != u64::MAX).then_some(bytes)
 }
 
 pub fn capacity(path: &Path) -> Option<(u64, u64)> {
@@ -62,6 +80,8 @@ pub struct Progress {
     pub folders: Mutex<Folders>,
     pub cancel: AtomicBool,
     pub count: AtomicU64,
+    pub candidates: AtomicU64,
+    pub verified: Mutex<Vec<Vec<u32>>>,
     activity: AtomicU64,
     pub finished: AtomicBool,
     pub live: bool,
@@ -132,9 +152,21 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn idle_before(&self, cutoff: Option<u32>) -> bool {
+        cutoff.is_none_or(|t| self.last != 0 && self.last < t)
+    }
+
     pub fn dir(&self) -> bool {
         matches!(self.ty, Type::Folder | Type::Pending)
     }
+}
+
+#[derive(Default)]
+pub struct Project {
+    pub usage: Vec<(Kind, u64)>,
+    pub generated: Vec<u32>,
+    pub generated_bytes: u64,
+    pub worktree: bool,
 }
 
 #[derive(Default)]
@@ -146,7 +178,7 @@ pub struct Index {
     pub totals: [u64; KINDS.len()],
     pub by_kind: [Vec<u32>; KINDS.len()],
     pub exclusive: HashMap<u32, u64>,
-    pub project_usage: HashMap<u32, Vec<(Kind, u64)>>,
+    pub projects: HashMap<u32, Project>,
     pub shared: HashMap<u32, u64>,
     pub highlights: Vec<u32>,
     pub large: Vec<u32>,
@@ -160,6 +192,7 @@ pub struct Index {
     pub elapsed: Duration,
     pub files: usize,
     pub capacity: Option<(u64, u64)>,
+    pub system_and_data: Option<u64>,
 }
 
 impl std::ops::Index<u32> for Index {
@@ -209,11 +242,24 @@ impl Index {
     pub fn count(&self) -> usize {
         self.nodes.len()
     }
+    // Only compare a startup disk scan. A project and its containing volume have different scopes.
+    pub fn startup_used(&self) -> Option<u64> {
+        let (capacity, free) = self.capacity?;
+        self.roots
+            .first()
+            .filter(|&&i| self.name(i) == "/")
+            .map(|_| capacity.saturating_sub(free))
+    }
+
     pub fn total(&self) -> u64 {
         self.totals.iter().sum()
     }
 
-    fn project_usage(&self, root: u32) -> Vec<(Kind, u64)> {
+    fn project(&self, root: u32, worktree: bool) -> Project {
+        let mut project = Project {
+            worktree,
+            ..Default::default()
+        };
         let mut usage = [0; KINDS.len()];
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
@@ -221,7 +267,19 @@ impl Index {
             if node.kind == Kind::Other && node.dir() {
                 pending.extend(node.children.clone())
             } else {
-                usage[node.kind as usize] += node.bytes
+                usage[node.kind as usize] += node.bytes;
+                // Keep general app caches, Trash and incomplete subtrees out of project cleanup.
+                if node.dir()
+                    && !node.incomplete
+                    && node.bytes > 0
+                    && self.suggestions.contains_key(&id)
+                    && (matches!(node.kind, Kind::Builds | Kind::Packages)
+                        || (node.kind == Kind::Caches
+                            && !matches!(self.name(id).to_str(), Some("Caches" | ".cache"))))
+                {
+                    project.generated.push(id);
+                    project.generated_bytes += node.bytes;
+                }
             }
         }
         let mut ranked: Vec<_> = KINDS
@@ -231,7 +289,8 @@ impl Index {
             .collect();
         ranked.sort_unstable_by_key(|(_, n)| std::cmp::Reverse(*n));
         ranked.truncate(2);
-        ranked
+        project.usage = ranked;
+        project
     }
 
     fn folders(&self) -> Folders {
@@ -321,10 +380,15 @@ impl Index {
         });
         self.repos = repos;
         // Split the biggest containers down to projects and recognizable chunks of storage.
-        let projects: HashSet<_> = self.repos.iter().chain(&self.worktrees).copied().collect();
-        self.project_usage = projects
+        self.projects = self
+            .repos
             .par_iter()
-            .map(|&id| (id, self.project_usage(id)))
+            .map(|&id| (id, self.project(id, false)))
+            .chain(
+                self.worktrees
+                    .par_iter()
+                    .map(|&id| (id, self.project(id, true))),
+            )
             .collect();
         let mut pending = self.roots.clone();
         while let Some(i) = pending.pop() {
@@ -334,7 +398,7 @@ impl Index {
             }
             if n.dir()
                 && n.kind == Kind::Other
-                && !projects.contains(&i)
+                && !self.projects.contains_key(&i)
                 && (i == n.parent || n.bytes > self.total() / 22 || n.children.len() == 1)
             {
                 pending.extend(n.children.clone());
@@ -728,6 +792,16 @@ pub fn scan(paths: &[PathBuf], progress: &Arc<Progress>) -> Result<Index, String
         .is_some_and(|j| jobs.iter().all(|k| k.dev == j.dev))
     {
         index.capacity = capacity(&jobs[0].path);
+        if let [system, data] = jobs.as_slice()
+            && system.path == Path::new("/")
+            && data.path == Path::new(DATA)
+            && let Some(used) = index.startup_used()
+        {
+            index.system_and_data = volume_used(&system.path)
+                .zip(volume_used(&data.path))
+                .and_then(|(a, b)| a.checked_add(b))
+                .filter(|&n| n <= used);
+        }
     }
     // A macOS privacy prompt can suspend open(2) indefinitely. Publish a partial index
     // when all workers stall, retaining every unfinished directory for the skipped list.
@@ -896,8 +970,12 @@ mod tests {
         assert_eq!(s.errors[0].0, missing);
         assert_eq!(s.files, 7);
         assert!(s.repos.iter().any(|&i| s.path(i) == repo));
-        assert_eq!(s.project_usage[&s.worktrees[0]][0].0, Kind::Packages);
         assert_eq!(s.worktrees.len(), 1);
+        let project = &s.projects[&s.worktrees[0]];
+        assert!(project.worktree);
+        assert_eq!(project.usage[0].0, Kind::Packages);
+        assert_eq!(project.generated.len(), 1);
+        assert_eq!(s.path(project.generated[0]), checkout.join("node_modules"));
         let folders = s.folders();
         assert_eq!(
             folders.worktrees[0],
