@@ -132,12 +132,10 @@ pub fn save(paths: &[PathBuf], index: &Index) {
 /// when reading everything again is quicker.
 pub fn catch_up(index: &Index, progress: &Arc<Progress>) -> Option<Index> {
     let behind = mac::watch::now().checked_sub(index.event)?;
-    let patience = index
-        .elapsed
-        .clamp(Duration::from_millis(300), Duration::from_secs(5));
-    // macOS gets through about 250,000 changes a second.
-    let long = Duration::from_micros(behind.saturating_mul(4)) > patience;
-    if index.event == 0 || long || unix_now().saturating_sub(index.scanned) > FRESH {
+    // macOS answers after about 150 ms, and gets through 250,000 changes a second.
+    let answer = Duration::from_millis(150) + Duration::from_micros(behind.saturating_mul(4));
+    let patience = index.elapsed.min(Duration::from_secs(5));
+    if index.event == 0 || answer > patience || unix_now().saturating_sub(index.scanned) > FRESH {
         return None;
     }
     let (tell, news) = mpsc::channel();
@@ -794,7 +792,9 @@ mod tests {
         drop(screen);
 
         let paths = [root.clone()];
-        let before = saved(&paths).unwrap();
+        let mut before = saved(&paths).unwrap();
+        // As if there was too much to read everything again.
+        before.elapsed = Duration::from_secs(3);
         fs::write(folder.join("new"), vec![1; 9000]).unwrap();
         fs::remove_file(folder.join("old")).unwrap();
         // macOS writes changes down after a moment.
@@ -804,18 +804,24 @@ mod tests {
         assert_eq!((now.files, now.total()), (fresh.files, fresh.total()));
         assert!(now.event > before.event);
 
-        // The window shows changes by itself, unless it was told to wait.
+        // The window shows changes by itself, unless it was told to wait. Other programs make
+        // them here, because macOS leaves out what this one does.
+        let live = folder.join("live");
+        let run = |program: &str| {
+            let status = std::process::Command::new(program).arg(&live).status();
+            assert!(status.unwrap().success());
+        };
         let mut screen = Screen::new(&root);
         screen.rest();
         assert!(screen.has(&folder.join("new")));
-        fs::write(folder.join("live"), vec![1; 9000]).unwrap();
-        screen.until(|s| s.has(&folder.join("live")));
+        run("/usr/bin/touch");
+        screen.until(|s| s.has(&live));
         screen.engine.order(Order::Live(false));
-        fs::remove_file(folder.join("live")).unwrap();
+        run("/bin/rm");
         thread::sleep(PAUSE + Duration::from_secs(2));
         assert!(screen.events.try_recv().is_err());
         screen.engine.order(Order::Live(true));
-        screen.until(|s| !s.has(&folder.join("live")));
+        screen.until(|s| !s.has(&live));
         fs::remove_dir_all(root).unwrap();
     }
 }
