@@ -1292,6 +1292,8 @@ mod tests {
     /// reading everything.
     #[test]
     fn refreshing_matches_a_new_scan() {
+        // As in the app, reading a file doesn't count as using it.
+        mac::prepare().unwrap();
         let root = testing::folder("refresh");
         let mut seed = 7_u64;
         let mut random = |n: usize| {
