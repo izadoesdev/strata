@@ -98,7 +98,7 @@ pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Moved {
     for &id in plan {
         let path = listing.path(id);
         let result = if last.contains(&id) {
-            Err("Another copy has changed. Check for duplicates again.".into())
+            Err("Another copy changed. Recheck duplicates.".into())
         } else {
             move_item(&path, listing.device(id), listing[id].inode)
         };

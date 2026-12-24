@@ -38,4 +38,12 @@ gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = 
 debug = 0
 
 [profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
 strip = "symbols"
+
+# The only part that the smaller size makes slower.
+[profile.release.package.sha2]
+opt-level = 3

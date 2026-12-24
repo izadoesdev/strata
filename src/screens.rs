@@ -200,7 +200,7 @@ fn every_page() {
                 failed: vec![
                     (
                         "/Users/sam/Movies/Screen recordings/Product tour 2026-09-14.mov".into(),
-                        "Another copy has changed. Check for duplicates again.".into(),
+                        "Another copy changed. Recheck duplicates.".into(),
                     ),
                     (
                         "/Users/sam/Documents/Launch/launch-assets.zip".into(),
