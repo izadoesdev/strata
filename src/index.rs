@@ -394,10 +394,12 @@ impl Index {
         for kind in [Kind::Builds, Kind::Packages, Kind::Caches, Kind::Trash] {
             for i in 0..self.by_kind[kind as usize].len() {
                 let id = self.by_kind[kind as usize][i];
+                let in_tools =
+                    matches!(self.name(id).to_str(), Some("node_modules" | "__pycache__"));
                 // Anything smaller isn't worth the time it takes to look at.
                 if self[id].dir()
                     && self[id].bytes >= LISTED
-                    && (kind != Kind::Packages || self.for_a_project(id))
+                    && (!in_tools || self.for_a_project(id))
                     && let Some(reason) = kind::suggestion(&self.path(id), kind)
                 {
                     self.suggestions.insert(id, reason);
@@ -406,15 +408,18 @@ impl Index {
         }
     }
 
-    /// Whether packages are for something someone works on. Others belong to a tool that is
-    /// installed, and it needs them.
-    fn for_a_project(&self, packages: u32) -> bool {
-        let mut id = self[packages].parent;
-        if Path::new(self.name(id)).ends_with("lib") {
-            return false;
-        }
+    /// Whether a folder is part of something someone works on, and not of an installed tool, which
+    /// needs it.
+    fn for_a_project(&self, id: u32) -> bool {
+        let mut id = self[id].parent;
         loop {
             let parent = self[id].parent;
+            // Tools are in `bin` and `lib`, also in Homebrew's own repository.
+            if Path::new(self.name(id)).ends_with("lib")
+                && (parent == id || self[parent].children().any(|i| self.name(i) == "bin"))
+            {
+                return false;
+            }
             if self[id].checkout.is_some() {
                 return true;
             }

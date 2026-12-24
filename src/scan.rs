@@ -1115,14 +1115,20 @@ mod tests {
     }
 
     #[test]
-    fn suggests_packages_of_projects_and_not_of_tools() {
+    fn suggests_folders_of_projects_and_not_of_tools() {
         let root = testing::folder("suggest");
-        let project = root.join("website/node_modules");
         let hidden = root.join(".agent/worktrees/fix/node_modules");
+        let library = root.join("website/packages/lib/node_modules");
+        let python = root.join("website/server/__pycache__");
+        let project = root.join("website/node_modules");
         for (folder, size) in [
-            (&project, 1_200_000),
             (&hidden, 1_200_000),
-            (&root.join("lib/node_modules"), 1_200_000),
+            (&library, 1_200_000),
+            (&python, 1_200_000),
+            (&project, 1_200_000),
+            (&root.join("tools/bin"), 1200),
+            (&root.join("tools/lib/node_modules"), 1_200_000),
+            (&root.join("tools/lib/python/json/__pycache__"), 1_200_000),
             (&root.join(".tool/global/node_modules"), 1_200_000),
             (&root.join("Library/editor/node_modules"), 1_200_000),
             (&root.join("tiny/node_modules"), 1200),
@@ -1130,12 +1136,15 @@ mod tests {
             fs::create_dir_all(folder).unwrap();
             fs::write(folder.join("package"), vec![1; size]).unwrap();
         }
+        // Homebrew keeps the tools it installs in its own repository.
+        fs::create_dir(root.join("tools/.git")).unwrap();
+        fs::write(root.join("tools/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let pointer = b"gitdir: /repository/.git/worktrees/fix\n";
         fs::write(hidden.with_file_name(".git"), pointer).unwrap();
         let index = read(std::slice::from_ref(&root), 0);
         let mut found: Vec<_> = index.suggestions.keys().map(|&id| index.path(id)).collect();
         found.sort_unstable();
-        assert_eq!(found, [hidden, project]);
+        assert_eq!(found, [hidden, project, library, python]);
         fs::remove_dir_all(root).unwrap();
     }
 
