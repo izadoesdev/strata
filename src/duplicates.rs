@@ -1,359 +1,365 @@
+//! Finds files with the same contents by comparing lengths, then samples, then every byte.
 use crate::{
-    bulk::SF_DATALESS,
-    cache::{Cache, Digest as Hash},
+    hashes::{Hash, Hashes, Short},
+    mac,
 };
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
+    cmp::Reverse,
     fs::{File, Metadata},
     io::Read,
-    os::{
-        fd::AsRawFd,
-        macos::fs::MetadataExt as _,
-        unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
-    },
-    path::PathBuf,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
-    },
+    os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
 };
 
 const SAMPLE: u64 = 16 * 1024;
-const LARGE: u64 = 1_000_000;
-type Stamp = (u64, u64, i64, i64, i64, i64, u64);
+/// From this length the sample also covers the middle and the end.
+const LONG: u64 = 1_000_000;
+/// Looking up what is known about a shorter file takes longer than reading it.
+const WORTH_KEEPING: u64 = 64 * 1024;
 
-fn cache_key(file: &File, stamp: Stamp, version: u32) -> Option<Hash> {
-    unsafe extern "C" {
-        fn file_volume(fd: libc::c_int, uuid: *mut u8) -> bool;
-    }
-    let mut uuid = [0; 16];
-    if !unsafe { file_volume(file.as_raw_fd(), uuid.as_mut_ptr()) } {
-        return None;
-    }
-    let (dev, inode, mt, mt_ns, ct, ct_ns, len) = stamp;
-    let mut key = Sha256::new();
-    key.update(b"strata-sha256-v1");
-    key.update(uuid);
-    for field in [
-        dev,
-        inode,
-        mt as u64,
-        mt_ns as u64,
-        ct as u64,
-        ct_ns as u64,
-        len,
-        version as u64,
-    ] {
-        key.update(field.to_le_bytes());
-    }
-    Some(key.finalize().into())
+/// A search for duplicates, while it runs and after.
+#[derive(Default)]
+pub struct Search {
+    pub hashes: Hashes,
+    pub cancel: AtomicBool,
+    /// Files that are settled, whether they have a duplicate or not.
+    pub checked: AtomicU64,
+    /// Give way to whatever else the Mac is doing.
+    pub background: bool,
 }
 
-fn generation(file: &File) -> u32 {
-    unsafe extern "C" {
-        fn file_generation(fd: libc::c_int) -> u32;
-    }
-    unsafe { file_generation(file.as_raw_fd()) }
+/// Everything about a file that changes when its contents do.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Stamp {
+    file: (u64, u64),
+    modified: (i64, i64),
+    changed: (i64, i64),
+    length: u64,
 }
 
-fn stamp(m: &Metadata) -> Stamp {
-    (
-        m.dev(),
-        m.ino(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-        m.len(),
-    )
-}
-
-fn unchanged(file: &File, before: Stamp, version: u32) -> bool {
-    file.metadata().is_ok_and(|m| stamp(&m) == before)
-        && (version == 0 || generation(file) == version)
-}
-
-fn hash(
-    path: PathBuf,
-    size: u64,
-    expected: Option<(Stamp, Hash)>,
-    cache: &Cache,
-    cancel: &AtomicBool,
-) -> Option<(Hash, Stamp, Option<Hash>)> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    let meta = file.metadata().ok()?;
-    let before = stamp(&meta);
-    if !meta.is_file()
-        || meta.len() != size
-        || meta.st_flags() & SF_DATALESS != 0
-        || expected.is_some_and(|(old, _)| old != before)
-    {
-        return None;
-    }
-
-    // For tiny files one read is cheaper than a version probe plus a database lookup.
-    let version = if size >= 64 * 1024 && cache.enabled() {
-        generation(&file)
-    } else {
-        0
-    };
-    let key = if version != 0 {
-        cache_key(&file, before, version)
-    } else {
-        None
-    };
-    if expected.is_none()
-        && let Some(key) = &key
-        && let Some((sample, full)) = cache.get(key)
-    {
-        if !unchanged(&file, before, version) {
-            return None;
-        }
-        cache.stats.reused.fetch_add(1, Relaxed);
-        return Some((sample, before, full));
-    }
-    // Split a fixed budget across the header, middle and end of large files.
-    let split = expected.is_none() && size >= LARGE;
-    let mut remaining = if expected.is_some() {
-        size
-    } else if split {
-        SAMPLE / 2
-    } else {
-        size.min(SAMPLE)
-    };
-    let mut buffer = vec![0; remaining.min(256 * 1024) as usize];
-    let mut digest = Sha256::new();
-    while remaining > 0 {
-        if cancel.load(Relaxed) {
-            return None;
-        }
-        let len = remaining.min(buffer.len() as u64) as usize;
-        file.read_exact(&mut buffer[..len]).ok()?;
-        digest.update(&buffer[..len]);
-        cache.stats.bytes_read.fetch_add(len as u64, Relaxed);
-        remaining -= len as u64;
-    }
-    if split {
-        let part = SAMPLE / 4;
-        for offset in [size / 2 - part / 2, size - part] {
-            let buf = &mut buffer[..part as usize];
-            file.read_exact_at(buf, offset).ok()?;
-            digest.update(buf);
-            cache.stats.bytes_read.fetch_add(part, Relaxed);
+impl From<&Metadata> for Stamp {
+    fn from(m: &Metadata) -> Self {
+        Self {
+            file: (m.dev(), m.ino()),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+            length: m.len(),
         }
     }
-    if !unchanged(&file, before, version) {
-        return None;
-    }
-    let digest = digest.finalize().into();
-    if let Some(key) = key {
-        match expected {
-            Some((_, sample)) => cache.put(key, sample, Some(digest)),
-            None => cache.put(key, digest, None),
-        }
-    }
-    Some((digest, before, None))
 }
 
-/// Compare nonempty data forks by logical size, sample, then full SHA-256.
-pub fn find(
-    candidates: Vec<(u64, u32)>,
-    path: impl Fn(u32) -> PathBuf + Sync,
-    cache: &Cache,
-    cancel: &AtomicBool,
-    checked: &AtomicU64,
-) -> (Vec<Vec<u32>>, u64) {
-    let groups = Mutex::new(Vec::new());
-    let failed = find_streaming(candidates, path, cache, cancel, checked, false, |group| {
-        groups.lock().unwrap().push(group);
-    });
-    if cancel.load(Relaxed) {
-        (vec![], 0)
-    } else {
-        (groups.into_inner().unwrap(), failed)
-    }
+/// An open file that must not change until it has been read.
+struct Version {
+    file: File,
+    stamp: Stamp,
+    generation: Option<u32>,
 }
 
-/// Publish complete groups as workers verify them. Completion order can differ from size order.
-pub fn find_streaming(
-    mut candidates: Vec<(u64, u32)>,
-    path: impl Fn(u32) -> PathBuf + Sync,
-    cache: &Cache,
-    cancel: &AtomicBool,
-    checked: &AtomicU64,
-    background: bool,
-    publish: impl Fn(Vec<u32>) + Sync,
-) -> u64 {
-    if cancel.load(Relaxed) || candidates.is_empty() {
-        return 0;
-    }
-    let Ok(pool) = rayon::ThreadPoolBuilder::new()
-        .num_threads(4)
-        .start_handler(move |_| {
-            if !background {
-                return;
-            }
-            unsafe extern "C" {
-                fn strata_background_worker();
-            }
-            unsafe { strata_background_worker() }
+impl Version {
+    fn open(path: &Path, length: u64) -> Option<Self> {
+        let file = File::options()
+            .read(true)
+            .custom_flags(mac::NO_LINKS | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        let info = file.metadata().ok()?;
+        (info.is_file() && info.len() == length && !mac::offline(&info)).then(|| Self {
+            generation: mac::generation(&file),
+            stamp: Stamp::from(&info),
+            file,
         })
-        .build()
-    else {
-        return candidates.len() as u64;
-    };
-    let failed = AtomicU64::new(0);
-    pool.install(|| {
-        candidates.par_sort_unstable_by_key(|&(size, _)| std::cmp::Reverse(size));
-        candidates
+    }
+
+    fn unchanged(&self) -> bool {
+        self.file
+            .metadata()
+            .is_ok_and(|m| Stamp::from(&m) == self.stamp)
+            && (self.generation.is_none() || mac::generation(&self.file) == self.generation)
+    }
+
+    /// Identifies this version of the file for good, even after its drive is reconnected.
+    fn key(&self) -> Option<Short> {
+        let generation = self.generation?;
+        let Stamp {
+            file: (_, inode),
+            modified,
+            changed,
+            length,
+        } = self.stamp;
+        let mut key = Sha256::new();
+        key.update(mac::volume_id(&self.file)?);
+        for n in [inode, length, generation.into()] {
+            key.update(n.to_le_bytes());
+        }
+        for (seconds, nanoseconds) in [modified, changed] {
+            key.update(seconds.to_le_bytes());
+            key.update(nanoseconds.to_le_bytes());
+        }
+        Some(short(key))
+    }
+}
+
+fn short(hash: Sha256) -> Short {
+    *hash.finalize().first_chunk().unwrap()
+}
+
+impl Search {
+    /// Hashes a few samples of a file, and says what is known about the rest.
+    fn sample(&self, path: &Path, length: u64) -> Option<(Short, Stamp, Option<Hash>)> {
+        let version = Version::open(path, length)?;
+        let key = self.key(&version);
+        if let Some(known) = key.and_then(|key| self.hashes.get(&key)) {
+            return version
+                .unchanged()
+                .then_some((known.0, version.stamp, known.1));
+        }
+        let parts = if length < LONG {
+            [(0, length.min(SAMPLE)), (0, 0), (0, 0)]
+        } else {
+            let part = SAMPLE / 4;
+            [
+                (0, SAMPLE / 2),
+                (length / 2 - part / 2, part),
+                (length - part, part),
+            ]
+        };
+        let mut hash = Sha256::new();
+        let mut buffer = [0; SAMPLE as usize];
+        for (start, count) in parts {
+            let part = &mut buffer[..count as usize];
+            version.file.read_exact_at(part, start).ok()?;
+            hash.update(part);
+            self.hashes.read.fetch_add(count, Relaxed);
+        }
+        let sample = short(hash);
+        version.unchanged().then(|| {
+            if let Some(key) = key {
+                self.hashes.put(key, sample, None);
+            }
+            (sample, version.stamp, None)
+        })
+    }
+
+    /// Hashes all of a file that hasn't changed since its sample was taken.
+    fn whole(&self, path: &Path, sample: Short, stamp: Stamp) -> Option<Hash> {
+        let mut version = Version::open(path, stamp.length)?;
+        if version.stamp != stamp {
+            return None;
+        }
+        let mut hash = Sha256::new();
+        let mut buffer = vec![0; stamp.length.min(256 * 1024) as usize];
+        let mut left = stamp.length;
+        while left > 0 && !self.cancel.load(Relaxed) {
+            let part = &mut buffer[..left.min(256 * 1024) as usize];
+            version.file.read_exact(part).ok()?;
+            hash.update(&*part);
+            left -= part.len() as u64;
+            self.hashes.read.fetch_add(part.len() as u64, Relaxed);
+        }
+        (left == 0 && version.unchanged()).then(|| {
+            let hash = hash.finalize().into();
+            if let Some(key) = self.key(&version) {
+                self.hashes.put(key, sample, Some(hash));
+            }
+            hash
+        })
+    }
+
+    fn key(&self, version: &Version) -> Option<Short> {
+        let worth = version.stamp.length >= WORTH_KEEPING && self.hashes.enabled();
+        worth.then(|| version.key())?
+    }
+
+    /// Compares files by length, and passes on each group with the same contents as soon as it is
+    /// certain. Returns how many files couldn't be read.
+    pub fn run(
+        &self,
+        mut files: Vec<(u64, u32)>,
+        path: impl Fn(u32) -> PathBuf + Sync,
+        found: impl Fn(Vec<u32>) + Sync,
+    ) -> u64 {
+        let background = self.background;
+        let threads = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .start_handler(move |_| {
+                if background {
+                    mac::background();
+                }
+            })
+            .build();
+        let Ok(threads) = threads else {
+            return files.len() as u64;
+        };
+        let failed = AtomicU64::new(0);
+        threads.install(|| {
+            files.par_sort_unstable_by_key(|&(length, _)| Reverse(length));
+            files
+                .chunk_by(|a, b| a.0 == b.0)
+                .take_while(|_| !self.cancel.load(Relaxed))
+                .par_bridge()
+                .for_each(|files| self.compare(files, &path, &found, &failed));
+        });
+        failed.into_inner()
+    }
+
+    /// Finds the duplicates in files of one length.
+    fn compare(
+        &self,
+        files: &[(u64, u32)],
+        path: &(impl Fn(u32) -> PathBuf + Sync),
+        found: &(impl Fn(Vec<u32>) + Sync),
+        failed: &AtomicU64,
+    ) {
+        let settled = |count: usize| self.checked.fetch_add(count as u64, Relaxed);
+        let length = files[0].0;
+        if length == 0 || files.len() == 1 {
+            settled(files.len());
+            return;
+        }
+        let at_once = if length < LONG { 16 } else { 1 };
+        // A file that can't be read is no reason to stop, unless someone asked to.
+        let missed = |read: bool| {
+            if !read && !self.cancel.load(Relaxed) {
+                failed.fetch_add(1, Relaxed);
+            }
+        };
+        let mut samples: Vec<_> = files
+            .par_iter()
+            .with_min_len(at_once)
+            .filter(|_| !self.cancel.load(Relaxed))
+            .filter_map(|&(_, id)| {
+                let sample = self.sample(&path(id), length);
+                missed(sample.is_some());
+                sample.map(|(sample, stamp, whole)| (sample, stamp, id, whole))
+            })
+            .collect();
+        samples.sort_unstable();
+        // Two names for one file take no extra space.
+        samples.dedup_by_key(|(_, stamp, ..)| stamp.file);
+        let same: Vec<_> = samples
             .chunk_by(|a, b| a.0 == b.0)
-            .take_while(|_| !cancel.load(Relaxed))
-            .par_bridge()
-            .for_each(|files| {
-                let size = files[0].0;
-                if size == 0 || files.len() == 1 {
-                    checked.fetch_add(files.len() as u64, Relaxed);
-                    return;
+            .filter(|same| same.len() > 1)
+            .collect();
+        settled(files.len() - same.iter().map(|same| same.len()).sum::<usize>());
+        for same in same {
+            let mut whole: Vec<_> = same
+                .par_iter()
+                .with_min_len(at_once)
+                .filter(|_| !self.cancel.load(Relaxed))
+                .filter_map(|&(sample, stamp, id, whole)| {
+                    let whole = match whole {
+                        // The sample was all of it.
+                        None if length <= SAMPLE => Some(Hash::default()),
+                        None => self.whole(&path(id), sample, stamp),
+                        known => known,
+                    };
+                    missed(whole.is_some());
+                    settled(1);
+                    whole.map(|whole| (whole, id))
+                })
+                .collect();
+            whole.sort_unstable();
+            for group in whole
+                .chunk_by(|a, b| a.0 == b.0)
+                .filter(|group| group.len() > 1)
+            {
+                if !self.cancel.load(Relaxed) {
+                    found(group.iter().map(|&(_, id)| id).collect());
                 }
-                let read = |id, previous| {
-                    if cancel.load(Relaxed) {
-                        return None;
-                    }
-                    let result = hash(path(id), size, previous, cache, cancel);
-                    if cancel.load(Relaxed) {
-                        return None;
-                    }
-                    if result.is_none() {
-                        failed.fetch_add(1, Relaxed);
-                    }
-                    if previous.is_some() || size <= SAMPLE {
-                        checked.fetch_add(1, Relaxed);
-                    }
-                    result.map(|(digest, stamp, full)| (digest, stamp, id, full))
-                };
-                let mut samples: Vec<_> = files
-                    .par_iter()
-                    .with_min_len(if size >= LARGE { 1 } else { 16 })
-                    .filter_map(|&(_, id)| read(id, None))
-                    .collect();
-                samples.sort_unstable();
-                samples.dedup_by_key(|(_, s, _, _)| (s.0, s.1));
-                let mut eliminated = files.len();
-                for same in samples.chunk_by(|a, b| a.0 == b.0).filter(|s| s.len() > 1) {
-                    if cancel.load(Relaxed) {
-                        return;
-                    }
-                    if size <= SAMPLE {
-                        publish(same.iter().map(|r| r.2).collect());
-                        continue;
-                    }
-                    eliminated -= same.len();
-                    let mut full: Vec<_> = same
-                        .par_iter()
-                        .with_min_len(if size >= LARGE { 1 } else { 16 })
-                        .filter_map(|&(sample, state, id, full)| {
-                            if let Some(digest) = full {
-                                checked.fetch_add(1, Relaxed);
-                                Some((digest, state, id, None))
-                            } else {
-                                read(id, Some((state, sample)))
-                            }
-                        })
-                        .collect();
-                    full.sort_unstable();
-                    for matches in full.chunk_by(|a, b| a.0 == b.0).filter(|s| s.len() > 1) {
-                        if cancel.load(Relaxed) {
-                            return;
-                        }
-                        publish(matches.iter().map(|r| r.2).collect());
-                    }
-                }
-                if size > SAMPLE && !cancel.load(Relaxed) {
-                    checked.fetch_add(eliminated as u64, Relaxed);
-                }
-            });
-    });
-    failed.into_inner()
+            }
+        }
+    }
+}
+
+/// Whether these files still all have the same contents. Any of them may have changed since they
+/// were found.
+pub fn still_match(length: u64, files: &[(u32, PathBuf)]) -> bool {
+    let same = AtomicBool::new(false);
+    Search::default().run(
+        (0..files.len() as u32).map(|i| (length, i)).collect(),
+        |i| files[i as usize].1.clone(),
+        |group| same.store(group.len() == files.len(), Relaxed),
+    );
+    same.into_inner()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use crate::testing;
+    use std::{fs, os::unix::fs::symlink, sync::Mutex};
+
+    fn run(
+        search: &Search,
+        files: &[(u64, u32)],
+        path: impl Fn(u32) -> PathBuf + Sync,
+    ) -> (Vec<Vec<u32>>, u64) {
+        let groups = Mutex::new(vec![]);
+        let failed = search.run(files.to_vec(), path, |mut group| {
+            group.sort_unstable();
+            groups.lock().unwrap().push(group);
+        });
+        let mut groups = groups.into_inner().unwrap();
+        groups.sort_unstable();
+        (groups, failed)
+    }
 
     #[test]
-    fn cache_survives_restart_and_invalidates_edits_outside_the_sample() {
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("strata-reuse-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let db = dir.join("cache");
-        let path = |id: u32| dir.join(id.to_string());
-        let mut data = vec![4; LARGE as usize];
+    fn remembers_versions_and_notices_edits_outside_the_sample() {
+        let root = testing::folder("reuse");
+        let path = |id: u32| root.join(id.to_string());
+        let mut data = vec![4; LONG as usize];
         fs::write(path(1), &data).unwrap();
         fs::write(path(2), &data).unwrap();
         data[500_000] = 8;
         fs::write(path(3), data).unwrap();
-        let run = || {
-            let cache = Cache::at(Some(&db), Default::default());
-            assert!(cache.enabled());
-            let (groups, failures) = find(
-                vec![(LARGE, 1), (LARGE, 2), (LARGE, 3), (LARGE + 1, 4)],
-                |id| {
-                    assert_ne!(id, 4);
-                    path(id)
-                },
-                &cache,
-                &AtomicBool::default(),
-                &AtomicU64::default(),
-            );
-            assert_eq!(failures, 0);
-            (
-                groups.len(),
-                cache.stats.reused.load(Relaxed),
-                cache.stats.bytes_read.load(Relaxed),
-            )
+        let files = [(LONG, 1), (LONG, 2), (LONG, 3), (LONG + 1, 4)];
+        let again = || {
+            let search = Search {
+                hashes: Hashes::at(&root),
+                ..Default::default()
+            };
+            let (groups, failed) = run(&search, &files, |id| {
+                assert_ne!(id, 4, "nothing else has this length");
+                path(id)
+            });
+            assert_eq!(failed, 0);
+            let reused = search.hashes.reused.load(Relaxed);
+            (groups.len(), reused, search.hashes.read.load(Relaxed))
         };
-        assert_eq!(run(), (1, 0, 3 * SAMPLE + 2 * LARGE));
+        assert_eq!(again(), (1, 0, 3 * SAMPLE + 2 * LONG));
         let file = File::options()
             .read(true)
             .write(true)
             .open(path(2))
             .unwrap();
         let modified = file.metadata().unwrap().modified().unwrap();
-        let versioned = generation(&file) != 0
-            && cache_key(&file, stamp(&file.metadata().unwrap()), generation(&file)).is_some();
-        if versioned {
-            assert_eq!(run(), (1, 3, 0));
+        // Some drives don't say when a file has been written to.
+        let versions = Version::open(&path(2), LONG).unwrap().key().is_some();
+        if versions {
+            assert_eq!(again(), (1, 3, 0));
         }
         file.write_all_at(&[7], 100_000).unwrap();
         file.set_modified(modified).unwrap();
-        let changed = run();
-        assert_eq!(changed.0, 0);
-        if versioned {
-            assert_eq!(changed, (0, 2, SAMPLE + LARGE));
-            assert_eq!(run(), (0, 3, 0));
-        }
         drop(file);
-        fs::remove_dir_all(dir).unwrap();
+        let changed = again();
+        assert_eq!(changed.0, 0);
+        if versions {
+            assert_eq!(changed, (0, 2, SAMPLE + LONG));
+            assert_eq!(again(), (0, 3, 0));
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn checks_every_byte_but_only_for_possible_matches() {
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("strata-hash-{}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
-        let path = |id: u32| dir.join(id.to_string());
+        let root = testing::folder("hash");
+        let path = |id: u32| root.join(id.to_string());
         let mut data = vec![2; 1_200_000];
-        let cache = Cache::default();
+        let length = data.len() as u64;
         fs::write(path(1), &data).unwrap();
         fs::write(path(2), &data).unwrap();
         let mut middle = data.clone();
@@ -365,68 +371,33 @@ mod tests {
         symlink(path(1), path(5)).unwrap();
         fs::write(path(6), b"tiny").unwrap();
         fs::write(path(7), b"tiny").unwrap();
-        let checked = AtomicU64::new(0);
-        let cancel = AtomicBool::new(false);
-        let mut rows = (1..=5)
-            .map(|id| (data.len() as u64, id))
-            .collect::<Vec<_>>();
-        rows.extend([(4, 6), (4, 7), (4, 8), (9, 9), (data.len() as u64, 10)]);
-        let sample = |id| {
-            hash(path(id), data.len() as u64, None, &cache, &cancel)
-                .unwrap()
-                .0
-        };
-        assert_ne!(sample(1), sample(3));
-        assert_eq!(sample(1), sample(10));
-        let streamed = Mutex::new(Vec::new());
-        let failures = find_streaming(
-            rows.clone(),
-            path,
-            &cache,
-            &cancel,
-            &checked,
-            false,
-            |group| {
-                streamed.lock().unwrap().push(group);
-            },
-        );
-        let mut groups = streamed.into_inner().unwrap();
-        for g in &mut groups {
-            g.sort_unstable()
-        }
-        groups.sort_unstable();
-        assert_eq!(groups, [vec![1, 2], vec![6, 7]]);
-        assert_eq!(failures, 2);
-        assert_eq!(checked.load(Relaxed), rows.len() as u64);
-        // Same path and size, changed final byte.
-        let repeat = || {
-            let mut matches = find(rows.clone(), path, &cache, &cancel, &AtomicU64::default()).0;
-            for group in &mut matches {
-                group.sort_unstable();
-            }
-            matches.sort_unstable();
-            matches
-        };
-        assert_eq!(repeat(), groups);
+        let mut files: Vec<_> = (1..=5).map(|id| (length, id)).collect();
+        files.extend([(4, 6), (4, 7), (4, 8), (9, 9), (length, 10)]);
+        let search = Search::default();
+        let sample = |id| search.sample(&path(id), length).unwrap();
+        assert_ne!(sample(1).0, sample(3).0);
+        assert_eq!(sample(1).0, sample(10).0);
+        let (groups, failed) = run(&search, &files, path);
+        // Which of two names for one file is left doesn't matter.
+        assert!(groups[0] == [1, 2] || groups[0] == [2, 4]);
+        assert_eq!(groups[1], [6, 7]);
+        assert_eq!(failed, 2);
+        assert_eq!(search.checked.load(Relaxed), files.len() as u64);
+
         fs::write(path(2), &data).unwrap();
-        assert_eq!(repeat(), [vec![2, 3], vec![6, 7]]);
-        let state = stamp(&fs::metadata(path(1)).unwrap());
+        assert_eq!(run(&search, &files, path).0, [vec![2, 3], vec![6, 7]]);
+        let copies = [2, 3].map(|id| (id, path(id)));
+        assert!(still_match(length, &copies));
+        let before = sample(1);
         fs::rename(path(3), path(1)).unwrap();
-        assert!(
-            hash(
-                path(1),
-                data.len() as u64,
-                Some((state, [0; 32])),
-                &cache,
-                &cancel
-            )
-            .is_none()
-        );
+        assert!(!still_match(length, &copies));
+        assert!(search.whole(&path(1), before.0, before.1).is_none());
+
         let stop = |id| {
-            cancel.store(true, Relaxed);
+            search.cancel.store(true, Relaxed);
             path(id)
         };
-        assert_eq!(find(rows, stop, &cache, &cancel, &checked), (vec![], 0));
-        fs::remove_dir_all(dir).unwrap();
+        assert_eq!(run(&search, &files, stop), (vec![], 0));
+        fs::remove_dir_all(root).unwrap();
     }
 }

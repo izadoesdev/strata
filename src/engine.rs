@@ -1,0 +1,821 @@
+//! Keeps the results for a set of places up to date, so that nobody has to wait for a scan twice.
+use crate::{
+    duplicates::Search,
+    hashes::Hashes,
+    index::{GONE, Index},
+    mac::{self, watch::Watcher},
+    saved,
+    scan::{self, Change, Progress},
+    text::unix_now,
+};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::Ordering::Relaxed,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Duplicates this large are worth finding without being asked.
+pub const AUTO_MIN: u64 = 10_000_000;
+/// After a day, read everything again in case macOS left something out of its log.
+const FRESH: u64 = 86_400;
+/// The least time between updates while files keep changing.
+const PAUSE: Duration = Duration::from_secs(5);
+
+pub enum Order {
+    /// Show these places instead.
+    Open(Vec<PathBuf>),
+    /// Read everything again.
+    Rescan,
+    /// End the scan. The first one leaves what it has read, any other what was there before.
+    StopScan,
+    /// Read these folders again now, because something was just moved out of or into them.
+    Refresh(Vec<Change>),
+    /// Look for files of at least this length with the same contents.
+    Search(u64),
+    StopSearch,
+    /// Whether to show changes as they happen. Turn it off while nobody is looking, and while
+    /// someone is choosing files, so that nothing moves under the pointer.
+    Live(bool),
+}
+
+pub enum Event {
+    /// What follows is about these places. Nothing from before is any use.
+    Opened(Vec<PathBuf>),
+    /// Show this index from now on.
+    Index {
+        index: Arc<Index>,
+        /// Where everything in the last index is now, by id, or `GONE`. Empty when ids stay the
+        /// same.
+        moved: Vec<u32>,
+        matches: Arc<Matches>,
+    },
+    Matches(Arc<Matches>),
+    Status(Status),
+    Failed(String),
+}
+
+/// What is going on.
+#[derive(Clone, Default)]
+pub struct Status {
+    /// Reading everything, and since when.
+    pub scan: Option<(Arc<Progress>, Instant)>,
+    /// The index is still missing folders, because this is the first scan of these places.
+    pub partial: bool,
+    /// Asking macOS what changed since the results were saved.
+    pub updating: bool,
+    /// Comparing this many files.
+    pub search: Option<(Arc<Search>, u64)>,
+}
+
+/// Groups of files with the same contents.
+#[derive(Clone, Default)]
+pub struct Matches {
+    /// By the first file in each. All are at least two files.
+    pub groups: HashMap<u32, Vec<u32>>,
+    /// Space that every copy but one takes.
+    pub extra: u64,
+    /// Files shorter than this weren't compared. Zero before the first search.
+    pub min: u64,
+    /// Files that couldn't be read.
+    pub failed: u64,
+    /// The search ended before comparing every file.
+    pub stopped: bool,
+    pub elapsed: Duration,
+}
+
+impl Matches {
+    fn add(&mut self, index: &Index, files: Vec<u32>) {
+        if files.len() > 1 {
+            self.extra += index[files[0]].length() * (files.len() as u64 - 1);
+            self.groups.insert(files[0], files);
+        }
+    }
+
+    /// The same groups in a newer index, without files that are gone or have changed.
+    fn follow(&self, old: &Index, new: &Index, moved: &[u32]) -> Self {
+        let mut matches = Self {
+            groups: HashMap::with_capacity(self.groups.len()),
+            extra: 0,
+            ..*self
+        };
+        for files in self.groups.values() {
+            let length = old[files[0]].length();
+            let files = files.iter().map(|&id| moved[id as usize]);
+            let same = |id: &u32| *id != GONE && new[*id].length() == length;
+            matches.add(new, files.filter(same).collect());
+        }
+        matches
+    }
+}
+
+/// The last saved scan of these places, and what is needed to bring it up to date.
+pub fn saved(paths: &[PathBuf]) -> Option<Index> {
+    saved::load(&saved::folder()?, paths)
+}
+
+/// Saves a finished scan for next time. There is nothing to do about it when that fails.
+pub fn save(paths: &[PathBuf], index: &Index) {
+    if !index.stopped
+        && let Some(folder) = saved::folder()
+    {
+        saved::save(&folder, paths, index).ok();
+    }
+}
+
+/// Brings results up to date with what macOS says changed since. `None` when it can't tell, or
+/// when reading everything again is quicker.
+pub fn catch_up(index: &Index, progress: &Arc<Progress>) -> Option<Index> {
+    let behind = mac::watch::now().checked_sub(index.event)?;
+    let patience = index
+        .elapsed
+        .clamp(Duration::from_millis(300), Duration::from_secs(5));
+    // macOS gets through about 250,000 changes a second.
+    let long = Duration::from_micros(behind.saturating_mul(4)) > patience;
+    if index.event == 0 || long || unix_now().saturating_sub(index.scanned) > FRESH {
+        return None;
+    }
+    let (tell, news) = mpsc::channel();
+    let _watcher = Watcher::start(&places(index), index.event, move |news| {
+        tell.send(news).ok();
+    })?;
+    let start = Instant::now();
+    let mut changes = HashMap::new();
+    let mut event = index.event;
+    loop {
+        match news
+            .recv_timeout(patience.checked_sub(start.elapsed())?)
+            .ok()?
+        {
+            News::Changed(all, last) => {
+                note(&mut changes, all);
+                event = event.max(last);
+            }
+            News::CaughtUp => break,
+            News::Lost => return None,
+        }
+    }
+    let updated = scan::refresh(index, take(&mut changes), progress).ok()?;
+    let mut index = updated.unwrap_or_else(|| index.clone());
+    index.event = event;
+    Some(index)
+}
+
+/// What macOS says about the folders it watches.
+pub enum News {
+    /// These folders changed, up to this point in its log.
+    Changed(Vec<Change>, u64),
+    /// Everything from before the watcher started has been reported.
+    CaughtUp,
+    /// The log started over, so only a scan can tell what changed.
+    Lost,
+}
+
+type Changes = HashMap<PathBuf, bool>;
+
+fn note(changes: &mut Changes, more: Vec<Change>) {
+    for Change { path, deep } in more {
+        *changes.entry(path).or_default() |= deep;
+    }
+}
+
+fn take(changes: &mut Changes) -> Vec<Change> {
+    let all = changes.drain();
+    all.map(|(path, deep)| Change { path, deep }).collect()
+}
+
+fn places(index: &Index) -> Vec<PathBuf> {
+    index.roots.iter().map(|&root| index.path(root)).collect()
+}
+
+/// The window's end of the engine.
+pub struct Engine(Sender<Message>);
+
+enum Message {
+    Order(Order),
+    News(News),
+    /// From the scan with this number.
+    Partial(u32, Index),
+    Scanned(u32, Result<Index, String>),
+    /// From the search with this number.
+    Found(u32, Vec<u32>),
+    Searched(u32, u64),
+    Quit,
+}
+
+impl Engine {
+    /// Opens these places, and tells the window about them from another thread.
+    pub fn start(paths: Vec<PathBuf>, tell: impl Fn(Event) + Send + 'static) -> Self {
+        let (sender, inbox) = mpsc::channel();
+        let worker = Worker {
+            tell: Box::new(tell),
+            sender: sender.clone(),
+            paths,
+            index: Arc::default(),
+            matches: Arc::default(),
+            status: Status::default(),
+            watcher: None,
+            heard: HashMap::new(),
+            ordered: HashMap::new(),
+            event: 0,
+            live: true,
+            next: Instant::now(),
+            unsaved: false,
+            saved: Instant::now(),
+            started: 0,
+            search: None,
+            untold: None,
+        };
+        thread::spawn(move || worker.run(&inbox));
+        Self(sender)
+    }
+
+    pub fn order(&self, order: Order) {
+        self.0.send(Message::Order(order)).ok();
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.0.send(Message::Quit).ok();
+    }
+}
+
+struct Worker {
+    tell: Box<dyn Fn(Event) + Send>,
+    sender: Sender<Message>,
+    paths: Vec<PathBuf>,
+    index: Arc<Index>,
+    matches: Arc<Matches>,
+    status: Status,
+    watcher: Option<Watcher>,
+    /// Folders that changed since the index was last updated.
+    heard: Changes,
+    /// The ones the window asked for since the scan started.
+    ordered: Changes,
+    /// How far `heard` goes in macOS's log.
+    event: u64,
+    live: bool,
+    /// When to show what changed next.
+    next: Instant,
+    unsaved: bool,
+    saved: Instant,
+    /// How many scans and searches there have been, to tell them apart.
+    started: u32,
+    search: Option<Running>,
+    /// When to show what the search has found since the last time.
+    untold: Option<Instant>,
+}
+
+/// A search in progress. It works on the index as it was, whatever happens in the meantime.
+struct Running {
+    number: u32,
+    index: Arc<Index>,
+    /// Where everything in that index is now. Empty when ids are the same.
+    moved: Vec<u32>,
+    matches: Matches,
+    start: Instant,
+}
+
+impl Worker {
+    fn run(mut self, inbox: &Receiver<Message>) {
+        self.open();
+        loop {
+            let due = [self.untold, self.stale().then_some(self.next)];
+            let wait = due
+                .into_iter()
+                .flatten()
+                .min()
+                .map_or(Duration::from_secs(60), |time| {
+                    time.saturating_duration_since(Instant::now())
+                });
+            match inbox.recv_timeout(wait) {
+                Ok(Message::Quit) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(message) => self.hear(message),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            if self.untold.is_some_and(|time| time <= now) {
+                self.show_matches();
+            }
+            if self.stale() && self.next <= now {
+                self.update();
+            }
+            // Long enough that saving never adds up to much.
+            if self.unsaved && self.saved.elapsed() > Duration::from_secs(600) {
+                self.save();
+            }
+        }
+        self.stop();
+    }
+
+    /// Whether there are changes to show. The ids of a first scan have to stay the same.
+    fn stale(&self) -> bool {
+        self.live && !self.heard.is_empty() && !self.status.partial
+    }
+
+    fn hear(&mut self, message: Message) {
+        match message {
+            Message::Order(Order::Open(paths)) => {
+                self.stop();
+                self.paths = paths;
+                self.open();
+            }
+            Message::Order(Order::Rescan) => self.scan(),
+            Message::Order(Order::StopScan) => {
+                if let Some((progress, _)) = &self.status.scan {
+                    let stop = if self.status.partial {
+                        &progress.finish
+                    } else {
+                        &progress.cancel
+                    };
+                    stop.store(true, Relaxed);
+                }
+            }
+            Message::Order(Order::Refresh(changes)) => {
+                if self.status.scan.is_some() {
+                    note(&mut self.ordered, changes.clone());
+                }
+                note(&mut self.heard, changes);
+                if !self.status.partial {
+                    self.update();
+                }
+            }
+            Message::Order(Order::Search(min)) => self.search(min, false),
+            Message::Order(Order::StopSearch) => self.end_search(true),
+            Message::Order(Order::Live(live)) => {
+                self.live = live;
+                if !live && self.unsaved && self.saved.elapsed() > Duration::from_secs(60) {
+                    self.save();
+                }
+            }
+            Message::News(News::Changed(changes, last)) => {
+                note(&mut self.heard, changes);
+                self.event = last;
+            }
+            Message::News(News::CaughtUp) => {}
+            Message::News(News::Lost) => self.scan(),
+            Message::Partial(number, index) if self.is_current(number) => {
+                self.show(index, vec![]);
+            }
+            Message::Scanned(number, result) if self.is_current(number) => self.scanned(result),
+            Message::Found(number, files) => self.found(number, files),
+            Message::Searched(number, failed) => {
+                if let Some(search) = self.search.as_mut().filter(|s| s.number == number) {
+                    search.matches.failed = failed;
+                    self.end_search(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows what is known about these places, then finds out what changed.
+    fn open(&mut self) {
+        self.index = Arc::default();
+        self.matches = Arc::default();
+        (self.tell)(Event::Opened(self.paths.clone()));
+        if let Some(index) = saved(&self.paths) {
+            self.status.updating = true;
+            self.show(index, vec![]);
+            self.tell_status();
+            let updated = catch_up(&self.index, &Arc::default());
+            self.status.updating = false;
+            if let Some(index) = updated {
+                self.replace(index);
+                self.watch();
+                return self.search_unasked();
+            }
+        }
+        self.scan();
+    }
+
+    /// Ends everything about these places.
+    fn stop(&mut self) {
+        if let Some((progress, _)) = self.status.scan.take() {
+            progress.cancel.store(true, Relaxed);
+        }
+        self.end_search(true);
+        if self.unsaved {
+            self.save();
+        }
+        self.watcher = None;
+        self.heard.clear();
+        self.ordered.clear();
+        self.status = Status::default();
+    }
+
+    fn save(&mut self) {
+        save(&self.paths, &self.index);
+        self.unsaved = false;
+        self.saved = Instant::now();
+    }
+
+    /// Hears about every change since the index was made, and then as they happen.
+    fn watch(&mut self) {
+        let sender = self.sender.clone();
+        self.event = self.index.event;
+        self.watcher = None;
+        if self.event != 0 {
+            self.watcher = Watcher::start(&places(&self.index), self.event, move |news| {
+                sender.send(Message::News(news)).ok();
+            });
+        }
+    }
+
+    fn tell_status(&self) {
+        (self.tell)(Event::Status(self.status.clone()));
+    }
+
+    fn show(&mut self, index: Index, moved: Vec<u32>) {
+        self.index = Arc::new(index);
+        (self.tell)(Event::Index {
+            index: self.index.clone(),
+            moved,
+            matches: self.matches.clone(),
+        });
+    }
+
+    /// Shows an index with other ids, and follows everything that has one.
+    fn replace(&mut self, index: Index) {
+        let moved = index.follow(&self.index);
+        self.matches = Arc::new(self.matches.follow(&self.index, &index, &moved));
+        if let Some(search) = &mut self.search {
+            search.matches = search.matches.follow(&self.index, &index, &moved);
+            if search.moved.is_empty() {
+                search.moved.clone_from(&moved);
+            } else {
+                for id in search.moved.iter_mut().filter(|id| **id != GONE) {
+                    *id = moved[*id as usize];
+                }
+            }
+        }
+        self.show(index, moved);
+    }
+
+    /// Reads the folders that changed.
+    fn update(&mut self) {
+        let start = Instant::now();
+        let changes = take(&mut self.heard);
+        match scan::refresh(&self.index, changes, &Arc::default()) {
+            Ok(Some(mut index)) => {
+                index.event = self.event;
+                self.replace(index);
+                self.unsaved = true;
+            }
+            Ok(None) => {}
+            Err(reason) => (self.tell)(Event::Failed(reason)),
+        }
+        // Keeps a drive that never rests from taking more than a twentieth of one core.
+        self.next = Instant::now() + PAUSE.max(start.elapsed() * 20);
+    }
+
+    fn is_current(&self, number: u32) -> bool {
+        self.status.scan.is_some() && self.started == number
+    }
+
+    fn scan(&mut self) {
+        if self.status.scan.is_some() {
+            return;
+        }
+        self.end_search(true);
+        self.started += 1;
+        let number = self.started;
+        let partial = self.index.is_empty();
+        let late = self.sender.clone();
+        let progress = Arc::new(Progress {
+            background: !partial,
+            late: Some(Box::new(move |path| {
+                let change = Change { path, deep: true };
+                late.send(Message::Order(Order::Refresh(vec![change]))).ok();
+            })),
+            ..Default::default()
+        });
+        self.ordered.clear();
+        self.status.partial = partial;
+        self.status.scan = Some((progress.clone(), Instant::now()));
+        self.tell_status();
+        let (paths, sender) = (self.paths.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let publish = |index| {
+                sender.send(Message::Partial(number, index)).ok();
+            };
+            let publish: Option<&dyn Fn(Index)> = if partial { Some(&publish) } else { None };
+            let result = scan::scan(&paths, None, &progress, publish);
+            sender.send(Message::Scanned(number, result)).ok();
+        });
+    }
+
+    fn scanned(&mut self, result: Result<Index, String>) {
+        let partial = self.status.partial;
+        self.status.scan = None;
+        self.status.partial = false;
+        match result {
+            Ok(index) => {
+                if partial {
+                    self.show(index, vec![]);
+                } else {
+                    self.replace(index);
+                }
+                self.heard = std::mem::take(&mut self.ordered);
+                self.next = Instant::now();
+                self.watch();
+                self.save();
+                self.search_unasked();
+            }
+            Err(reason) => {
+                if partial {
+                    self.show(Index::default(), vec![]);
+                }
+                self.tell_status();
+                (self.tell)(Event::Failed(reason));
+            }
+        }
+    }
+
+    fn search_unasked(&mut self) {
+        if mac::auto_check() && !self.index.stopped {
+            let last = Some(self.matches.min).filter(|&min| min != 0);
+            self.search(last.unwrap_or(AUTO_MIN).min(AUTO_MIN), true);
+        } else {
+            self.tell_status();
+        }
+    }
+
+    fn search(&mut self, min: u64, background: bool) {
+        if self.status.partial || self.index.is_empty() {
+            return self.tell_status();
+        }
+        self.end_search(true);
+        self.started += 1;
+        let number = self.started;
+        // Shorter files aren't in the index one by one.
+        let min = min.max(self.index.keep).max(1);
+        let files = self.index.candidates(min..u64::MAX);
+        let search = Arc::new(Search {
+            hashes: Hashes::open(),
+            background,
+            ..Default::default()
+        });
+        self.search = Some(Running {
+            number,
+            index: self.index.clone(),
+            moved: vec![],
+            matches: Matches {
+                min,
+                ..Default::default()
+            },
+            start: Instant::now(),
+        });
+        self.status.search = Some((search.clone(), files.len() as u64));
+        self.tell_status();
+        let (index, sender) = (self.index.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let found = |files| {
+                sender.send(Message::Found(number, files)).ok();
+            };
+            let failed = search.run(files, |id| index.path(id), found);
+            sender.send(Message::Searched(number, failed)).ok();
+        });
+    }
+
+    fn found(&mut self, number: u32, files: Vec<u32>) {
+        let Some(search) = self.search.as_mut().filter(|s| s.number == number) else {
+            return;
+        };
+        let now = |id: u32| match search.moved.get(id as usize) {
+            Some(&id) => Some(id).filter(|&id| id != GONE),
+            None => Some(id),
+        };
+        let length = search.index[files[0]].length();
+        let same = |&id: &u32| self.index[id].length() == length;
+        let files = files.into_iter().filter_map(now).filter(same).collect();
+        search.matches.add(&self.index, files);
+        let soon = Instant::now() + Duration::from_millis(150);
+        self.untold.get_or_insert(soon);
+    }
+
+    /// Shows what a search has found once that is as much as before, so nothing disappears only
+    /// to come back.
+    fn show_matches(&mut self) {
+        self.untold = None;
+        if let Some(search) = &self.search
+            && search.matches.groups.len() >= self.matches.groups.len()
+        {
+            self.matches = Arc::new(search.matches.clone());
+            (self.tell)(Event::Matches(self.matches.clone()));
+        }
+    }
+
+    fn end_search(&mut self, stopped: bool) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        self.untold = None;
+        if let Some((running, _)) = self.status.search.take() {
+            running.cancel.store(true, Relaxed);
+        }
+        search.matches.stopped = stopped;
+        search.matches.elapsed = search.start.elapsed();
+        if !stopped || search.matches.groups.len() >= self.matches.groups.len() {
+            self.matches = Arc::new(search.matches);
+            (self.tell)(Event::Matches(self.matches.clone()));
+        }
+        self.tell_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing;
+    use std::{fs, path::Path};
+
+    /// What a window would show, kept up to date the way it does.
+    struct Screen {
+        engine: Engine,
+        events: Receiver<Event>,
+        index: Arc<Index>,
+        matches: Arc<Matches>,
+        status: Status,
+        /// Something the user is looking at.
+        open: Option<u32>,
+        failed: Option<String>,
+    }
+
+    impl Screen {
+        fn new(path: &Path) -> Self {
+            let (tell, events) = mpsc::channel();
+            let engine = Engine::start(vec![path.to_owned()], move |event| {
+                tell.send(event).ok();
+            });
+            Self {
+                engine,
+                events,
+                index: Arc::default(),
+                matches: Arc::default(),
+                status: Status::default(),
+                open: None,
+                failed: None,
+            }
+        }
+
+        fn until(&mut self, done: impl Fn(&Self) -> bool) {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done(self) {
+                let left = end.saturating_duration_since(Instant::now());
+                match self
+                    .events
+                    .recv_timeout(left)
+                    .expect("nothing more happened")
+                {
+                    Event::Opened(_) => {
+                        self.index = Arc::default();
+                        self.matches = Arc::default();
+                        self.open = None;
+                    }
+                    Event::Index {
+                        index,
+                        moved,
+                        matches,
+                    } => {
+                        let now = |id: u32| match moved.get(id as usize) {
+                            Some(&id) => Some(id).filter(|&id| id != GONE),
+                            None => Some(id),
+                        };
+                        self.open = self.open.and_then(now);
+                        (self.index, self.matches) = (index, matches);
+                    }
+                    Event::Matches(matches) => self.matches = matches,
+                    Event::Status(status) => self.status = status,
+                    Event::Failed(reason) => self.failed = Some(reason),
+                }
+                for files in self.matches.groups.values() {
+                    let length = self.index[files[0]].length();
+                    assert!(files.iter().all(|&id| self.index[id].length() == length));
+                }
+            }
+        }
+
+        fn rest(&mut self) {
+            let idle = |s: &Self| s.status.scan.is_none() && s.status.search.is_none();
+            self.until(|s| idle(s) && s.matches.min != 0);
+        }
+
+        fn has(&self, path: &Path) -> bool {
+            (0..self.index.nodes.len() as u32).any(|id| self.index.path(id) == path)
+        }
+
+        fn copies(&self) -> Vec<Vec<PathBuf>> {
+            let groups = self.matches.groups.values();
+            let mut groups: Vec<Vec<_>> = groups
+                .map(|files| files.iter().map(|&id| self.index.path(id)).collect())
+                .collect();
+            groups.iter_mut().for_each(|files| files.sort_unstable());
+            groups.sort_unstable();
+            groups
+        }
+    }
+
+    #[test]
+    fn follows_the_disk_and_keeps_its_place() {
+        let root = testing::folder("engine");
+        let (keep, gone) = (root.join("keep"), root.join("gone"));
+        fs::create_dir(&keep).unwrap();
+        fs::create_dir(&gone).unwrap();
+        for path in [keep.join("a"), keep.join("b"), gone.join("c")] {
+            fs::write(path, vec![7; AUTO_MIN as usize]).unwrap();
+        }
+        for path in [keep.join("d"), gone.join("e")] {
+            fs::write(path, vec![8; 2_000_000]).unwrap();
+        }
+        let mut screen = Screen::new(&root);
+        screen.rest();
+        assert_eq!(
+            screen.copies(),
+            [[gone.join("c"), keep.join("a"), keep.join("b")]]
+        );
+        assert_eq!(screen.matches.extra, 2 * AUTO_MIN);
+
+        // Searching further down keeps what was found.
+        screen.engine.order(Order::Search(1_000_000));
+        screen.until(|s| s.matches.min == 1_000_000 && s.status.search.is_none());
+        assert_eq!(screen.copies().len(), 2);
+
+        // Something moved out of a folder that is open.
+        screen.open = Some(testing::find(&screen.index, &keep));
+        fs::remove_dir_all(&gone).unwrap();
+        fs::create_dir(root.join("before")).unwrap();
+        let change = Change {
+            path: root.clone(),
+            deep: false,
+        };
+        screen.engine.order(Order::Refresh(vec![change]));
+        screen.until(|s| !s.has(&gone));
+        assert_eq!(screen.index.path(screen.open.unwrap()), keep);
+        assert_eq!(screen.copies(), [[keep.join("a"), keep.join("b")]]);
+        assert_eq!(screen.matches.extra, AUTO_MIN);
+
+        // A full scan finds what nobody mentioned, and compares again from the same length.
+        fs::write(keep.join("f"), vec![8; 2_000_000]).unwrap();
+        screen.engine.order(Order::Rescan);
+        screen.until(|s| s.status.scan.is_some());
+        screen.until(|s| s.has(&keep.join("f")));
+        assert_eq!(screen.index.path(screen.open.unwrap()), keep);
+        screen.rest();
+        assert_eq!(screen.copies().len(), 2);
+
+        // Other places start from nothing.
+        screen.engine.order(Order::Open(vec![root.join("before")]));
+        screen.until(|s| s.index.is_empty());
+        screen.rest();
+        assert!(screen.open.is_none() && screen.copies().is_empty());
+        assert_eq!(screen.index.files, 0);
+        assert!(screen.failed.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The log is only there on a Mac.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn catches_up_with_what_changed_while_closed() {
+        let root = testing::folder("closed");
+        let folder = root.join("a/b");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("old"), vec![1; 5000]).unwrap();
+        let mut screen = Screen::new(&root);
+        screen.rest();
+        assert!(screen.has(&folder.join("old")));
+        drop(screen);
+
+        let paths = [root.clone()];
+        let before = saved(&paths).unwrap();
+        fs::write(folder.join("new"), vec![1; 9000]).unwrap();
+        fs::remove_file(folder.join("old")).unwrap();
+        // macOS writes changes down after a moment.
+        thread::sleep(Duration::from_secs(2));
+        let now = catch_up(&before, &Arc::default()).unwrap();
+        let fresh = scan::scan(&paths, None, &Arc::default(), None).unwrap();
+        assert_eq!((now.files, now.total()), (fresh.files, fresh.total()));
+        assert!(now.event > before.event);
+
+        // The window shows changes by itself, unless it was told to wait.
+        let mut screen = Screen::new(&root);
+        screen.rest();
+        assert!(screen.has(&folder.join("new")));
+        fs::write(folder.join("live"), vec![1; 9000]).unwrap();
+        screen.until(|s| s.has(&folder.join("live")));
+        screen.engine.order(Order::Live(false));
+        fs::remove_file(folder.join("live")).unwrap();
+        thread::sleep(PAUSE + Duration::from_secs(2));
+        assert!(screen.events.try_recv().is_err());
+        screen.engine.order(Order::Live(true));
+        screen.until(|s| !s.has(&folder.join("live")));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

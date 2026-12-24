@@ -1,24 +1,32 @@
 [package]
 name = "strata"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit"] }
-image = { version = "0.25", default-features = false }
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 libc = "0.2"
 rayon = "1.12"
-rusqlite = { version = "0.44.0", default-features = false, features = ["cache", "bundled"] }
 serde_json = "1"
 sha2 = "0.11"
 smol = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFString", "CFUUID"] }
+objc2-core-services = { version = "0.3", default-features = false, features = ["FSEvents", "dispatch2", "libc"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSError", "NSFileManager", "NSString", "NSURL", "NSUserDefaults"] }
+
+# These draw the window without a screen, in tests only.
+[dev-dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 [profile.dev]
 debug = 0
 
 [profile.release]
 strip = "symbols"
-
-[build-dependencies]
-cc = "1"

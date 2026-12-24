@@ -1,0 +1,637 @@
+//! What a scan found: a tree of folders with the files worth listing.
+use crate::{
+    kind::{self, KINDS, Kind},
+    mac,
+};
+use rayon::prelude::*;
+use std::{
+    cmp::Reverse,
+    collections::HashMap,
+    ffi::OsStr,
+    ops::Range,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// The volume with everything the user can change. macOS shows its folders under `/` too.
+pub const DATA: &str = "/System/Volumes/Data";
+/// When there are too many files to list, those under this size are counted together. A whole
+/// drive then fits in memory and in one small file.
+pub const LISTED: u64 = 1_000_000;
+/// Files from this size are in `large`, and are asked how much of their space is shared.
+pub const LARGE: u64 = 10_000_000;
+/// The id of something that no longer exists.
+pub const GONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    /// A folder that hasn't been read.
+    Pending,
+    Folder,
+    File,
+    /// All the files of one kind in a folder that are too small to list.
+    Small,
+    /// Another name for a file that is counted where it was first seen.
+    Linked,
+    /// Kept in the cloud, so it takes no space here.
+    Offline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Checkout {
+    Repository,
+    Worktree,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Node {
+    /// Space used on disk. A folder's includes everything inside it.
+    pub bytes: u64,
+    /// A file's length, or how many files a folder or a group of small files holds.
+    pub amount: u64,
+    pub inode: u64,
+    /// The folder this is in. A root is its own parent.
+    pub parent: u32,
+    pub(crate) name: u32,
+    /// When this was last changed or opened, in Unix seconds. Zero when unknown.
+    pub last: u32,
+    pub(crate) children: (u32, u32),
+    pub kind: Kind,
+    pub ty: Type,
+    pub checkout: Option<Checkout>,
+    /// Whether something here (`UNREAD`) or further inside (`INSIDE`) couldn't be read.
+    pub(crate) unread: u8,
+}
+
+pub(crate) const UNREAD: u8 = 1;
+const INSIDE: u8 = 2;
+
+impl Node {
+    pub fn dir(&self) -> bool {
+        matches!(self.ty, Type::Folder | Type::Pending)
+    }
+
+    /// Whether this or anything inside it couldn't be read, so its size is too small.
+    pub fn incomplete(&self) -> bool {
+        self.unread != 0
+    }
+
+    pub fn children(&self) -> Range<u32> {
+        self.children.0..self.children.1
+    }
+
+    pub fn files(&self) -> u64 {
+        match self.ty {
+            Type::Folder | Type::Pending | Type::Small => self.amount,
+            _ => 1,
+        }
+    }
+
+    pub fn length(&self) -> u64 {
+        match self.ty {
+            Type::Folder | Type::Pending | Type::Small => 0,
+            _ => self.amount,
+        }
+    }
+
+    pub fn idle_before(&self, cutoff: Option<u32>) -> bool {
+        cutoff.is_none_or(|t| self.last != 0 && self.last < t)
+    }
+}
+
+/// A repository or worktree, and what can be made again inside it.
+#[derive(Clone, Default, Debug)]
+pub struct Project {
+    /// The two kinds that take the most space.
+    pub usage: Vec<(Kind, u64)>,
+    pub generated: Vec<u32>,
+    pub generated_bytes: u64,
+    pub worktree: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Index {
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) names: Vec<u8>,
+    pub roots: Vec<u32>,
+    /// The device each root is on.
+    pub(crate) devices: Vec<u32>,
+    /// The folder that counts each file with several names. Both are inodes on that device.
+    pub(crate) links: HashMap<(u32, u64), u64>,
+    /// Space that only this file uses, for large files.
+    pub exclusive: HashMap<u32, u64>,
+    pub errors: Vec<(PathBuf, String)>,
+    /// Files under this size may be counted together. Every larger one is listed.
+    pub keep: u64,
+    /// When everything was last read from end to end, in Unix seconds, and how long that took.
+    pub scanned: u64,
+    pub elapsed: Duration,
+    /// The last change in macOS's log that this includes. Zero without a log to go by.
+    pub(crate) event: u64,
+    /// The scan ended before reading every folder.
+    pub stopped: bool,
+
+    // Everything below follows from the tree. `finish` works it out.
+    pub totals: [u64; KINDS.len()],
+    pub by_kind: [Vec<u32>; KINDS.len()],
+    /// Files and bytes that `by_kind` leaves out because each file is small.
+    pub small: [(u64, u64); KINDS.len()],
+    pub files: u64,
+    /// The projects, apps, folders and files that add up to most of the space.
+    pub highlights: Vec<u32>,
+    pub large: Vec<u32>,
+    pub projects: HashMap<u32, Project>,
+    /// Folders to review for cleanup, and what to know before deleting each.
+    pub suggestions: HashMap<u32, &'static str>,
+    /// Space in each folder that large files share with other files.
+    pub shared: HashMap<u32, u64>,
+    /// Folders that never answered, usually because macOS is asking for permission.
+    pub stalled: usize,
+    /// Total and free space, when every root is on one drive.
+    pub capacity: Option<(u64, u64)>,
+    /// What macOS says the startup disk's two volumes use.
+    pub system_and_data: Option<u64>,
+}
+
+impl std::ops::Index<u32> for Index {
+    type Output = Node;
+    fn index(&self, id: u32) -> &Node {
+        &self.nodes[id as usize]
+    }
+}
+
+impl Index {
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn name(&self, id: u32) -> &OsStr {
+        name(&self.nodes, &self.names, id as usize)
+    }
+
+    pub fn path(&self, id: u32) -> PathBuf {
+        let mut parts = vec![self.name(id)];
+        let mut id = id;
+        while self[id].parent != id {
+            id = self[id].parent;
+            parts.push(self.name(id));
+        }
+        parts.into_iter().rev().collect()
+    }
+
+    pub fn root(&self, mut id: u32) -> u32 {
+        while self[id].parent != id {
+            id = self[id].parent;
+        }
+        id
+    }
+
+    pub fn device(&self, id: u32) -> u32 {
+        // Roots are the first nodes, in order.
+        self.devices[self.root(id) as usize]
+    }
+
+    pub fn total(&self) -> u64 {
+        self.totals.iter().sum()
+    }
+
+    /// Files to compare, with their lengths.
+    pub fn candidates(&self, lengths: Range<u64>) -> Vec<(u64, u32)> {
+        self.nodes
+            .iter()
+            .zip(0..)
+            .filter(|(n, _)| n.ty == Type::File && n.amount > 0 && lengths.contains(&n.amount))
+            .map(|(n, id)| (n.amount, id))
+            .collect()
+    }
+
+    /// Used space on the startup disk. A folder can't be compared with the drive it is on.
+    pub fn startup_used(&self) -> Option<u64> {
+        let (capacity, free) = self.capacity?;
+        let first = *self.roots.first()?;
+        (self.name(first) == "/").then(|| capacity.saturating_sub(free))
+    }
+
+    /// The folder at `path`, or the closest known one above it with `false`.
+    pub fn locate(&self, path: &Path) -> Option<(u32, bool)> {
+        let mut best: Option<(bool, usize, u32)> = None;
+        for &root in &self.roots {
+            let base = short(Path::new(self.name(root)));
+            let Ok(rest) = short(path).strip_prefix(base) else {
+                continue;
+            };
+            let (mut id, mut depth, mut exact) = (root, base.iter().count(), true);
+            for part in rest {
+                let next = self[id]
+                    .children()
+                    .find(|&child| self[child].dir() && self.name(child) == part);
+                let Some(next) = next else {
+                    exact = false;
+                    break;
+                };
+                id = next;
+                depth += 1;
+            }
+            best = best.max(Some((exact, depth, id)));
+        }
+        best.map(|(exact, _, id)| (id, exact))
+    }
+
+    /// What sets something apart from the rest of its folder.
+    fn key(&self, id: u32) -> (bool, Option<Kind>, &OsStr) {
+        let node = &self[id];
+        let small = (node.ty == Type::Small).then_some(node.kind);
+        (node.dir(), small, self.name(id))
+    }
+
+    /// Where everything in `old` is in this index, by id.
+    pub fn follow(&self, old: &Index) -> Vec<u32> {
+        let mut moved = vec![GONE; old.nodes.len()];
+        for &before in &old.roots {
+            let same = |&&after: &&u32| self.name(after) == old.name(before);
+            if let Some(&after) = self.roots.iter().find(same) {
+                moved[before as usize] = after;
+            }
+        }
+        for (before, node) in old.nodes.iter().enumerate() {
+            let after = moved[before];
+            if after == GONE || !node.dir() {
+                continue;
+            }
+            // Folders list their contents in the same order until something changes.
+            let mut range = self[after].children();
+            let mut others = HashMap::new();
+            for child in node.children() {
+                let key = old.key(child);
+                let next = range.start;
+                if next < range.end && self.key(next) == key {
+                    moved[child as usize] = next;
+                    range.start += 1;
+                    continue;
+                }
+                if others.is_empty() {
+                    others = self[after]
+                        .children()
+                        .map(|id| (self.key(id), id))
+                        .collect();
+                }
+                if let Some(&hit) = others.get(&key) {
+                    moved[child as usize] = hit;
+                    range.start = hit + 1;
+                }
+            }
+        }
+        moved
+    }
+
+    /// Adds up every folder and picks out what each page lists.
+    pub(crate) fn finish(mut self) -> Self {
+        self.totals = Default::default();
+        self.by_kind = Default::default();
+        self.small = Default::default();
+        self.files = 0;
+        self.large.clear();
+        self.highlights.clear();
+        self.suggestions.clear();
+        self.stalled = 0;
+        for n in self.nodes.iter_mut().filter(|n| n.dir()) {
+            n.bytes = 0;
+            n.amount = 0;
+            n.unread &= UNREAD;
+        }
+        // Every folder comes before its contents, so going backwards completes each one in time.
+        for i in (0..self.nodes.len()).rev() {
+            let n = self.nodes[i];
+            let id = i as u32;
+            let top = n.parent == id || self[n.parent].kind == Kind::Other;
+            if !n.dir() {
+                self.files += n.files();
+                if n.ty == Type::File && n.bytes >= LARGE {
+                    self.large.push(id)
+                }
+            }
+            if n.ty == Type::Pending {
+                self.stalled += 1;
+            }
+            // A folder of one kind stands for everything inside it.
+            if top && (!n.dir() || n.kind != Kind::Other) {
+                let kind = n.kind as usize;
+                self.totals[kind] += n.bytes;
+                if n.ty == Type::Small {
+                    self.small[kind].0 += n.files();
+                    self.small[kind].1 += n.bytes;
+                } else if n.bytes > 0 {
+                    self.by_kind[kind].push(id)
+                }
+            }
+            if n.parent != id {
+                let parent = &mut self.nodes[n.parent as usize];
+                parent.bytes += n.bytes;
+                parent.amount += n.files();
+                parent.last = parent.last.max(n.last);
+                if n.incomplete() {
+                    parent.unread |= INSIDE;
+                }
+            }
+        }
+        let nodes = &self.nodes;
+        let largest = |&id: &u32| Reverse(nodes[id as usize].bytes);
+        self.large.sort_unstable_by_key(largest);
+        self.by_kind
+            .par_iter_mut()
+            .for_each(|ids| ids.sort_unstable_by_key(largest));
+        self.sum_shared();
+        self.suggest();
+        self.find_projects();
+        self.highlight();
+        self.measure();
+        self
+    }
+
+    // Asking how much space a file shares is slow, so only large files were asked.
+    fn sum_shared(&mut self) {
+        let mut shared = HashMap::new();
+        for (&file, &exclusive) in &self.exclusive {
+            let extra = self[file].bytes.saturating_sub(exclusive);
+            let mut id = file;
+            while extra > 0 && self[id].parent != id {
+                id = self[id].parent;
+                *shared.entry(id).or_default() += extra;
+            }
+        }
+        self.shared = shared;
+    }
+
+    fn suggest(&mut self) {
+        for kind in [Kind::Builds, Kind::Packages, Kind::Caches, Kind::Trash] {
+            for i in 0..self.by_kind[kind as usize].len() {
+                let id = self.by_kind[kind as usize][i];
+                if self[id].dir()
+                    && let Some(reason) = kind::suggestion(&self.path(id), kind)
+                {
+                    self.suggestions.insert(id, reason);
+                }
+            }
+        }
+    }
+
+    fn find_projects(&mut self) {
+        let found: Vec<_> = (0..self.nodes.len() as u32)
+            .filter(|&id| self[id].checkout.is_some())
+            .collect();
+        self.projects = found
+            .into_par_iter()
+            .map(|id| (id, self.project(id)))
+            .collect();
+    }
+
+    fn project(&self, root: u32) -> Project {
+        let mut project = Project {
+            worktree: self[root].checkout == Some(Checkout::Worktree),
+            ..Default::default()
+        };
+        let mut usage = [0; KINDS.len()];
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let n = &self[id];
+            if n.kind == Kind::Other && n.dir() {
+                pending.extend(n.children());
+                continue;
+            }
+            usage[n.kind as usize] += n.bytes;
+            // Leave general app caches, the Trash and unread folders out of project cleanup.
+            let rebuilds = match n.kind {
+                Kind::Builds | Kind::Packages => true,
+                Kind::Caches => !matches!(self.name(id).to_str(), Some("Caches" | ".cache")),
+                _ => false,
+            };
+            if rebuilds
+                && n.dir()
+                && n.bytes > 0
+                && self.suggestions.contains_key(&id)
+                && !n.incomplete()
+            {
+                project.generated.push(id);
+                project.generated_bytes += n.bytes;
+            }
+        }
+        project.usage = KINDS
+            .into_iter()
+            .zip(usage)
+            .filter(|&(_, n)| n > 0)
+            .collect();
+        project.usage.sort_unstable_by_key(|&(_, n)| Reverse(n));
+        project.usage.truncate(2);
+        project
+    }
+
+    /// Splits the biggest folders until what's left are projects and recognisable things.
+    fn highlight(&mut self) {
+        let total = self.total();
+        let mut pending = self.roots.clone();
+        while let Some(id) = pending.pop() {
+            let n = &self[id];
+            if n.bytes == 0 || n.ty == Type::Small {
+                continue;
+            }
+            let loose: u64 = n
+                .children()
+                .filter(|&child| self[child].ty == Type::Small)
+                .map(|child| self[child].bytes)
+                .sum();
+            let split = n.parent == id
+                || n.children().len() == 1
+                || (n.bytes > total / 22 && loose < n.bytes / 2);
+            if split && n.dir() && n.kind == Kind::Other && !self.projects.contains_key(&id) {
+                pending.extend(n.children());
+            } else {
+                self.highlights.push(id)
+            }
+        }
+        let nodes = &self.nodes;
+        self.highlights
+            .sort_unstable_by_key(|&id| Reverse(nodes[id as usize].bytes));
+    }
+
+    fn measure(&mut self) {
+        self.capacity = None;
+        self.system_and_data = None;
+        let Some(&first) = self.roots.first() else {
+            return;
+        };
+        if self.devices.iter().any(|&d| d != self.devices[0]) {
+            return;
+        }
+        self.capacity = mac::capacity(Path::new(self.name(first)));
+        if let [system, data] = self.roots[..]
+            && self.name(system) == "/"
+            && self.name(data) == DATA
+            && let Some(used) = self.startup_used()
+        {
+            self.system_and_data = mac::volume_used(Path::new("/"))
+                .zip(mac::volume_used(Path::new(DATA)))
+                .and_then(|(a, b)| a.checked_add(b))
+                .filter(|&both| both <= used);
+        }
+    }
+}
+
+/// A path without its leading slash, or the volume that macOS hides from people.
+pub(crate) fn short(path: &Path) -> &Path {
+    path.strip_prefix(DATA)
+        .or_else(|_| path.strip_prefix("/"))
+        .unwrap_or(path)
+}
+
+pub(crate) fn name<'a>(nodes: &[Node], names: &'a [u8], i: usize) -> &'a OsStr {
+    let end = nodes.get(i + 1).map_or(names.len(), |n| n.name as usize);
+    OsStr::from_bytes(&names[nodes[i].name as usize..end])
+}
+
+/// The small files of one folder, read when it is opened.
+#[derive(Clone, Default)]
+pub struct Small {
+    pub(crate) folder: u32,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) names: Vec<u8>,
+}
+
+/// The index as a window shows it, with every file in the open folder.
+#[derive(Clone, Default)]
+pub struct Listing {
+    pub index: Arc<Index>,
+    small: Small,
+}
+
+impl std::ops::Deref for Listing {
+    type Target = Index;
+    fn deref(&self) -> &Index {
+        &self.index
+    }
+}
+
+impl std::ops::Index<u32> for Listing {
+    type Output = Node;
+    fn index(&self, id: u32) -> &Node {
+        match (id as usize).checked_sub(self.index.nodes.len()) {
+            Some(i) => &self.small.nodes[i],
+            None => &self.index[id],
+        }
+    }
+}
+
+impl Listing {
+    pub fn new(index: Arc<Index>) -> Self {
+        Self {
+            index,
+            small: Small::default(),
+        }
+    }
+
+    /// Moves to a newer index. Returns where an id from before is now, unless it is gone. An
+    /// empty `moved` means that ids stay the same.
+    pub fn update(
+        &mut self,
+        index: Arc<Index>,
+        moved: Vec<u32>,
+    ) -> impl Fn(u32) -> Option<u32> + use<> {
+        let find = move |id: u32| match moved.get(id as usize) {
+            Some(&id) => Some(id).filter(|&id| id != GONE),
+            None => moved.is_empty().then_some(id),
+        };
+        let folder = find(self.small.folder).filter(|_| !self.small.nodes.is_empty());
+        match folder {
+            Some(folder) => {
+                self.small.folder = folder;
+                for file in &mut self.small.nodes {
+                    file.parent = folder;
+                }
+            }
+            None => self.small = Small::default(),
+        }
+        let before = self.index.nodes.len() as u32;
+        let after = index.nodes.len() as u32;
+        self.index = index;
+        move |id| match id.checked_sub(before) {
+            Some(small) => folder.map(|_| after + small),
+            None => find(id),
+        }
+    }
+
+    /// Whether `small_files` should read this folder, because `contents` can't list them yet.
+    pub fn outdated(&self, folder: u32) -> bool {
+        let total = |nodes: &mut dyn Iterator<Item = &Node>| {
+            nodes.fold((0, 0), |(files, bytes), n| {
+                (files + n.files(), bytes + n.bytes)
+            })
+        };
+        let children = self.index[folder].children().map(|id| &self.index[id]);
+        let counted = total(&mut children.filter(|n| n.ty == Type::Small));
+        let listed = self.small.nodes.iter();
+        counted != total(&mut listed.filter(|_| self.small.folder == folder))
+    }
+
+    /// Lists the files of one folder that the index only counts. Returns where an id from before
+    /// is now, unless it is gone.
+    pub fn show(&mut self, small: Small) -> impl Fn(u32) -> Option<u32> + use<> {
+        let first = self.index.nodes.len() as u32;
+        let old = std::mem::replace(&mut self.small, small);
+        let mut now: HashMap<&OsStr, u32> = HashMap::new();
+        if old.folder == self.small.folder {
+            now = self.small.files(first).collect();
+        }
+        let moved: Vec<_> = old
+            .files(first)
+            .map(|(name, _)| now.get(name).copied())
+            .collect();
+        move |id| match id.checked_sub(first) {
+            Some(i) => moved.get(i as usize).copied().flatten(),
+            None => Some(id),
+        }
+    }
+
+    /// What is in a folder, in no particular order.
+    pub fn contents(&self, folder: u32) -> Vec<u32> {
+        let children = self.index[folder].children();
+        if self.small.folder != folder || self.small.nodes.is_empty() {
+            return children.collect();
+        }
+        children
+            .filter(|&id| self.index[id].ty != Type::Small)
+            .chain(
+                self.small
+                    .files(self.index.nodes.len() as u32)
+                    .map(|(_, id)| id),
+            )
+            .collect()
+    }
+
+    pub fn name(&self, id: u32) -> &OsStr {
+        match (id as usize).checked_sub(self.index.nodes.len()) {
+            Some(i) => name(&self.small.nodes, &self.small.names, i),
+            None => self.index.name(id),
+        }
+    }
+
+    pub fn path(&self, id: u32) -> PathBuf {
+        if (id as usize) < self.index.nodes.len() {
+            return self.index.path(id);
+        }
+        self.index.path(self[id].parent).join(self.name(id))
+    }
+
+    pub fn device(&self, id: u32) -> u32 {
+        if (id as usize) < self.index.nodes.len() {
+            return self.index.device(id);
+        }
+        self.index.device(self[id].parent)
+    }
+}
+
+impl Small {
+    fn files(&self, first: u32) -> impl Iterator<Item = (&OsStr, u32)> {
+        (0..self.nodes.len()).map(move |i| (name(&self.nodes, &self.names, i), first + i as u32))
+    }
+}

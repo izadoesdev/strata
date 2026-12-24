@@ -1,3 +1,4 @@
+//! What files and folders are for, judged by their names.
 use std::{ffi::OsStr, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +17,37 @@ pub enum Kind {
     Databases,
     Logs,
     Other,
+}
+
+/// Every kind, in the order of its number.
+pub const KINDS: [Kind; 14] = {
+    use Kind::*;
+    [
+        Builds, Packages, Git, Caches, Apps, Media, Archives, Documents, Disks, Trash, Models,
+        Databases, Logs, Other,
+    ]
+};
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        use Kind::*;
+        match self {
+            Builds => "Builds",
+            Packages => "Dependencies",
+            Git => "Git history",
+            Caches => "Caches",
+            Apps => "Applications",
+            Media => "Media",
+            Archives => "Archives",
+            Documents => "Documents",
+            Disks => "Disk images",
+            Trash => "Trash",
+            Models => "AI models",
+            Databases => "Databases",
+            Logs => "Logs & records",
+            Other => "Other files",
+        }
+    }
 }
 
 pub fn folder(path: &Path, has_cargo_manifest_in_parent: bool) -> Option<Kind> {

@@ -1,4 +1,6 @@
-//! One reusable macOS directory buffer per scan worker.
+//! Reads everything a scan needs about a folder's contents in a few calls.
+use super::{SF_DATALESS, SF_FIRMLINK};
+use crate::scan::Entry;
 use std::{
     ffi::{CStr, OsStr},
     fs::File,
@@ -14,24 +16,10 @@ use std::{
     path::Path,
 };
 
-pub struct Entry<'a> {
-    pub name: &'a OsStr,
-    pub dir: bool,
-    pub allocated: u64,
-    pub size: u64,
-    pub inode: u64,
-    pub links: u32,
-    pub modified: i64,
-    pub accessed: i64,
-    pub offline: bool,
-}
-
-// sys/attr.h, sys/vnode.h and sys/stat.h values missing from libc.
+// sys/attr.h and sys/vnode.h values that libc leaves out.
 const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
-const SF_FIRMLINK: u32 = 0x0080_0000;
-pub(crate) const SF_DATALESS: u32 = 0x4000_0000;
 
 const COMMON: u32 = libc::ATTR_CMN_NAME
     | libc::ATTR_CMN_OBJTYPE
@@ -57,6 +45,7 @@ struct Record {
     mount_or_links: u32,
 }
 
+/// One reusable buffer for each scanning thread.
 pub struct Reader(Vec<u8>);
 
 impl Default for Reader {
@@ -66,6 +55,8 @@ impl Default for Reader {
 }
 
 impl Reader {
+    /// Visits every file and folder in `path`, and returns how many couldn't be read. Links,
+    /// other drives and folders that macOS shows in two places are left out.
     pub fn read(&mut self, path: &Path, mut visit: impl FnMut(Entry<'_>)) -> io::Result<u64> {
         let dir = File::options()
             .read(true)
@@ -83,7 +74,7 @@ impl Reader {
         let mut failed = 0;
         let mut first = true;
         loop {
-            // The descriptor, bitmap and writable buffer live through this synchronous call.
+            // SAFETY: The folder, the list and the buffer all outlive this call.
             let count = unsafe {
                 libc::getattrlistbulk(
                     dir.as_raw_fd(),
@@ -136,7 +127,7 @@ fn decode<'a>(record: &'a [u8], dir: &File) -> io::Result<Option<Entry<'a>>> {
     let (header, extra) = record
         .split_first_chunk::<{ size_of::<Record>() }>()
         .ok_or(invalid)?;
-    // Checked header length; Record contains only integer fields with Darwin's 4-byte packing.
+    // SAFETY: `header` is as long as Record, which is only numbers packed the way macOS does.
     let r = unsafe { header.as_ptr().cast::<Record>().read_unaligned() };
     if r.error != 0 || r.valid.commonattr & libc::ATTR_CMN_NAME == 0 {
         return Err(invalid.into());
@@ -197,7 +188,7 @@ fn fallback(path: &Path, dir: &File, mut visit: impl FnMut(Entry<'_>)) -> io::Re
 
 fn stat<'a>(dir: &File, device: u64, name: &'a CStr) -> io::Result<Option<Entry<'a>>> {
     let mut info = std::mem::MaybeUninit::uninit();
-    // Resolve only this leaf relative to the original directory, including on fallback filesystems.
+    // SAFETY: `name` ends in a zero byte, and fstatat fills `info` when it returns zero.
     if unsafe {
         libc::fstatat(
             dir.as_raw_fd(),
@@ -237,10 +228,7 @@ mod tests {
 
     #[test]
     fn batches_match_stat_and_skip_links() -> io::Result<()> {
-        let root = std::env::temp_dir()
-            .canonicalize()?
-            .join(format!("strata-bulk-{}", std::process::id()));
-        fs::create_dir(&root)?;
+        let root = crate::testing::folder("bulk");
         fs::create_dir(root.join("d"))?;
         fs::write(root.join("résumé"), b"local")?;
         fs::hard_link(root.join("résumé"), root.join("link"))?;

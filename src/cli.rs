@@ -1,8 +1,13 @@
+//! The command line: the same scans and reports, as text or JSON.
 use crate::{
-    cache::Cache,
-    duplicates,
-    scan::{self, Index},
-    ui::{age, bytes, usage_note},
+    duplicates::Search,
+    engine,
+    hashes::Hashes,
+    index::Index,
+    kind::KINDS,
+    mac,
+    scan::{self, Progress},
+    text::{age, bytes, days_ago, usage_note},
 };
 use serde_json::{Value, json};
 use std::{
@@ -11,12 +16,13 @@ use std::{
     ffi::OsString,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::atomic::Ordering::Relaxed,
+    sync::{Arc, Mutex, atomic::Ordering::Relaxed},
+    time::Instant,
 };
 
 const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
   open         Open the Mac app for these folders or drives (paths only)
-  query        Run reports against one in-memory scan (JSON lines on stdin)
+  query        Run several reports on the same results (JSON lines on stdin)
   status       Volume capacity and free space, no scan (default)
   scan         File count and disk usage by root
   top          Largest folders, projects and files
@@ -25,19 +31,22 @@ const HELP: &str = "Usage: strata [COMMAND] [PATH ...] [--json]
   worktrees    Linked Git worktrees
   cleanup      Review cleanup suggestions and cautions
   categories   Usage by category
-  duplicates   Verify file contents with SHA-256, reusing unchanged hashes
-               Pass --no-cache to force fresh reads without saving hashes
+  duplicates   Files with the same contents, verified with SHA-256
+
+Strata remembers the last scan of each place, and then only reads the folders that
+changed. Pass --no-cache to read everything again without saving anything.
 
 Paths default to /. Ranked lists show 10 results unless you pass --limit N.
 --min-bytes N filters by disk usage. Duplicates use file length and skip empty files.
 Use --older-than DAYS with top, large, projects, worktrees or cleanup to hide recent
 items and unknown dates. Last use includes changes and access to files inside folders.
     strata cleanup ~/Dev --older-than 30 --min-bytes 100000000
-Reports leave scanned files untouched. Hashes stay in the local Strata cache.
+Reports leave scanned files untouched. Scans and hashes stay on this Mac, in
+~/Library/Caches/dev.izadoes.strata.
 Use -- before paths beginning with a dash.
 --json prints one object. Partial results exit 1. Invalid arguments exit 2.
 With query, send one array per line such as [\"top\",\"--limit\",\"3\"] or [\"cleanup\"].
-Send [\"rescan\"] to pick up changes. End input to discard the index.
+Send [\"rescan\"] to pick up changes.
 --help  --version";
 
 const REPORTS: &[&str] = &[
@@ -113,8 +122,8 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Query, String> {
     {
         return Err("--min-bytes and --limit only apply to ranked lists".into());
     }
-    if q.no_cache && q.command != "duplicates" {
-        return Err("--no-cache applies to duplicates".into());
+    if q.no_cache && q.command == "status" {
+        return Err("--no-cache doesn’t apply to status, which never scans".into());
     }
     if q.older_than.is_some()
         && !matches!(
@@ -154,7 +163,7 @@ pub fn run() -> bool {
     }
     let mut out = io::stdout().lock();
     let result = if q.command == "query" {
-        query(&q.paths, io::stdin().lock(), &mut out)
+        query(&q, io::stdin().lock(), &mut out)
     } else {
         report(q, &mut out, &mut None)
     };
@@ -169,8 +178,8 @@ pub fn run() -> bool {
     }
 }
 
-fn query(paths: &[PathBuf], input: impl BufRead, out: &mut impl Write) -> io::Result<bool> {
-    let mut index = None;
+fn query(all: &Query, input: impl BufRead, out: &mut impl Write) -> io::Result<bool> {
+    let mut results = None;
     let mut complete = true;
     for line in input.lines() {
         let line = line?;
@@ -178,7 +187,7 @@ fn query(paths: &[PathBuf], input: impl BufRead, out: &mut impl Write) -> io::Re
             .map_err(|e| e.to_string())
             .and_then(|args| {
                 if args == ["rescan"] {
-                    index = None;
+                    results = None;
                     return Ok(Query {
                         command: "scan".into(),
                         ..Query::default()
@@ -191,14 +200,15 @@ fn query(paths: &[PathBuf], input: impl BufRead, out: &mut impl Write) -> io::Re
                 Ok(q)
             });
         let result = request.and_then(|mut q| {
-            q.paths = paths.to_vec();
+            q.paths.clone_from(&all.paths);
+            q.no_cache |= all.no_cache;
             q.json = true;
-            report(q, out, &mut index).map_err(|e| e.to_string())
+            report(q, out, &mut results).map_err(|e| e.to_string())
         });
         match result {
             Ok(ok) => complete &= ok,
             Err(e) => {
-                writeln!(out, "{}", json!({"error":e}))?;
+                writeln!(out, "{}", json!({"error": e}))?;
                 complete = false;
             }
         }
@@ -207,7 +217,37 @@ fn query(paths: &[PathBuf], input: impl BufRead, out: &mut impl Write) -> io::Re
     Ok(complete)
 }
 
-fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::Result<bool> {
+/// Results for these paths: what was saved with every change since, or a new scan. Also says
+/// whether that saved reading everything.
+fn results(q: &Query) -> Result<(Index, bool), String> {
+    let progress = Arc::<Progress>::default();
+    let duplicates = q.command == "duplicates";
+    // Comparing files takes a list of all of them, down to the shortest.
+    let shortest = q.min.unwrap_or(1).max(1);
+    let enough = |index: &Index| !duplicates || index.keep <= shortest;
+    if q.no_cache {
+        let keep = if duplicates {
+            shortest
+        } else {
+            crate::index::LISTED
+        };
+        return scan::scan(&q.paths, Some(keep), &progress, None).map(|index| (index, false));
+    }
+    let saved = engine::saved(&q.paths).filter(enough);
+    if let Some(index) = saved.and_then(|index| engine::catch_up(&index, &progress)) {
+        engine::save(&q.paths, &index);
+        return Ok((index, true));
+    }
+    let mut index = scan::scan(&q.paths, None, &progress, None)?;
+    if enough(&index) {
+        engine::save(&q.paths, &index);
+    } else {
+        index = scan::scan(&q.paths, Some(shortest), &progress, None)?;
+    }
+    Ok((index, false))
+}
+
+fn report(q: Query, out: &mut impl Write, last: &mut Option<Index>) -> io::Result<bool> {
     let mut rows = Vec::new();
     let mut skipped = 0;
     let mut summary = json!({"command": q.command});
@@ -218,8 +258,8 @@ fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::R
         }
         "status" => {
             for path in q.paths {
-                let Some((cap, free)) = scan::capacity(&path) else {
-                    let error = std::io::Error::last_os_error();
+                let Some((cap, free)) = mac::capacity(&path) else {
+                    let error = io::Error::last_os_error();
                     eprintln!("strata: {}: {error}", path.display());
                     skipped += 1;
                     continue;
@@ -235,22 +275,26 @@ fn report(q: Query, out: &mut impl Write, snapshot: &mut Option<Index>) -> io::R
             }
         }
         _ => {
-            let reused = snapshot.is_some();
-            if !reused {
-                scan::prepare()?;
-                *snapshot =
-                    Some(scan::scan(&q.paths, &Default::default()).map_err(io::Error::other)?)
-            }
-            let index = snapshot.as_ref().unwrap();
-            skipped = index.errors.len() as u64 + index.missed;
+            let start = Instant::now();
+            let mut reused = true;
+            let index = match last.take() {
+                Some(index) => index,
+                None => {
+                    let (index, saved) = results(&q).map_err(io::Error::other)?;
+                    reused = saved;
+                    index
+                }
+            };
+            let index = &*last.insert(index);
+            let elapsed = start.elapsed().as_secs_f64();
+            skipped = index.errors.len() as u64;
             for (path, error) in index.errors.iter().take(3) {
                 eprintln!("strata: {}: {error}", path.display());
             }
-            let elapsed = index.elapsed.as_secs_f64();
             if q.json {
                 summary["files"] = index.files.into();
                 summary["bytes"] = index.total().into();
-                summary["scan_ms"] = json!(if reused { 0. } else { elapsed * 1000. });
+                summary["scan_ms"] = json!(elapsed * 1000.);
                 summary["reused"] = reused.into();
                 if let Some(used) = index.startup_used() {
                     summary["volume_used_bytes"] = used.into();
@@ -303,14 +347,14 @@ fn ranked(
     let mut sorted: Vec<u32>;
     let ids = match q.command.as_str() {
         "categories" => {
-            let mut kinds = scan::KINDS;
+            let mut kinds = KINDS;
             kinds.sort_by_key(|&k| Reverse(index.totals[k as usize]));
             for k in kinds.into_iter().take(limit) {
                 let size = index.totals[k as usize];
                 if size == 0 || size < min {
                     break;
                 }
-                let category = k.style().0;
+                let category = k.name();
                 if q.json {
                     rows.push(json!({"category": category, "bytes": size}));
                 } else {
@@ -320,25 +364,28 @@ fn ranked(
             return Ok(0);
         }
         "duplicates" => {
-            let start = std::time::Instant::now();
-            let cache = if q.no_cache {
-                Cache::default()
-            } else {
-                Cache::open(Default::default())
+            let start = Instant::now();
+            let search = Search {
+                hashes: if q.no_cache {
+                    Hashes::default()
+                } else {
+                    Hashes::open()
+                },
+                ..Default::default()
             };
-            let (mut groups, failed) = duplicates::find(
+            let groups = Mutex::new(vec![]);
+            let failed = search.run(
                 index.candidates(q.min.unwrap_or(1)..u64::MAX),
                 |id| index.path(id),
-                &cache,
-                &Default::default(),
-                &Default::default(),
+                |group| groups.lock().unwrap().push(group),
             );
-            let hits = cache.stats.reused.load(Relaxed);
-            let read = cache.stats.bytes_read.load(Relaxed);
+            let mut groups = groups.into_inner().unwrap();
+            let hits = search.hashes.reused.load(Relaxed);
+            let read = search.hashes.read.load(Relaxed);
             let elapsed = start.elapsed().as_secs_f64();
             if q.json {
                 summary["check_ms"] = json!(elapsed * 1000.);
-                summary["cache_enabled"] = cache.enabled().into();
+                summary["cache_enabled"] = search.hashes.enabled().into();
                 summary["cache_hits"] = hits.into();
                 summary["bytes_read"] = read.into();
             } else {
@@ -349,16 +396,16 @@ fn ranked(
                     groups.len()
                 )?;
             }
-            groups.sort_unstable_by_key(|ids| Reverse(index[ids[0]].size));
+            groups.sort_unstable_by_key(|ids| Reverse(index[ids[0]].length()));
             for ids in groups.into_iter().take(limit) {
-                let size = index[ids[0]].size;
+                let length = index[ids[0]].length();
                 let paths = ids
                     .iter()
                     .map(|&i| index.path(i).to_string_lossy().into_owned());
                 if q.json {
-                    rows.push(json!({"size_bytes": size, "paths": paths.collect::<Vec<_>>()}));
+                    rows.push(json!({"size_bytes": length, "paths": paths.collect::<Vec<_>>()}));
                 } else {
-                    writeln!(out, "{} copies of {}", ids.len(), bytes(size))?;
+                    writeln!(out, "{} copies of {}", ids.len(), bytes(length))?;
                     for path in paths {
                         writeln!(out, "  {path}")?;
                     }
@@ -372,15 +419,21 @@ fn ranked(
         _ => {
             sorted = match q.command.as_str() {
                 "cleanup" => index.suggestions.keys().copied().collect(),
-                "worktrees" => index.worktrees.clone(),
-                "projects" => [index.repos.as_slice(), &index.worktrees].concat(),
+                "worktrees" => {
+                    let projects = index.projects.iter();
+                    projects
+                        .filter(|(_, p)| p.worktree)
+                        .map(|(&id, _)| id)
+                        .collect()
+                }
+                "projects" => index.projects.keys().copied().collect(),
                 _ => unreachable!(),
             };
             sorted.sort_unstable_by_key(|&id| Reverse(index[id].bytes));
             &sorted
         }
     };
-    let before = q.older_than.map(scan::last_used_before);
+    let before = q.older_than.map(days_ago);
     for id in ids
         .iter()
         .copied()
@@ -412,7 +465,7 @@ fn ranked(
                 row["top_categories"] = p
                     .usage
                     .iter()
-                    .map(|(kind, n)| json!({"category":kind.style().0, "bytes":n}))
+                    .map(|(kind, n)| json!({"category": kind.name(), "bytes": n}))
                     .collect();
             }
             rows.push(row);
@@ -429,7 +482,7 @@ fn ranked(
                     write!(out, "   {} generated", bytes(p.generated_bytes))?;
                 }
                 for (kind, n) in &p.usage {
-                    write!(out, "   {} {}", kind.style().0, bytes(*n))?;
+                    write!(out, "   {} {}", kind.name(), bytes(*n))?;
                 }
             }
             writeln!(out)?;
@@ -441,6 +494,7 @@ fn ranked(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing;
     use std::fs;
 
     #[test]
@@ -452,7 +506,7 @@ mod tests {
         assert!(q.json);
         for bad in [
             "top --limit 0",
-            "scan --no-cache",
+            "status --no-cache",
             "scan --min-bytes 1",
             "categories --older-than 7",
             "cleanup --older-than 0",
@@ -465,22 +519,30 @@ mod tests {
         }
     }
 
+    /// Answers these lines about one folder, without touching what is saved on this computer.
+    fn ask(root: &Path, lines: &str) -> (bool, Vec<Value>) {
+        let q = Query {
+            paths: vec![root.to_owned()],
+            no_cache: true,
+            ..Default::default()
+        };
+        let mut out = vec![];
+        let complete = query(&q, lines.as_bytes(), &mut out).unwrap();
+        let answers = serde_json::Deserializer::from_slice(&out).into_iter();
+        (complete, answers.map(Result::unwrap).collect())
+    }
+
     #[test]
     fn query_reuses_one_scan_and_recovers_from_invalid_input() {
-        let root = env::temp_dir().join(format!("strata-query-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+        let root = testing::folder("query");
         fs::write(root.join("archive.zip"), b"content").unwrap();
-        let mut out = vec![];
-        let lines = br#"["scan"]
+        let lines = r#"["scan"]
 ["top","--limit","0"]
 ["categories"]
 ["rescan"]
 "#;
-        assert!(!query(std::slice::from_ref(&root), &lines[..], &mut out).unwrap());
-        let results: Vec<Value> = serde_json::Deserializer::from_slice(&out)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
+        let (complete, results) = ask(&root, lines);
+        assert!(!complete);
         assert_eq!(results[0]["files"], 1);
         assert!(results[1]["error"].is_string());
         assert_eq!(results[2]["reused"], true);
@@ -491,10 +553,7 @@ mod tests {
 
     #[test]
     fn filters_before_limit_and_reports_project_usage() {
-        let root = env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("strata-ranked-{}", std::process::id()));
+        let root = testing::folder("ranked");
         let branch = root.join("branch");
         let packages = branch.join("node_modules");
         fs::create_dir_all(&packages).unwrap();
@@ -503,9 +562,9 @@ mod tests {
             b"gitdir: ../main/.git/worktrees/branch",
         )
         .unwrap();
-        fs::write(packages.join("data"), vec![1; 65536]).unwrap();
+        fs::write(packages.join("data"), vec![1; 1_200_000]).unwrap();
         let old = root.join("old.zip");
-        fs::write(&old, vec![2; 32768]).unwrap();
+        fs::write(&old, vec![2; 1_100_000]).unwrap();
         let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         fs::File::options()
             .write(true)
@@ -513,40 +572,33 @@ mod tests {
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(time).set_accessed(time))
             .unwrap();
-        let lines = br#"["top","--older-than","14","--limit","1"]
-["top","--older-than","14","--min-bytes","60000"]
-["worktrees","--min-bytes","60000"]
-["categories","--min-bytes","60000"]
+        let lines = r#"["top","--older-than","14","--limit","1"]
+["top","--older-than","14","--min-bytes","1150000"]
+["worktrees","--min-bytes","1150000"]
+["categories","--min-bytes","1150000"]
 ["large"]
 "#;
-        let mut out = vec![];
-        assert!(query(std::slice::from_ref(&root), &lines[..], &mut out).unwrap());
-        let reports: Vec<Value> = serde_json::Deserializer::from_slice(&out)
-            .into_iter()
-            .map(Result::unwrap)
-            .collect();
+        let (complete, reports) = ask(&root, lines);
+        assert!(complete);
         assert_eq!(reports[0]["rows"][0]["path"], old.to_str().unwrap());
         assert_eq!(reports[1]["rows"], json!([]));
         assert_eq!(reports[2]["rows"][0]["path"], branch.to_str().unwrap());
         assert!(reports[2].get("volume_used_bytes").is_none());
+        let categories = &reports[3]["rows"];
+        assert_eq!(categories.as_array().unwrap().len(), 1);
+        assert_eq!(categories[0]["category"], "Dependencies");
         assert_eq!(
             reports[2]["rows"][0]["generated_bytes"],
-            reports[3]["rows"][0]["bytes"]
+            categories[0]["bytes"]
         );
-        assert_eq!(reports[3]["rows"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            reports[2]["rows"][0]["top_categories"][0],
-            reports[3]["rows"][0]
-        );
-        assert_eq!(reports[3]["rows"][0]["category"], "Dependencies");
+        assert_eq!(reports[2]["rows"][0]["top_categories"][0], categories[0]);
         assert_eq!(reports[4]["rows"], json!([]));
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn duplicate_report_keeps_matches_when_a_root_is_missing() {
-        let root = env::temp_dir().join(format!("strata-cli-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
+    fn duplicate_report_compares_every_size_when_a_root_is_missing() {
+        let root = testing::folder("cli");
         fs::write(root.join("one"), b"same").unwrap();
         fs::write(root.join("two"), b"same").unwrap();
         fs::write(root.join("three"), b"diff").unwrap();
@@ -555,6 +607,7 @@ mod tests {
             command: "duplicates".into(),
             paths: vec![root.clone(), root.join("missing")],
             json: true,
+            no_cache: true,
             ..Default::default()
         };
         assert!(!report(q, &mut out, &mut None).unwrap());
