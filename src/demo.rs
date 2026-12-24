@@ -197,7 +197,7 @@ fn build(roots: [(&str, Item); 2]) -> Index {
     };
     for name in ["Mail", "Messages", "Safari"] {
         let path = Path::new(DATA).join("Users/sam/Library").join(name);
-        let reason = "Operation not permitted (os error 1)";
+        let reason = "Protected by macOS";
         index.errors.push((path, reason.into()));
     }
     let mut next = 0;

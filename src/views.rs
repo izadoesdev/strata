@@ -322,6 +322,13 @@ impl Strata {
     fn tools(&self, width: f32, cx: &Context<Self>) -> Div {
         let page = self.query.page;
         let mut bar = row().flex_none().px(px(13.)).gap(px(4.)).h(px(38.));
+        let amount = |n, what: &str| {
+            if n > 0 {
+                format!("{} {what}", bytes(n))
+            } else {
+                String::new()
+            }
+        };
         let info = match page {
             Overview => "Largest items".into(),
             Repos | Worktrees => {
@@ -348,7 +355,7 @@ impl Strata {
                         .child(label)
                         .child(icon(DOWN, 12., SUB)),
                 );
-                format!("{} in extra copies", bytes(self.copies.extra))
+                amount(self.copies.extra, "in extra copies")
             }
             Group(_) => {
                 bar = bar.child(action(Keep, cx).text_color(rgb(GOLD)).child(Keep.info().0));
@@ -360,7 +367,7 @@ impl Strata {
                         .text_color(rgb(GOLD))
                         .child(Settings.info().0),
                 );
-                format!("{} skipped", self.disk.errors.len())
+                String::new()
             }
             Folder(id) => {
                 if self.picked.ids.is_empty() && self.available(Review) {
@@ -372,13 +379,9 @@ impl Strata {
                 }
                 place(&self.disk.path(id))
             }
-            Cleanup | Generated => format!("{} to review", bytes(self.sum)),
-            Large => format!("{} in files of 10 MB or more", bytes(self.sum)),
-            Category(k) => format!(
-                "{} in {}",
-                bytes(self.disk.totals[k as usize]),
-                k.name().to_lowercase()
-            ),
+            Cleanup | Generated => amount(self.sum, "to review"),
+            Large => amount(self.sum, "in files of 10 MB or more"),
+            Category(k) => amount(self.disk.totals[k as usize], "in files"),
             Browse => self.source(),
         };
         let sorted = By(self.query.sort);
@@ -497,7 +500,9 @@ impl Strata {
             .map(|&own| n.bytes.saturating_sub(own))
             .or_else(|| disk.shared.get(&id).copied())
             .unwrap_or(0);
-        let mut note = if n.ty == Type::Pending {
+        let mut note = if n.incomplete() && self.status.partial {
+            String::new()
+        } else if n.ty == Type::Pending {
             "Waiting for access".into()
         } else if n.incomplete() {
             "Partly read".into()
@@ -523,6 +528,7 @@ impl Strata {
             };
         } else if matches!(page, Repos | Worktrees)
             && let Some(project) = disk.projects.get(&id)
+            && project.generated_bytes > 0
         {
             note = format!("{} generated", bytes(project.generated_bytes));
         }

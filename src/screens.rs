@@ -197,10 +197,16 @@ fn every_page() {
         s.update(|s, _| {
             s.panel = Some(Panel::Failed(crate::trash::Moved {
                 count: 2,
-                failed: vec![(
-                    "/Users/sam/Movies/Film.mov".into(),
-                    "This item changed. Scan again.".into(),
-                )],
+                failed: vec![
+                    (
+                        "/Users/sam/Movies/Screen recordings/Product tour 2026-09-14.mov".into(),
+                        "Another copy has changed. Check for duplicates again.".into(),
+                    ),
+                    (
+                        "/Users/sam/Documents/Launch/launch-assets.zip".into(),
+                        "This item changed or is protected. Scan again.".into(),
+                    ),
+                ],
                 ..Default::default()
             }))
         });

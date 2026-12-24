@@ -410,7 +410,7 @@ impl Strata {
                 uniform_list(
                     "plan",
                     n,
-                    cx.processor(|s, r: std::ops::Range<usize>, _, _| {
+                    cx.processor(move |s, r: std::ops::Range<usize>, _, _| {
                         r.map(|i| {
                             let (path, note) = match &s.panel {
                                 Some(Panel::Confirm(plan, _)) => {
@@ -420,25 +420,24 @@ impl Strata {
                                 _ => unreachable!(),
                             };
                             let full = place(&path);
+                            let spoken = format!("{full}, {note}");
+                            let (name, note) = if confirm {
+                                let name = path.file_name().unwrap_or_default();
+                                let folder = place(path.parent().unwrap_or(&path));
+                                let name = name.to_string_lossy().into_owned();
+                                (name, format!("{note} · {folder}"))
+                            } else {
+                                (full, note)
+                            };
                             col()
                                 .id(("path", i))
                                 .h(px(48.))
                                 .justify_center()
                                 .role(Role::ListItem)
-                                .aria_label(format!("{full}, {note}"))
-                                .tooltip(tip(format!("{full} · {note}")))
-                                .child(
-                                    line().text_ellipsis_middle().child(
-                                        path.file_name()
-                                            .unwrap_or_default()
-                                            .to_string_lossy()
-                                            .into_owned(),
-                                    ),
-                                )
-                                .child(small().text_ellipsis_middle().child(format!(
-                                    "{note} · {}",
-                                    place(path.parent().unwrap_or(&path))
-                                )))
+                                .aria_label(spoken.clone())
+                                .tooltip(tip(spoken))
+                                .child(line().text_ellipsis_middle().child(name))
+                                .child(small().text_ellipsis_middle().child(note))
                         })
                         .collect::<Vec<_>>()
                     }),
