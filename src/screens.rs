@@ -18,33 +18,591 @@ pub fn context(icons: impl AssetSource) -> HeadlessAppContext {
     HeadlessAppContext::with_platform(text_system(), Arc::new(icons), renderer)
 }
 
-mod tests {
-    use super::*;
-    use crate::{demo, text::bytes};
-    // gpui::* has a #[test] of its own.
-    use std::prelude::v1::test;
+use crate::{
+    app::{
+        Page::{self, *},
+        Panel, Strata,
+    },
+    commands::{self, Cmd::*},
+    demo,
+    engine::{Event, Matches, Status},
+    index::Index,
+    kind::KINDS,
+    testing,
+    ui::Icons,
+};
+use std::{
+    fs,
+    prelude::v1::test,
+    time::{Duration, Instant},
+};
 
-    struct Probe;
+struct Screen {
+    cx: HeadlessAppContext,
+    window: WindowHandle<Strata>,
+}
 
-    impl Render for Probe {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            let (index, _) = demo::disk();
-            div()
-                .size_full()
-                .bg(rgb(0x141517))
-                .text_color(rgb(0xf5f5f6))
-                .child(bytes(index.total()))
+impl Screen {
+    fn open(width: f32, height: f32) -> Self {
+        let mut cx = context(Icons);
+        cx.allow_parking();
+        cx.background_executor().set_block_on_ticks(9999..=9999);
+        cx.update(commands::init);
+        let window = cx
+            .open_window(size(px(width), px(height)), |w, cx| {
+                cx.new(|cx| Strata::new(w, cx))
+            })
+            .unwrap();
+        let mut screen = Self { cx, window };
+        screen.settle();
+        screen
+    }
+    fn settle(&mut self) {
+        self.cx.run_until_parked();
+        self.cx
+            .update_window(self.window.into(), |_, w, cx| w.simulate_next_frame(cx))
+            .unwrap();
+        self.cx.run_until_parked();
+    }
+    fn read<T>(&mut self, f: impl FnOnce(&Strata) -> T) -> T {
+        self.window.update(&mut self.cx, |s, _, _| f(s)).unwrap()
+    }
+    fn until(&mut self, f: impl Fn(&Strata) -> bool) {
+        let start = Instant::now();
+        loop {
+            self.settle();
+            if self.read(&f) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "window didn’t settle"
+            );
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
-
-    #[test]
-    fn takes_a_picture() {
-        let mut cx = context(());
-        let size = size(px(760.), px(540.));
-        let window = cx.open_window(size, |_, cx| cx.new(|_| Probe)).unwrap();
-        cx.run_until_parked();
-        let picture = cx.capture_screenshot(window.into()).unwrap();
-        std::fs::create_dir_all("target/screens").unwrap();
-        picture.save("target/screens/probe.png").unwrap();
+    fn update(&mut self, f: impl FnOnce(&mut Strata, &mut Context<Strata>)) {
+        self.window
+            .update(&mut self.cx, |s, _, cx| {
+                f(s, cx);
+                cx.notify()
+            })
+            .unwrap();
+        self.until(|s| s.work.is_none());
     }
+    fn show(&mut self, index: Arc<Index>, matches: Arc<Matches>) {
+        self.update(|s, cx| {
+            s.events(
+                [
+                    Event::Opened(vec!["/".into()]),
+                    Event::Index {
+                        index,
+                        moved: vec![],
+                        matches,
+                    },
+                ],
+                cx,
+            )
+        });
+    }
+    fn page(&mut self, p: Page) {
+        self.update(|s, cx| {
+            s.panel = None;
+            s.go(p, cx);
+        });
+    }
+    fn keys(&mut self, keys: &str) {
+        for key in keys.split(' ') {
+            let key = Keystroke::parse_with_os(key, OperatingSystem::Mac).unwrap();
+            self.cx
+                .update_window(self.window.into(), |_, w, cx| w.dispatch_keystroke(key, cx))
+                .unwrap();
+            self.until(|s| s.work.is_none());
+        }
+    }
+    fn save(&mut self, name: &str) {
+        self.settle();
+        let shot = self.cx.capture_screenshot(self.window.into()).unwrap();
+        fs::create_dir_all("target/screens").unwrap();
+        shot.save(format!("target/screens/{}-{name}.png", shot.width()))
+            .unwrap();
+    }
+}
+
+#[test]
+#[ignore = "Saves the rendered pages in target/screens"]
+fn every_page() {
+    let (disk, copies) = demo::disk();
+    for (width, height) in [(760., 540.), (380., 560.), (1512., 949.), (380., 348.)] {
+        let mut s = Screen::open(width, height);
+        let mut a11y = TestAppContext::single();
+        a11y.app = s.cx.app.clone();
+        VisualTestContext::from_window(s.window.into(), &a11y).simulate_accessibility_activation();
+        s.show(disk.clone(), copies.clone());
+        s.save(if height == 348. {
+            "smallest"
+        } else {
+            "overview"
+        });
+        if height == 348. {
+            continue;
+        }
+        for p in [
+            Browse, Large, Cleanup, Repos, Worktrees, Duplicates, Skipped,
+        ] {
+            s.page(p);
+            s.save(p.title());
+        }
+        for k in KINDS {
+            s.page(Category(k));
+            s.save(k.name());
+        }
+        s.page(Folder(testing::find(
+            &disk,
+            std::path::Path::new("/Users/sam/Dev"),
+        )));
+        s.save("folder");
+        s.page(Repos);
+        s.keys("cmd-a cmd-shift-g");
+        s.save("generated");
+        s.page(Duplicates);
+        s.keys("down enter");
+        s.save("compare");
+        s.command(Keep);
+        s.save("keep");
+        s.page(Large);
+        s.keys("down shift-down");
+        s.save("selection");
+        s.click(
+            if width > 690. { 300. } else { 100. },
+            111.,
+            MouseButton::Right,
+            Modifiers::default(),
+        );
+        s.save("menu");
+        s.keys("escape cmd-k");
+        s.save("palette");
+        s.keys("escape cmd-backspace");
+        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+        s.save("confirm");
+        s.keys("escape cmd-f l l a m a");
+        s.command(Idle(90));
+        s.save("filtered");
+        s.keys("cmd-f x x x");
+        s.save("nothing-found");
+        s.page(Overview);
+        s.command(Usage);
+        s.save("usage");
+        s.page(Large);
+        s.update(|s, _| {
+            s.panel = Some(Panel::Failed(crate::trash::Moved {
+                count: 2,
+                failed: vec![(
+                    "/Users/sam/Movies/Film.mov".into(),
+                    "This item changed. Scan again.".into(),
+                )],
+                ..Default::default()
+            }))
+        });
+        s.save("partial-trash");
+        let mut clean = (*disk).clone();
+        clean.suggestions.clear();
+        s.show(
+            Arc::new(clean),
+            Arc::new(Matches {
+                min: 10_000_000,
+                ..Default::default()
+            }),
+        );
+        s.page(Cleanup);
+        s.save("nothing-to-clean");
+        s.page(Duplicates);
+        s.save("no-duplicates");
+        s.update(|s, _| s.status.search = Some((Arc::default(), 2400)));
+        s.save("checking");
+        s.show(disk.clone(), copies.clone());
+        s.update(|s, _| {
+            s.status = Status {
+                scan: Some((Arc::default(), Instant::now())),
+                ..Default::default()
+            }
+        });
+        s.save("refreshing");
+        s.update(|s, _| s.status.partial = true);
+        s.save("partial");
+        s.update(|s, cx| {
+            s.events([Event::Opened(vec!["/".into()])], cx);
+            s.waiting = false;
+            s.status = Status {
+                scan: Some((Arc::default(), Instant::now())),
+                partial: true,
+                ..Default::default()
+            };
+        });
+        s.save("first-scan");
+        s.update(|s, cx| {
+            s.events(
+                [
+                    Event::Status(Status::default()),
+                    Event::Failed("The selected drive is no longer connected.".into()),
+                ],
+                cx,
+            )
+        });
+        s.save("failed");
+        let mut long = (*disk).clone();
+        let id = long.large[0] as usize;
+        let end = long.nodes[id].name as usize;
+        let extra = "Very long name ".repeat(12);
+        long.names.splice(end..end, extra.bytes());
+        for node in &mut long.nodes[id + 1..] {
+            node.name += extra.len() as u32;
+        }
+        s.show(Arc::new(long), copies.clone());
+        s.page(Large);
+        s.save("long-names");
+    }
+}
+
+impl Screen {
+    fn click(&mut self, x: f32, y: f32, button: MouseButton, modifiers: Modifiers) {
+        let position = point(px(x), px(y));
+        for event in [
+            PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                modifiers,
+                ..Default::default()
+            }),
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button,
+                modifiers,
+                click_count: 1,
+                ..Default::default()
+            }),
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button,
+                modifiers,
+                click_count: 1,
+            }),
+        ] {
+            self.cx
+                .update_window(self.window.into(), |_, w, cx| w.dispatch_event(event, cx))
+                .unwrap();
+            self.until(|s| s.work.is_none());
+        }
+    }
+    fn command(&mut self, c: commands::Cmd) {
+        self.window
+            .update(&mut self.cx, |s, w, cx| s.run(c, w, cx))
+            .unwrap();
+        self.until(|s| s.work.is_none());
+    }
+}
+
+#[test]
+fn select_and_filter() {
+    let mut s = Screen::open(760., 540.);
+    let (disk, copies) = demo::disk();
+    s.show(disk, copies);
+    s.keys("cmd-5");
+    assert_eq!(s.read(|s| s.query.page), Large);
+    s.click(308., 109., MouseButton::Left, Modifiers::default());
+    assert_eq!(s.read(|s| s.picked.cursor), Some(0));
+    s.click(
+        310.,
+        160.,
+        MouseButton::Left,
+        Modifiers {
+            platform: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.read(|s| s.picked.ids.len()), 2);
+    s.click(
+        310.,
+        252.,
+        MouseButton::Left,
+        Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(s.read(|s| s.picked.ids.len()), 3);
+    s.keys("shift-down");
+    assert_eq!(s.read(|s| s.picked.ids.len()), 4);
+    s.keys("cmd-shift-a / d o c k e r");
+    assert_eq!(s.read(|s| s.rows.len()), 1);
+    s.keys("down");
+    assert!(s.read(|s| s.disk.name(s.current().unwrap()) == "Docker.raw"));
+    s.keys("cmd-[");
+    assert_eq!(s.read(|s| s.query.page), Overview);
+    s.keys("cmd-k w o r k t r e e enter");
+    assert_eq!(s.read(|s| s.query.page), Worktrees);
+    s.keys("cmd-a cmd-shift-g");
+    assert_eq!(s.read(|s| s.query.page), Generated);
+    assert!(s.read(
+        |s| !s.rows.is_empty() && s.rows.iter().all(|id| s.disk.suggestions.contains_key(id))
+    ));
+}
+
+#[test]
+fn compare_and_keep() {
+    let mut s = Screen::open(760., 540.);
+    let (disk, copies) = demo::disk();
+    s.show(disk, copies);
+    s.keys("cmd-4");
+    s.click(300., 155., MouseButton::Left, Modifiers::default());
+    assert!(s.read(|s| matches!(s.query.page, Group(_))));
+    s.click(247., 68., MouseButton::Left, Modifiers::default());
+    assert!(s.read(|s| {
+        s.picked.ids.len() + 1 == s.rows.len()
+            && s.picked
+                .ids
+                .iter()
+                .all(|&i| s.disk[i].last < s.disk[s.newest.unwrap()].last)
+    }));
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    s.keys("escape cmd-a cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Error(_))));
+}
+
+#[test]
+fn refresh_open_folder() {
+    let root = testing::folder("selection");
+    let folder = root.join("folder");
+    fs::create_dir(&folder).unwrap();
+    let path = folder.join("chosen");
+    fs::write(&path, b"chosen").unwrap();
+    fs::create_dir(root.join("old")).unwrap();
+    let mut s = Screen::open(760., 540.);
+    s.update(|s, cx| s.start(vec![root.clone()], cx));
+    s.until(|s| !s.disk.is_empty() && s.status.scan.is_none() && s.work.is_none());
+    let original = s.read(|s| s.disk.index.clone());
+    s.page(Folder(testing::find(&original, &folder)));
+    s.keys("down");
+    fs::remove_dir(root.join("old")).unwrap();
+    for i in 0..5 {
+        fs::create_dir(root.join(format!("new{i}"))).unwrap();
+    }
+    s.keys("cmd-r");
+    s.until(|s| !Arc::ptr_eq(&original, &s.disk.index) && s.work.is_none());
+    s.read(|s| {
+        assert_eq!(s.query.page, Folder(testing::find(&s.disk, &folder)));
+        assert_eq!(s.disk.path(s.current().unwrap()), path);
+        assert!(s.picked.ids.contains(&testing::find(&s.disk, &path)));
+    });
+    fs::remove_dir_all(&folder).unwrap();
+    s.keys("cmd-r");
+    s.until(|s| s.query.page == Folder(0) && s.work.is_none());
+    assert!(s.read(|s| s.picked.ids.is_empty()));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn trash_from_window() {
+    let root = testing::folder("window-trash");
+    let paths = ["one", "two", "three"]
+        .map(|name| root.join(format!("strata-{name}-{}", std::process::id())));
+    let trash = std::env::home_dir().unwrap().join(".Trash");
+    for (i, path) in paths.iter().enumerate() {
+        assert!(!trash.join(path.file_name().unwrap()).exists());
+        fs::write(path, vec![7; i + 1]).unwrap();
+    }
+    let mut s = Screen::open(760., 540.);
+    s.update(|s, cx| s.start(vec![root.clone()], cx));
+    s.until(|s| s.rows.len() == 3 && s.status.search.is_none() && s.copies.min != 0);
+    s.keys("cmd-2 down cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Error(_))));
+    s.keys("escape enter cmd-a cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    fs::rename(&paths[0], root.join("original")).unwrap();
+    fs::write(&paths[0], b"replacement").unwrap();
+    s.keys("enter");
+    s.until(|s| {
+        matches!(&s.panel,Some(Panel::Failed(m)) if m.count==2&&m.failed.len()==1)
+            && s.rows.len() == 2
+            && s.work.is_none()
+    });
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"replacement");
+    s.keys("escape / o n e down cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    s.keys("enter");
+    s.until(|s| s.panel.is_none() && s.rows.is_empty() && s.work.is_none());
+    assert!(root.join("original").exists());
+    for path in paths {
+        assert!(!path.exists());
+        fs::remove_file(trash.join(path.file_name().unwrap())).unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn accessible_choices() {
+    let mut s = Screen::open(760., 540.);
+    let (disk, copies) = demo::disk();
+    s.show(disk, copies);
+    let mut cx = TestAppContext::single();
+    cx.app = s.cx.app.clone();
+    VisualTestContext::from_window(s.window.into(), &cx).simulate_accessibility_activation();
+    s.keys("down");
+    let json =
+        s.cx.update_window(s.window.into(), |_, w, _| w.debug_a11y_tree_json().unwrap())
+            .unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let nodes = tree["nodes"].as_object().unwrap();
+    assert!(nodes.values().any(|n| n["aria"]["selected"] == true));
+    for node in nodes.values() {
+        let aria = &node["aria"];
+        if aria["on_action"]
+            .as_array()
+            .is_some_and(|a| a.contains(&"Click".into()))
+        {
+            assert!(
+                aria["label"].as_str().is_some_and(|s| !s.is_empty()),
+                "{aria}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "Run with cargo test --release update_and_draw -- --ignored --nocapture"]
+fn update_and_draw() {
+    use crate::index::{Node, Type};
+    let mut disk = Index {
+        roots: vec![0],
+        devices: vec![1],
+        ..Default::default()
+    };
+    for i in 0..=250_000 {
+        let root = i == 0;
+        disk.nodes.push(Node {
+            ty: if root { Type::Folder } else { Type::File },
+            bytes: 10_000_000 + i as u64,
+            amount: 10_000_000,
+            inode: i as u64,
+            parent: 0,
+            name: disk.names.len() as u32,
+            last: 1234,
+            children: if root { (1, 250_001) } else { (0, 0) },
+            kind: crate::kind::Kind::Other,
+            checkout: None,
+            unread: 0,
+        });
+        disk.names.extend_from_slice(
+            if root {
+                "/tmp".into()
+            } else {
+                format!("record-{i}.raw")
+            }
+            .as_bytes(),
+        );
+    }
+    let disk = Arc::new(disk.finish());
+    let mut s = Screen::open(760., 540.);
+    s.show(disk.clone(), Arc::default());
+    s.page(Large);
+    s.keys("down");
+    for mode in ["first", "repeat", "changed"] {
+        let mut new = (*disk).clone();
+        if mode == "changed" {
+            new.nodes[1].bytes += 500_000;
+            new.large.rotate_right(1);
+        }
+        let moved = new.follow(&disk);
+        let event = Event::Index {
+            index: Arc::new(new),
+            moved,
+            matches: Arc::default(),
+        };
+        let start = Instant::now();
+        s.window
+            .update(&mut s.cx, |s, _, cx| s.events([event], cx))
+            .unwrap();
+        let apply = start.elapsed();
+        s.cx.update_window(s.window.into(), |_, w, cx| w.draw(cx).clear(cx))
+            .unwrap();
+        let draw = start.elapsed();
+        s.until(|s| s.work.is_none());
+        assert_eq!(s.read(|s| s.rows.len()), 250_000);
+        eprintln!(
+            "{mode} apply {apply:?}, with draw {draw:?}, settled {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn an_open_group_follows_a_surviving_copy() {
+    let (disk, copies) = demo::disk();
+    let group = copies.groups.values().find(|g| g.len() == 3).unwrap();
+    let mut s = Screen::open(760., 540.);
+    s.show(disk.clone(), copies.clone());
+    s.page(Group(group[0]));
+    s.keys("cmd-a");
+    let mut moved: Vec<_> = (0..disk.nodes.len() as u32).collect();
+    moved[group[0] as usize] = crate::index::GONE;
+    let mut next = (*copies).clone();
+    next.groups.remove(&group[0]);
+    next.groups.insert(group[1], group[1..].to_vec());
+    s.update(|s, cx| {
+        s.events(
+            [Event::Index {
+                index: disk,
+                moved,
+                matches: Arc::new(next),
+            }],
+            cx,
+        )
+    });
+    s.read(|s| {
+        assert_eq!(s.query.page, Group(group[1]));
+        assert_eq!(s.picked.ids.len(), 2);
+        assert!(group[1..].iter().all(|id| s.picked.ids.contains(id)));
+    });
+}
+
+#[test]
+fn small_files_in_an_open_folder() {
+    let root = testing::folder("small-window");
+    fs::write(root.join("letter"), b"one").unwrap();
+    let scan = || {
+        Arc::new(
+            crate::scan::scan(
+                std::slice::from_ref(&root),
+                Some(crate::index::LISTED),
+                &Arc::default(),
+                None,
+            )
+            .unwrap(),
+        )
+    };
+    let before = scan();
+    let mut s = Screen::open(760., 540.);
+    s.show(before.clone(), Arc::default());
+    s.page(Folder(0));
+    s.keys("down");
+    fs::write(root.join("note"), b"two").unwrap();
+    let after = scan();
+    let moved = after.follow(&before);
+    s.update(|s, cx| {
+        s.events(
+            [Event::Index {
+                index: after,
+                moved,
+                matches: Arc::default(),
+            }],
+            cx,
+        )
+    });
+    s.read(|s| {
+        assert_eq!(s.rows.len(), 2);
+        assert_eq!(s.disk.path(s.current().unwrap()), root.join("letter"));
+        assert!(s.picked.ids.contains(&s.current().unwrap()));
+    });
+    fs::remove_dir_all(root).unwrap();
 }
