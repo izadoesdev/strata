@@ -9,6 +9,8 @@
     <key>LSMinimumSystemVersion</key><string>12.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- Results are large, and macOS would keep the memory of all earlier ones aside. -->
+    <key>LSEnvironment</key><dict><key>MallocLargeCache</key><string>0</string></dict>
     <key>NSDesktopFolderUsageDescription</key><string>Count space taken by files on your Desktop.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>Include Documents in your storage breakdown.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>Find large files and duplicates in Downloads.</string>
