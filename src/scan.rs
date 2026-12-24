@@ -24,8 +24,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Threads that read folders share locks in macOS. Past ten they mostly wait for each other, and
-/// use twice the processor time to finish a little later.
+/// Threads that read folders mostly wait for macOS, so this many also help a Mac with fewer cores.
+/// More of them wait for each other, and use twice the processor time to finish a little later.
 const THREADS: usize = 10;
 /// How many files and folders to list one by one before counting small files together.
 const ROOM: usize = 250_000;
@@ -582,10 +582,9 @@ fn walk(
         deferred: vec![],
     }));
     if !jobs.is_empty() {
-        let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(THREADS));
         let background = progress.background;
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
+            .num_threads(THREADS)
             .start_handler(move |_| {
                 if background {
                     mac::background();
