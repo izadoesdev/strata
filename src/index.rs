@@ -2,6 +2,7 @@
 use crate::{
     kind::{self, KINDS, Kind},
     mac,
+    scan::Change,
 };
 use rayon::prelude::*;
 use std::{
@@ -202,14 +203,29 @@ impl Index {
         self.totals.iter().sum()
     }
 
-    /// Files to compare, with their lengths.
+    /// Files to compare, with their lengths. One in the Trash is no reason to delete the other.
     pub fn candidates(&self, lengths: Range<u64>) -> Vec<(u64, u32)> {
-        self.nodes
-            .iter()
-            .zip(0..)
-            .filter(|(n, _)| n.ty == Type::File && n.amount > 0 && lengths.contains(&n.amount))
+        let wanted = |n: &Node| {
+            n.ty == Type::File
+                && n.kind != Kind::Trash
+                && n.amount > 0
+                && lengths.contains(&n.amount)
+        };
+        let nodes = self.nodes.iter().zip(0..);
+        nodes
+            .filter(|(n, _)| wanted(n))
             .map(|(n, id)| (n.amount, id))
             .collect()
+    }
+
+    /// Folders that couldn't be read, or not completely.
+    pub fn unread(&self) -> impl Iterator<Item = Change> {
+        let ids = 0..self.nodes.len() as u32;
+        ids.filter(|&id| self[id].dir() && self[id].unread & UNREAD != 0)
+            .map(|id| Change {
+                path: self.path(id),
+                deep: true,
+            })
     }
 
     /// Used space on the startup disk. A folder can't be compared with the drive it is on.
@@ -244,19 +260,21 @@ impl Index {
         best.map(|(exact, _, id)| (id, exact))
     }
 
-    /// What sets something apart from the rest of its folder.
-    fn key(&self, id: u32) -> (bool, Option<Kind>, &OsStr) {
+    /// Tells something apart from the rest of its folder, and from anything that takes its name
+    /// later.
+    fn key(&self, id: u32) -> (u64, Option<Kind>, &OsStr) {
         let node = &self[id];
         let small = (node.ty == Type::Small).then_some(node.kind);
-        (node.dir(), small, self.name(id))
+        (node.inode, small, self.name(id))
     }
 
     /// Where everything in `old` is in this index, by id.
     pub fn follow(&self, old: &Index) -> Vec<u32> {
         let mut moved = vec![GONE; old.nodes.len()];
-        for &before in &old.roots {
-            let same = |&&after: &&u32| self.name(after) == old.name(before);
-            if let Some(&after) = self.roots.iter().find(same) {
+        for (&before, device) in old.roots.iter().zip(&old.devices) {
+            let same =
+                |&(&after, on): &(&u32, &u32)| on == device && self.name(after) == old.name(before);
+            if let Some((&after, _)) = self.roots.iter().zip(&self.devices).find(same) {
                 moved[before as usize] = after;
             }
         }
@@ -305,6 +323,9 @@ impl Index {
             n.bytes = 0;
             n.amount = 0;
             n.unread &= UNREAD;
+            if n.ty == Type::Pending {
+                n.unread = UNREAD;
+            }
         }
         // Every folder comes before its contents, so going backwards completes each one in time.
         for i in (0..self.nodes.len()).rev() {
@@ -509,6 +530,8 @@ pub struct Small {
 pub struct Listing {
     pub index: Arc<Index>,
     small: Small,
+    /// `small` was read after `index` was made.
+    current: bool,
 }
 
 impl std::ops::Deref for Listing {
@@ -532,7 +555,7 @@ impl Listing {
     pub fn new(index: Arc<Index>) -> Self {
         Self {
             index,
-            small: Small::default(),
+            ..Default::default()
         }
     }
 
@@ -560,23 +583,20 @@ impl Listing {
         let before = self.index.nodes.len() as u32;
         let after = index.nodes.len() as u32;
         self.index = index;
+        self.current = false;
         move |id| match id.checked_sub(before) {
             Some(small) => folder.map(|_| after + small),
             None => find(id),
         }
     }
 
-    /// Whether `small_files` should read this folder, because `contents` can't list them yet.
+    /// Whether `small_files` should read this folder, because `contents` can't list them yet or
+    /// they may have changed.
     pub fn outdated(&self, folder: u32) -> bool {
-        let total = |nodes: &mut dyn Iterator<Item = &Node>| {
-            nodes.fold((0, 0), |(files, bytes), n| {
-                (files + n.files(), bytes + n.bytes)
-            })
-        };
-        let children = self.index[folder].children().map(|id| &self.index[id]);
-        let counted = total(&mut children.filter(|n| n.ty == Type::Small));
-        let listed = self.small.nodes.iter();
-        counted != total(&mut listed.filter(|_| self.small.folder == folder))
+        let here = self.small.folder == folder;
+        let mut children = self.index[folder].children();
+        let counted = children.any(|id| self.index[id].ty == Type::Small);
+        (counted || here && !self.small.nodes.is_empty()) && !(here && self.current)
     }
 
     /// Lists the files of one folder that the index only counts. Returns where an id from before
@@ -584,13 +604,14 @@ impl Listing {
     pub fn show(&mut self, small: Small) -> impl Fn(u32) -> Option<u32> + use<> {
         let first = self.index.nodes.len() as u32;
         let old = std::mem::replace(&mut self.small, small);
-        let mut now: HashMap<&OsStr, u32> = HashMap::new();
+        self.current = true;
+        let mut now = HashMap::new();
         if old.folder == self.small.folder {
-            now = self.small.files(first).collect();
+            now.extend(self.small.files(first));
         }
         let moved: Vec<_> = old
             .files(first)
-            .map(|(name, _)| now.get(name).copied())
+            .map(|(file, _)| now.get(&file).copied())
             .collect();
         move |id| match id.checked_sub(first) {
             Some(i) => moved.get(i as usize).copied().flatten(),
@@ -637,7 +658,9 @@ impl Listing {
 }
 
 impl Small {
-    fn files(&self, first: u32) -> impl Iterator<Item = (&OsStr, u32)> {
-        (0..self.nodes.len()).map(move |i| (name(&self.nodes, &self.names, i), first + i as u32))
+    /// The inode and name of each file, with its id.
+    fn files(&self, first: u32) -> impl Iterator<Item = ((u64, &OsStr), u32)> {
+        let file = |i: usize| (self.nodes[i].inode, name(&self.nodes, &self.names, i));
+        (0..self.nodes.len()).map(move |i| (file(i), first + i as u32))
     }
 }

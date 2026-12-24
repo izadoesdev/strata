@@ -90,10 +90,15 @@ pub fn scan(
         ..Default::default()
     };
     let roots = roots(paths, &mut index.errors);
-    let whole = roots.iter().any(|(path, ..)| path == Path::new(DATA));
+    let whole = roots.iter().any(|root| root.path == Path::new(DATA));
     index.keep = keep.unwrap_or(if whole { LISTED } else { 0 });
     let mut jobs = vec![];
-    for (path, device, inode) in roots {
+    for root in roots {
+        let Root {
+            path,
+            device,
+            inode,
+        } = root;
         let cargo = path.ends_with("target") && path.with_file_name("Cargo.toml").is_file();
         let kind = kind::folder(&path, cargo).unwrap_or(Kind::Other);
         let id = index.nodes.len() as u32;
@@ -136,9 +141,78 @@ pub fn refresh(
     changes: impl IntoIterator<Item = Change>,
     progress: &Arc<Progress>,
 ) -> Result<Option<Index>, String> {
+    let Some(new) = read_again(old, changes, progress)? else {
+        return Ok(None);
+    };
+    let more = recount(old, &new);
+    let again = read_again(&new, more, progress)?;
+    Ok(Some(again.unwrap_or(new)))
+}
+
+/// Unchanged folders with another name for a file that was counted in one that changed, or is
+/// now. Every file has to count exactly once.
+fn recount(old: &Index, new: &Index) -> Vec<Change> {
+    // The device of each such file, and the folder that counts it now, if there is one.
+    let mut links = HashMap::new();
+    for (link, &owner) in &new.links {
+        if !old.links.contains_key(link) {
+            links.insert(link.1, (link.0, Some(owner)));
+        }
+    }
+    for link in old.links.keys() {
+        if !new.links.contains_key(link) {
+            links.insert(link.1, (link.0, None));
+        }
+    }
+    if links.is_empty() {
+        return vec![];
+    }
+    let mut folders = HashSet::new();
+    let mut listed = HashSet::new();
+    let files = new.nodes.iter();
+    for file in files.filter(|n| matches!(n.ty, Type::File | Type::Linked)) {
+        let Some((_, owner)) = links.get(&file.inode) else {
+            continue;
+        };
+        let counted = file.ty == Type::File;
+        if owner.map_or(!counted, |owner| counted && owner != new[file.parent].inode) {
+            folders.insert(file.parent);
+        }
+        listed.insert(file.inode);
+    }
+    // Only macOS can find the small ones. It knows one name for each.
+    for (inode, (device, owner)) in links {
+        let root = new.devices.iter().position(|&on| on == device);
+        if let Some(root) = root.filter(|_| !listed.contains(&inode))
+            && let Some(file) = mac::name(&new.path(root as u32), inode)
+            && let Some((folder, true)) = file.parent().and_then(|path| new.locate(path))
+            && owner != Some(new[folder].inode)
+        {
+            folders.insert(folder);
+        }
+    }
+    let change = |id| Change {
+        path: new.path(id),
+        deep: false,
+    };
+    folders.into_iter().map(change).collect()
+}
+
+fn read_again(
+    old: &Index,
+    changes: impl IntoIterator<Item = Change>,
+    progress: &Arc<Progress>,
+) -> Result<Option<Index>, String> {
     let mut update = Update::new(old);
     for change in changes {
         let Some((id, exact)) = old.locate(&change.path) else {
+            // Somewhere in a folder around these places, macOS lost track.
+            let inside =
+                |&&root: &&u32| short(Path::new(old.name(root))).starts_with(short(&change.path));
+            if change.deep {
+                let roots = old.roots.iter().filter(inside);
+                update.changed.extend(roots.map(|&root| (root, true)));
+            }
             continue;
         };
         if !exact {
@@ -198,8 +272,20 @@ pub fn small_files(index: &Index, folder: u32) -> io::Result<Small> {
     Ok(small)
 }
 
-/// The folders to scan, without any that are inside another, with each one's device and inode.
-fn roots(paths: &[PathBuf], errors: &mut Vec<(PathBuf, String)>) -> Vec<(PathBuf, u32, u64)> {
+/// A folder or drive to scan.
+pub struct Root {
+    pub path: PathBuf,
+    pub device: u32,
+    pub inode: u64,
+}
+
+/// What to scan for these paths, without any that are inside another.
+pub fn roots(paths: &[PathBuf], errors: &mut Vec<(PathBuf, String)>) -> Vec<Root> {
+    let root = |path: PathBuf, info: &fs::Metadata| Root {
+        path,
+        device: info.dev() as u32,
+        inode: info.ino(),
+    };
     let mut found = vec![];
     for path in paths {
         let real = path.canonicalize();
@@ -208,37 +294,37 @@ fn roots(paths: &[PathBuf], errors: &mut Vec<(PathBuf, String)>) -> Vec<(PathBuf
                 if real == Path::new("/")
                     && let Ok(data) = fs::metadata(DATA)
                 {
-                    found.push((PathBuf::from(DATA), data.dev() as u32, data.ino()));
+                    found.push(root(DATA.into(), &data));
                 }
-                found.push((real, info.dev() as u32, info.ino()));
+                found.push(root(real, &info));
             }
             Ok(_) => errors.push((path.clone(), "Choose a folder or a drive".into())),
             Err(e) => errors.push((path.clone(), e.to_string())),
         }
     }
     // macOS shows the same folders as /Users and /System/Volumes/Data/Users.
-    if found.len() > 1 && found.iter().any(|(path, ..)| path.starts_with(DATA)) {
-        for (path, device, inode) in &mut found {
-            if path.starts_with(DATA) || path == Path::new("/") {
+    if found.len() > 1 && found.iter().any(|root| root.path.starts_with(DATA)) {
+        for root in &mut found {
+            if root.path.starts_with(DATA) || root.path == Path::new("/") {
                 continue;
             }
-            let alias = Path::new(DATA).join(path.strip_prefix("/").unwrap_or(path));
+            let alias = Path::new(DATA).join(root.path.strip_prefix("/").unwrap_or(&root.path));
             if let Ok(info) = alias.metadata()
-                && (info.dev() as u32, info.ino()) == (*device, *inode)
+                && (info.dev() as u32, info.ino()) == (root.device, root.inode)
             {
-                *path = alias;
+                root.path = alias;
             }
         }
     }
-    found.sort_by_key(|(path, ..)| path.as_os_str().len());
-    let mut roots: Vec<(PathBuf, u32, u64)> = vec![];
-    for (path, device, inode) in found {
-        let inside = |(root, on, _): &(PathBuf, u32, u64)| {
-            let both_volumes = path == Path::new(DATA) && root == Path::new("/");
-            *on == device && path.starts_with(root) && !both_volumes
+    found.sort_by_key(|root| root.path.as_os_str().len());
+    let mut roots: Vec<Root> = vec![];
+    for new in found {
+        let around = |root: &Root| {
+            let both_volumes = new.path == Path::new(DATA) && root.path == Path::new("/");
+            root.device == new.device && new.path.starts_with(&root.path) && !both_volumes
         };
-        if !roots.iter().any(inside) {
-            roots.push((path, device, inode));
+        if !roots.iter().any(around) {
+            roots.push(new);
         }
     }
     roots
@@ -448,7 +534,14 @@ impl Index {
             }
             // It was deleted since its own folder was read.
             Err(e) if e.kind() == ErrorKind::NotFound && !root => folder.unread = 0,
-            Err(e) => self.errors.push((job.path.clone(), e.to_string())),
+            Err(e) => {
+                let reason = match e.raw_os_error() {
+                    Some(libc::EPERM) => "Protected by macOS".into(),
+                    Some(libc::EACCES) => "Belongs to another user".into(),
+                    _ => e.to_string(),
+                };
+                self.errors.push((job.path.clone(), reason));
+            }
         }
         self.names.extend_from_slice(&batch.names);
         self.nodes.extend(batch.nodes.iter().map(|n| Node {
@@ -636,7 +729,7 @@ struct Update<'a> {
     unknown: Vec<PathBuf>,
     /// Others like that are already somewhere else, or deleted.
     lost: bool,
-    /// What the changed folders held, by device and inode. Some of it may only have moved.
+    /// Folders in the ones that changed, by device and inode. Those that only moved are taken out.
     known: HashMap<(u32, u64), u32>,
     new: Index,
     /// Where everything in the new index was before, or `GONE`.
@@ -697,6 +790,20 @@ impl<'a> Update<'a> {
             }
             id += 1;
         }
+        // Files that were counted in a folder that is gone may have another name elsewhere.
+        let mut gone: Vec<_> = self.known.drain().map(|((on, _), id)| (on, id)).collect();
+        let mut owners = HashSet::new();
+        while let Some((device, id)) = gone.pop() {
+            owners.insert((device, self.old[id].inode));
+            let children = self.old[id].children();
+            gone.extend(
+                children
+                    .filter(|&id| self.old[id].dir())
+                    .map(|id| (device, id)),
+            );
+        }
+        let links = &mut self.new.links;
+        links.retain(|&(device, _), owner| !owners.contains(&(device, *owner)));
         for (path, reason) in &self.old.errors {
             let gone = self.old.locate(path).is_some_and(|(id, exact)| {
                 let kept = || self.new.locate(path).is_some_and(|(_, exact)| exact);
@@ -781,6 +888,7 @@ impl<'a> Update<'a> {
             let before = self.known.get(&(job.device, node.inode)).copied();
             match before.filter(|&before| self.kept(before, from, &node, &path)) {
                 Some(before) => {
+                    self.known.remove(&(job.device, node.inode));
                     self.origin[i] = before;
                     self.new.nodes[i] = Node {
                         parent: node.parent,
@@ -811,6 +919,8 @@ impl<'a> Update<'a> {
         let job = self.job(id);
         let node = &mut self.new.nodes[id as usize];
         node.ty = Type::Pending;
+        node.children = (0, 0);
+        node.checkout = None;
         node.unread = 0;
         self.jobs.push(job);
     }
@@ -1043,24 +1153,112 @@ mod tests {
         };
         let chosen = named(&listing, "c.txt").unwrap();
         let gone = named(&listing, "b.png").unwrap();
+        let replaced = [named(&listing, "a.png"), named(&listing, "film.mov")];
         fs::remove_file(root.join("b.png")).unwrap();
         fs::create_dir(root.join("new")).unwrap();
-        let change = Change {
-            path: root.clone(),
-            deep: false,
-        };
-        let newer = refresh(&listing, [change], &Arc::default())
-            .unwrap()
-            .unwrap();
+        // Another file with the same name and size isn't what was chosen.
+        for (name, size) in [("a.png", 5000), ("film.mov", 1_200_000)] {
+            fs::write(root.join("other"), vec![2; size]).unwrap();
+            fs::rename(root.join("other"), root.join(name)).unwrap();
+        }
+        let newer = refresh(&listing, [change(&root, false)], &Arc::default());
+        let newer = newer.unwrap().unwrap();
         let moved = newer.follow(&listing);
         let now = listing.update(Arc::new(newer), moved);
         assert!(listing.outdated(folder));
         let then = listing.show(small_files(&listing, folder).unwrap());
         assert_eq!(now(chosen).and_then(&then), named(&listing, "c.txt"));
-        assert_eq!(now(gone).and_then(then), None);
+        assert_eq!(now(gone).and_then(&then), None);
+        for before in replaced {
+            assert_eq!(now(before.unwrap()).and_then(&then), None);
+        }
+
+        // Nothing adds up differently when a file is only renamed.
+        fs::rename(root.join("c.txt"), root.join("z.txt")).unwrap();
+        let newer = refresh(&listing, [change(&root, false)], &Arc::default());
+        let newer = newer.unwrap().unwrap();
+        let moved = newer.follow(&listing);
+        let _ = listing.update(Arc::new(newer), moved);
+        assert!(listing.outdated(folder));
+        let _ = listing.show(small_files(&listing, folder).unwrap());
+        assert!(named(&listing, "c.txt").is_none() && !listing.outdated(folder));
         assert_eq!(
-            listing.path(named(&listing, "c.txt").unwrap()),
-            root.join("c.txt")
+            listing.path(named(&listing, "z.txt").unwrap()),
+            root.join("z.txt")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn change(path: &Path, deep: bool) -> Change {
+        Change {
+            path: path.to_owned(),
+            deep,
+        }
+    }
+
+    #[test]
+    fn a_file_with_several_names_counts_once_after_any_of_them_changes() {
+        for keep in [0, LISTED] {
+            let root = testing::folder("links");
+            let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+            for folder in [&a, &b, &c] {
+                fs::create_dir(folder).unwrap();
+            }
+            fs::write(a.join("file"), vec![1; 9000]).unwrap();
+            let first = read(std::slice::from_ref(&root), keep);
+            let mut index = first.clone();
+            let mut check = |folders: &[&PathBuf], files| {
+                let changes = folders.iter().map(|path| change(path, false));
+                index = refresh(&index, changes, &Arc::default()).unwrap().unwrap();
+                assert_eq!((index.files, index.total()), (files, first.total()));
+            };
+            // The folder with the first name isn't reported when it gets another one.
+            fs::hard_link(a.join("file"), b.join("file")).unwrap();
+            check(&[&b], 2);
+            fs::hard_link(b.join("file"), c.join("file")).unwrap();
+            check(&[&c], 3);
+            // The one that counted the file goes, by itself and then with its folder.
+            fs::remove_file(b.join("file")).unwrap();
+            check(&[&b], 2);
+            fs::remove_dir_all(&a).unwrap();
+            check(&[&root], 1);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn folders_can_become_readable_and_places_can_change_as_a_whole() {
+        use fs::Permissions;
+        use std::os::unix::fs::PermissionsExt;
+        let root = testing::folder("locked");
+        let folder = root.join("folder");
+        let locked = folder.join("locked");
+        fs::create_dir_all(locked.join("inner")).unwrap();
+        fs::write(locked.join("inner/file"), vec![1; 9000]).unwrap();
+        let all = read(std::slice::from_ref(&root), 0);
+        fs::set_permissions(&locked, Permissions::from_mode(0o000)).unwrap();
+
+        // Everything inside is read again, and one folder can't be any more.
+        let index = refresh(&all, [change(&folder, true)], &Arc::default());
+        let index = index.unwrap().unwrap();
+        assert_eq!((index.files, index.errors.len()), (0, 1));
+        assert!(index[testing::find(&index, &folder)].incomplete());
+        let unread: Vec<_> = index.unread().collect();
+        assert_eq!(unread, [change(&locked, true)]);
+        fs::set_permissions(&locked, Permissions::from_mode(0o700)).unwrap();
+        let index = refresh(&index, unread, &Arc::default()).unwrap().unwrap();
+        assert_eq!(everything(&index), everything(&all));
+
+        // macOS can only say that something changed around all of it.
+        fs::write(locked.join("new"), vec![1; 9000]).unwrap();
+        let around = [change(Path::new("/"), true)];
+        let index = refresh(&index, around, &Arc::default()).unwrap().unwrap();
+        assert_eq!(index.files, 2);
+        let elsewhere = [change(&root.with_extension("other"), true)];
+        assert!(
+            refresh(&index, elsewhere, &Arc::default())
+                .unwrap()
+                .is_none()
         );
         fs::remove_dir_all(root).unwrap();
     }
@@ -1095,7 +1293,7 @@ mod tests {
         // Linux gives a new folder the number of a deleted one unless it is still open. APFS never
         // uses a number twice.
         let mut held = vec![];
-        for keep in [0, 6000] {
+        for (keep, links) in [(0, false), (6000, false), (0, true)] {
             let mut folders = vec![root.clone()];
             let mut index = read(std::slice::from_ref(&root), keep);
             for round in 0..150 {
@@ -1104,13 +1302,17 @@ mod tests {
                     let folder = folders[random(folders.len())].clone();
                     let path = folder.join(names[random(names.len())]);
                     let exists = path.symlink_metadata().is_ok();
-                    match random(10) {
+                    match random(if links { 12 } else { 10 }) {
                         0..4 if !exists => {
                             fs::create_dir(&path).unwrap();
                             held.push(fs::File::open(&path).unwrap());
                             folders.push(path.clone());
                         }
                         0..6 if !path.is_dir() => {
+                            // Most programs replace a file instead of changing what is in it.
+                            if links && exists {
+                                fs::remove_file(&path).unwrap();
+                            }
                             fs::write(&path, vec![1; random(4) * 5000]).unwrap();
                         }
                         6 if path.is_dir() => fs::remove_dir_all(&path).unwrap(),
@@ -1124,6 +1326,14 @@ mod tests {
                             changed.insert(to.parent().unwrap().to_owned());
                         }
                         9 if exists && !path.is_dir() => fs::remove_file(&path).unwrap(),
+                        10.. if exists && !path.is_dir() => {
+                            let to = folders[random(folders.len())].clone();
+                            // Nothing says that the folder with the other name changed.
+                            if fs::hard_link(&path, to.join(names[random(names.len())])).is_ok() {
+                                changed.insert(to);
+                            }
+                            continue;
+                        }
                         _ => continue,
                     }
                     changed.insert(folder);
@@ -1150,6 +1360,12 @@ mod tests {
                     index = newer;
                 }
                 let fresh = read(std::slice::from_ref(&root), keep);
+                if links {
+                    // Which of its names a file counts for depends on what is read first.
+                    let sums = |index: &Index| (index.files, index.total());
+                    assert_eq!(sums(&index), sums(&fresh), "round {round}, with links");
+                    continue;
+                }
                 let (now, expected) = (everything(&index), everything(&fresh));
                 let difference = now.iter().zip(&expected).find(|(a, b)| a != b);
                 assert_eq!(difference, None, "round {round}, listing from {keep} bytes");

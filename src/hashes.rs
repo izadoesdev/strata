@@ -1,8 +1,9 @@
 //! Remembers hashes, so a large file is only read again after it changes.
 use crate::saved;
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    fs::{self, File},
+    fs::File,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
@@ -17,8 +18,9 @@ pub type Hash = [u8; 32];
 /// The start of a SHA-256: of the version of a file, or of a few samples of it.
 pub type Short = [u8; 16];
 
-/// A version, the samples and the whole file, which is all zeros until it was needed.
-const RECORD: usize = 64;
+/// A version, the samples, the whole file, which is all zeros until it was needed, and the start
+/// of a SHA-256 of all that.
+const RECORD: usize = 72;
 const MOST: usize = 200_000;
 
 #[derive(Default)]
@@ -70,8 +72,14 @@ fn record(version: Short, sample: Short, whole: Option<Hash>) -> [u8; RECORD] {
     let mut record = [0; RECORD];
     record[..16].copy_from_slice(&version);
     record[16..32].copy_from_slice(&sample);
-    record[32..].copy_from_slice(&whole.unwrap_or_default());
+    record[32..64].copy_from_slice(&whole.unwrap_or_default());
+    let check = check(&record[..64]);
+    record[64..].copy_from_slice(&check);
     record
+}
+
+fn check(record: &[u8]) -> [u8; 8] {
+    *Sha256::digest(record).first_chunk().unwrap()
 }
 
 impl Store {
@@ -89,18 +97,21 @@ impl Store {
         let mut data = vec![];
         std::io::Read::read_to_end(&mut file, &mut data).ok()?;
         let (records, rest) = data.as_chunks::<RECORD>();
-        if records.len() > MOST || !rest.is_empty() {
-            // Keep the newer half, without a record that was cut short.
-            let part = path.with_extension("part");
-            let newest = &records[records.len().saturating_sub(MOST / 2)..];
-            fs::write(&part, newest.as_flattened()).ok()?;
-            fs::rename(&part, path).ok()?;
+        let count = records.len();
+        let mut records = records.to_vec();
+        records.retain(|record| check(&record[..64]) == record[64..]);
+        if records.len() > MOST {
+            records.drain(..records.len() - MOST / 2);
+        }
+        // Write what is left again when some of it was too old, damaged or cut short.
+        if records.len() < count || !rest.is_empty() {
+            saved::replace(path, records.as_flattened()).ok()?;
             file = open().ok()?;
         }
         let known = records.iter().map(|record| {
             let (version, rest) = record.split_first_chunk().unwrap();
-            let (sample, whole) = rest.split_first_chunk().unwrap();
-            let whole: Hash = whole.try_into().unwrap();
+            let (sample, rest) = rest.split_first_chunk().unwrap();
+            let whole: Hash = *rest.first_chunk().unwrap();
             (
                 *version,
                 (*sample, Some(whole).filter(|h| *h != Hash::default())),
@@ -116,9 +127,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn survives_a_cut_record_and_forgets_the_oldest() {
+    fn survives_damage_and_forgets_the_oldest() {
         let folder = crate::testing::folder("hashes");
         let hashes = Hashes::at(&folder);
         hashes.put([1; 16], [2; 16], None);
@@ -135,6 +147,15 @@ mod tests {
         assert_eq!(hashes.get(&[4; 16]), None);
         hashes.put([4; 16], [6; 16], None);
         assert_eq!(Hashes::at(&folder).get(&[4; 16]), Some(([6; 16], None)));
+
+        // A hash that isn't what was written is worse than none.
+        let mut data = fs::read(&path).unwrap();
+        data[RECORD + 40] ^= 1;
+        fs::write(&path, data).unwrap();
+        let hashes = Hashes::at(&folder);
+        assert_eq!(hashes.get(&[1; 16]), Some(([2; 16], None)));
+        assert_eq!(hashes.get(&[4; 16]), Some(([6; 16], None)));
+        assert_eq!(fs::metadata(&path).unwrap().len(), 2 * RECORD as u64);
 
         let versions = |n: usize| *(n as u128).to_le_bytes().first_chunk::<16>().unwrap();
         let many: Vec<_> = (0..=MOST)

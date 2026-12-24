@@ -3,9 +3,9 @@ pub mod bulk;
 pub mod watch;
 
 use libc::{attribute_set_t, attrlist};
-use objc2_foundation::{NSFileManager, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{NSFileManager, NSString, NSURL, NSUserDefaults, ns_string};
 use std::{
-    ffi::{CString, c_int, c_void},
+    ffi::{CString, OsString, c_int, c_void},
     fs::File,
     io,
     mem::MaybeUninit,
@@ -13,12 +13,11 @@ use std::{
         fd::AsRawFd,
         macos::fs::MetadataExt as _,
         unix::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{MetadataExt, OpenOptionsExt},
         },
     },
     path::{Path, PathBuf},
-    ptr::NonNull,
 };
 
 // sys/stat.h flags that libc leaves out.
@@ -62,17 +61,30 @@ pub fn offline(file: &std::fs::Metadata) -> bool {
 
 /// Total and free bytes on the drive that holds `path`.
 pub fn capacity(path: &Path) -> Option<(u64, u64)> {
+    let stats = drive(path)?;
+    let block = u64::from(stats.f_bsize);
+    Some((stats.f_blocks * block, stats.f_bavail * block))
+}
+
+fn drive(path: &Path) -> Option<libc::statfs> {
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut stats = MaybeUninit::<libc::statfs>::uninit();
     // SAFETY: statfs fills the struct when it returns zero.
-    let stats = unsafe {
-        if libc::statfs(path.as_ptr(), stats.as_mut_ptr()) != 0 {
-            return None;
-        }
-        stats.assume_init()
-    };
-    let block = u64::from(stats.f_bsize);
-    Some((stats.f_blocks * block, stats.f_bavail * block))
+    unsafe { (libc::statfs(path.as_ptr(), stats.as_mut_ptr()) == 0).then(|| stats.assume_init()) }
+}
+
+/// Where a file on the same drive as `root` is. When it has several names, this is any of them.
+pub fn name(root: &Path, inode: u64) -> Option<PathBuf> {
+    unsafe extern "C" {
+        fn fsgetpath(path: *mut u8, size: usize, drive: *const libc::fsid_t, id: u64) -> isize;
+    }
+    let drive = drive(root)?;
+    let mut path = vec![0; libc::PATH_MAX as usize];
+    // SAFETY: `path` has room for `size` bytes, and both outlive the call.
+    let length = unsafe { fsgetpath(path.as_mut_ptr(), path.len(), &drive.f_fsid, inode) };
+    // The length includes the zero byte at the end.
+    path.truncate(usize::try_from(length).ok()?.checked_sub(1)?);
+    Some(OsString::from_vec(path).into())
 }
 
 /// What this volume alone uses. Capacity minus free counts every volume on the same drive.
@@ -199,17 +211,14 @@ pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     {
         return Err("This item changed or is protected. Scan again.".into());
     }
-    let name = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     objc2::rc::autoreleasepool(|_| {
-        let name = NonNull::new(name.as_ptr().cast_mut()).expect("a string has an address");
-        // SAFETY: `name` ends in a zero byte and outlives the call, which copies it.
-        let url = unsafe {
-            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(
-                name,
-                found.is_dir(),
-                None,
-            )
+        let url = |path: &str| {
+            NSURL::fileURLWithPath_isDirectory(&NSString::from_str(path), found.is_dir())
         };
+        // By its number, so that nothing that takes its place from here on is moved instead.
+        // Some drives only have names.
+        let item = url(&format!("/.vol/{device}/{inode}")).fileReferenceURL();
+        let url = item.unwrap_or_else(|| url(&path.to_string_lossy()));
         let mut moved = None;
         NSFileManager::defaultManager()
             .trashItemAtURL_resultingItemURL_error(&url, Some(&mut moved))

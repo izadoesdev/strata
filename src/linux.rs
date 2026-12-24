@@ -54,6 +54,20 @@ pub fn generation(_: &File) -> Option<u32> {
     Some(1)
 }
 
+/// macOS knows where a file is by its inode. Here that takes a search.
+pub fn name(root: &Path, inode: u64) -> Option<PathBuf> {
+    let items = fs::read_dir(root).ok()?.flatten().map(|item| item.path());
+    let mut items: Vec<_> = items.collect();
+    items.sort_unstable();
+    items.into_iter().find_map(|path| {
+        let info = path.symlink_metadata().ok()?;
+        if info.is_dir() {
+            return name(&path, inode);
+        }
+        (info.ino() == inode).then_some(path)
+    })
+}
+
 pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     let found = path.symlink_metadata().map_err(|e| e.to_string())?;
     if found.dev() as u32 != device || found.ino() != inode {

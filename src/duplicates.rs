@@ -7,11 +7,15 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     fs::{File, Metadata},
     io::Read,
     os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 const SAMPLE: u64 = 16 * 1024;
@@ -98,16 +102,12 @@ impl Version {
             key.update(seconds.to_le_bytes());
             key.update(nanoseconds.to_le_bytes());
         }
-        Some(short(key))
+        Some(*key.finalize().first_chunk().unwrap())
     }
 }
 
-fn short(hash: Sha256) -> Short {
-    *hash.finalize().first_chunk().unwrap()
-}
-
 impl Search {
-    /// Hashes a few samples of a file, and says what is known about the rest.
+    /// Hashes a few samples of a file, and says what is known about all of it.
     fn sample(&self, path: &Path, length: u64) -> Option<(Short, Stamp, Option<Hash>)> {
         let version = Version::open(path, length)?;
         let key = self.key(&version);
@@ -134,12 +134,15 @@ impl Search {
             hash.update(part);
             self.hashes.read.fetch_add(count, Relaxed);
         }
-        let sample = short(hash);
+        let hash: Hash = hash.finalize().into();
+        let sample = *hash.first_chunk().unwrap();
         version.unchanged().then(|| {
             if let Some(key) = key {
                 self.hashes.put(key, sample, None);
             }
-            (sample, version.stamp, None)
+            // The sample of a short file is all of it.
+            let whole = (length <= SAMPLE).then_some(hash);
+            (sample, version.stamp, whole)
         })
     }
 
@@ -250,47 +253,53 @@ impl Search {
                 .with_min_len(at_once)
                 .filter(|_| !self.cancel.load(Relaxed))
                 .filter_map(|&(sample, stamp, id, whole)| {
-                    let whole = match whole {
-                        // The sample was all of it.
-                        None if length <= SAMPLE => Some(Hash::default()),
-                        None => self.whole(&path(id), sample, stamp),
-                        known => known,
-                    };
+                    let whole = whole.or_else(|| self.whole(&path(id), sample, stamp));
                     missed(whole.is_some());
                     settled(1);
-                    whole.map(|whole| (whole, id))
+                    whole.map(|whole| (whole, stamp, id))
                 })
                 .collect();
             whole.sort_unstable();
-            for group in whole
-                .chunk_by(|a, b| a.0 == b.0)
-                .filter(|group| group.len() > 1)
-            {
-                if !self.cancel.load(Relaxed) {
-                    found(group.iter().map(|&(_, id)| id).collect());
+            // One may have changed while the others were read.
+            let still = |(_, stamp, id): &(Hash, Stamp, u32)| {
+                let now = path(*id).symlink_metadata();
+                now.is_ok_and(|now| Stamp::from(&now) == *stamp)
+            };
+            for group in whole.chunk_by(|a, b| a.0 == b.0) {
+                if group.len() < 2 || self.cancel.load(Relaxed) {
+                    continue;
+                }
+                let group = group.iter().filter(|file| still(file));
+                let group: Vec<_> = group.map(|&(.., id)| id).collect();
+                if group.len() > 1 {
+                    found(group);
                 }
             }
         }
     }
 }
 
-/// Whether these files still all have the same contents. Any of them may have changed since they
-/// were found.
-pub fn still_match(length: u64, files: &[(u32, PathBuf)]) -> bool {
-    let same = AtomicBool::new(false);
-    Search::default().run(
-        (0..files.len() as u32).map(|i| (length, i)).collect(),
-        |i| files[i as usize].1.clone(),
-        |group| same.store(group.len() == files.len(), Relaxed),
-    );
-    same.into_inner()
+/// Compares files again right now. Gives those with the same contents the same number, and leaves
+/// out any without a copy.
+pub fn same(files: Vec<(u64, u32)>, path: impl Fn(u32) -> PathBuf + Sync) -> HashMap<u32, usize> {
+    let search = Search {
+        hashes: Hashes::open(),
+        ..Default::default()
+    };
+    let same = Mutex::new((0, HashMap::new()));
+    search.run(files, path, |group| {
+        let (number, same) = &mut *same.lock().unwrap();
+        *number += 1;
+        same.extend(group.into_iter().map(|id| (id, *number)));
+    });
+    same.into_inner().unwrap().1
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing;
-    use std::{fs, os::unix::fs::symlink, sync::Mutex};
+    use std::{fs, os::unix::fs::symlink};
 
     fn run(
         search: &Search,
@@ -386,12 +395,22 @@ mod tests {
 
         fs::write(path(2), &data).unwrap();
         assert_eq!(run(&search, &files, path).0, [vec![2, 3], vec![6, 7]]);
-        let copies = [2, 3].map(|id| (id, path(id)));
-        assert!(still_match(length, &copies));
+        let copies = vec![(length, 2), (length, 3)];
+        assert_eq!(same(copies.clone(), path), [(2, 1), (3, 1)].into());
         let before = sample(1);
         fs::rename(path(3), path(1)).unwrap();
-        assert!(!still_match(length, &copies));
+        assert!(same(copies, path).is_empty());
         assert!(search.whole(&path(1), before.0, before.1).is_none());
+
+        // Someone writes to the first file while the second is read.
+        let edit = |id| {
+            if id == 7 {
+                fs::write(path(6), b"edit").unwrap();
+            }
+            path(id)
+        };
+        assert_eq!(run(&search, &[(4, 6), (4, 7)], edit), (vec![], 0));
+        fs::write(path(6), b"tiny").unwrap();
 
         let stop = |id| {
             search.cancel.store(true, Relaxed);

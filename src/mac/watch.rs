@@ -6,8 +6,10 @@ use objc2_core_services::{
     ConstFSEventStreamRef, FSEventStreamContext, FSEventStreamCreate, FSEventStreamInvalidate,
     FSEventStreamRef, FSEventStreamRelease, FSEventStreamSetDispatchQueue, FSEventStreamStart,
     FSEventStreamStop, FSEventsCopyUUIDForDevice, FSEventsGetCurrentEventId,
-    kFSEventStreamCreateFlagIgnoreSelf, kFSEventStreamEventFlagEventIdsWrapped,
-    kFSEventStreamEventFlagHistoryDone, kFSEventStreamEventFlagMustScanSubDirs,
+    kFSEventStreamCreateFlagIgnoreSelf, kFSEventStreamCreateFlagWatchRoot,
+    kFSEventStreamEventFlagEventIdsWrapped, kFSEventStreamEventFlagHistoryDone,
+    kFSEventStreamEventFlagKernelDropped, kFSEventStreamEventFlagMustScanSubDirs,
+    kFSEventStreamEventFlagRootChanged, kFSEventStreamEventFlagUserDropped,
 };
 use std::{
     ffi::{CStr, OsStr, c_char, c_void},
@@ -17,6 +19,12 @@ use std::{
 };
 
 type Tell = Box<dyn Fn(News) + Send + Sync>;
+
+/// The log started over, macOS couldn't keep up, or one of the folders was moved or replaced.
+const LOST: u32 = kFSEventStreamEventFlagEventIdsWrapped
+    | kFSEventStreamEventFlagKernelDropped
+    | kFSEventStreamEventFlagUserDropped
+    | kFSEventStreamEventFlagRootChanged;
 
 pub struct Watcher {
     stream: FSEventStreamRef,
@@ -72,7 +80,7 @@ impl Watcher {
                 paths.as_opaque(),
                 since,
                 1.,
-                kFSEventStreamCreateFlagIgnoreSelf,
+                kFSEventStreamCreateFlagIgnoreSelf | kFSEventStreamCreateFlagWatchRoot,
             );
             let watcher = Self {
                 stream,
@@ -125,7 +133,7 @@ unsafe extern "C-unwind" fn heard(
     let mut last = 0;
     let mut done = false;
     for ((&path, &flags), &id) in paths.iter().zip(flags).zip(ids) {
-        if flags & kFSEventStreamEventFlagEventIdsWrapped != 0 {
+        if flags & LOST != 0 {
             return tell(News::Lost);
         }
         if flags & kFSEventStreamEventFlagHistoryDone != 0 {

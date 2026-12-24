@@ -22,24 +22,26 @@ pub struct Moved {
     pub failed: Vec<(PathBuf, String)>,
 }
 
-/// What to move for a selection: everything in it that isn't inside something else in it.
-pub fn plan(listing: &Listing, matches: &Matches, ids: &[u32]) -> Result<Vec<u32>, &'static str> {
-    let selected: HashSet<_> = ids.iter().copied().collect();
-    let covered = |mut id: u32| loop {
-        if selected.contains(&id) {
-            break true;
+/// Which of `ids` something is, or is inside.
+fn within(listing: &Listing, ids: &[u32]) -> impl Fn(u32) -> Option<u32> {
+    let ids: HashSet<_> = ids.iter().copied().collect();
+    move |mut id| loop {
+        if ids.contains(&id) {
+            break Some(id);
         }
         let parent = listing[id].parent;
         if parent == id {
-            break false;
+            break None;
         }
         id = parent;
-    };
-    if matches
-        .groups
-        .values()
-        .any(|files| files.iter().all(|&id| covered(id)))
-    {
+    }
+}
+
+/// What to move for a selection: everything in it that isn't inside something else in it.
+pub fn plan(listing: &Listing, matches: &Matches, ids: &[u32]) -> Result<Vec<u32>, &'static str> {
+    let selected = within(listing, ids);
+    let mut groups = matches.groups.values();
+    if groups.any(|files| files.iter().all(|&id| selected(id).is_some())) {
         return Err(
             "Keep at least one copy of each duplicate. Open a group to select all but the newest.",
         );
@@ -58,38 +60,53 @@ pub fn plan(listing: &Listing, matches: &Matches, ids: &[u32]) -> Result<Vec<u32
                  that couldn’t be read completely.",
             );
         }
-        if !covered(node.parent) {
+        if selected(node.parent).is_none() {
             plan.push(id);
         }
     }
     Ok(plan)
 }
 
-/// Moves what was planned. When it comes from a group of duplicates, all of them have to match
-/// still, because the one to keep may have changed since.
-pub fn move_all(listing: &Listing, plan: &[u32], group: Option<&[u32]>) -> Moved {
-    let mut moved = Moved::default();
-    if let Some(group) = group {
-        let files: Vec<_> = group.iter().map(|&id| (id, listing.path(id))).collect();
-        if !duplicates::still_match(listing[group[0]].length(), &files) {
-            let reason = "The copies aren’t the same any more. Check for duplicates again.";
-            let failed = plan.iter().map(|&id| (listing.path(id), reason.into()));
-            moved.failed = failed.collect();
-            return moved;
+/// Moves what was planned, except for the last copy of anything. The one to keep may have changed
+/// or gone since the files were compared.
+pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Moved {
+    let item = within(listing, plan);
+    let groups = matches.groups.values();
+    let groups: Vec<_> = groups
+        .filter(|files| files.iter().any(|&id| item(id).is_some()))
+        .collect();
+    let files = groups.iter().copied().flatten();
+    let files = files.map(|&id| (listing[id].length(), id)).collect();
+    let same = duplicates::same(files, |id| listing.path(id));
+
+    let mut last = HashSet::new();
+    let mut folders = HashSet::new();
+    for files in groups {
+        let kept = files.iter().filter(|&&id| item(id).is_none());
+        let kept: HashSet<_> = kept.filter_map(|id| same.get(id)).collect();
+        for &id in files {
+            let number = same.get(&id);
+            if number.is_none() {
+                folders.extend(listing.path(id).parent().map(Path::to_owned));
+            }
+            if !number.is_some_and(|number| kept.contains(number)) {
+                last.extend(item(id));
+            }
         }
     }
-    let mut folders = HashSet::new();
+    let mut moved = Moved::default();
     for &id in plan {
         let path = listing.path(id);
-        match move_item(&path, listing.device(id), listing[id].inode) {
+        let result = if last.contains(&id) {
+            Err("Another copy has changed. Check for duplicates again.".into())
+        } else {
+            move_item(&path, listing.device(id), listing[id].inode)
+        };
+        match result {
             Ok(now) => {
                 moved.count += 1;
-                folders.extend(
-                    [path.parent(), now.parent()]
-                        .into_iter()
-                        .flatten()
-                        .map(Path::to_owned),
-                );
+                let both = [path.parent(), now.parent()].into_iter().flatten();
+                folders.extend(both.map(Path::to_owned));
             }
             Err(reason) => moved.failed.push((path, reason)),
         }
@@ -128,7 +145,7 @@ fn protected(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{scan::scan, testing};
+    use crate::{index::Type, scan::scan, testing};
     use std::{
         fs,
         os::unix::fs::{MetadataExt, symlink},
@@ -177,8 +194,10 @@ mod tests {
     #[test]
     fn plans_the_outermost_items_and_keeps_a_copy() {
         let root = testing::folder("plan");
-        fs::create_dir(root.join("dir")).unwrap();
-        for path in ["dir/source", "copy"] {
+        for path in ["dir/inner", ".Trash"] {
+            fs::create_dir_all(root.join(path)).unwrap();
+        }
+        for path in ["dir/source", "copy", ".Trash/old"] {
             fs::write(root.join(path), b"same").unwrap();
         }
         let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
@@ -197,11 +216,29 @@ mod tests {
         assert_eq!(plan(&listing, &matches, &[source, dir]).unwrap(), [dir]);
         assert_eq!(plan(&listing, &matches, &[copy]).unwrap(), [copy]);
 
-        // The copy to keep is different now, so the other one stays where it is.
+        // What is in the Trash may be gone tomorrow, so it isn't a copy to keep.
+        let mut candidates = index.candidates(1..u64::MAX);
+        candidates.sort_unstable();
+        let mut expected = [(4, source), (4, copy)];
+        expected.sort_unstable();
+        assert_eq!(candidates, expected);
+
+        // The copy to keep is different now, so the other one stays, whatever it is part of.
         fs::write(root.join("dir/source"), b"diff").unwrap();
-        let moved = move_all(&listing, &[copy], Some(&[source, copy]));
-        assert_eq!((moved.count, moved.failed.len()), (0, 1));
+        for item in [copy, dir] {
+            let moved = move_all(&listing, &matches, &[item]);
+            assert_eq!((moved.count, moved.failed.len()), (0, 1));
+            let folders: HashSet<_> = moved.changes.into_iter().map(|c| c.path).collect();
+            assert_eq!(folders, [root.clone(), root.join("dir")].into());
+        }
         assert!(root.join("copy").exists());
+
+        // Nobody has seen what is in a folder that wasn't read yet.
+        let mut partial = index.clone();
+        partial.nodes[find("dir/inner") as usize].ty = Type::Pending;
+        let listing = Listing::new(Arc::new(partial.finish()));
+        assert!(plan(&listing, &Matches::default(), &[dir]).is_err());
+        assert!(plan(&listing, &Matches::default(), &[copy]).is_ok());
         fs::remove_dir_all(root).unwrap();
     }
 

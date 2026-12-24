@@ -24,6 +24,8 @@ jobs:
           key: mac-${{ hashFiles('Cargo.lock') }}
       - run: brew install --quiet cargo-about
       - run: make test
+      # This one uses the real Trash, so it only runs here.
+      - run: cargo test --locked trash_round_trip -- --ignored
       - run: make screens
       - run: make package
       - uses: actions/upload-artifact@v7

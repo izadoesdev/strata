@@ -217,33 +217,37 @@ fn query(all: &Query, input: impl BufRead, out: &mut impl Write) -> io::Result<b
     Ok(complete)
 }
 
+impl Query {
+    /// The shortest files that have to be listed one by one, if that matters. Files can only be
+    /// compared when they are.
+    fn shortest(&self) -> Option<u64> {
+        (self.command == "duplicates").then(|| self.min.unwrap_or(1).max(1))
+    }
+
+    fn can_use(&self, index: &Index) -> bool {
+        self.shortest()
+            .is_none_or(|shortest| index.keep <= shortest)
+    }
+}
+
 /// Results for these paths: what was saved with every change since, or a new scan. Also says
 /// whether that saved reading everything.
 fn results(q: &Query) -> Result<(Index, bool), String> {
     let progress = Arc::<Progress>::default();
-    let duplicates = q.command == "duplicates";
-    // Comparing files takes a list of all of them, down to the shortest.
-    let shortest = q.min.unwrap_or(1).max(1);
-    let enough = |index: &Index| !duplicates || index.keep <= shortest;
+    let scan = |keep| scan::scan(&q.paths, keep, &progress, None);
     if q.no_cache {
-        let keep = if duplicates {
-            shortest
-        } else {
-            crate::index::LISTED
-        };
-        return scan::scan(&q.paths, Some(keep), &progress, None).map(|index| (index, false));
+        return Ok((scan(q.shortest())?, false));
     }
-    let saved = engine::saved(&q.paths).filter(enough);
+    let saved = engine::saved(&q.paths).filter(|index| q.can_use(index));
     if let Some(index) = saved.and_then(|index| engine::catch_up(&index, &progress)) {
         engine::save(&q.paths, &index);
         return Ok((index, true));
     }
-    let mut index = scan::scan(&q.paths, None, &progress, None)?;
-    if enough(&index) {
-        engine::save(&q.paths, &index);
-    } else {
-        index = scan::scan(&q.paths, Some(shortest), &progress, None)?;
+    let index = scan(None)?;
+    if !q.can_use(&index) {
+        return Ok((scan(q.shortest())?, false));
     }
+    engine::save(&q.paths, &index);
     Ok((index, false))
 }
 
@@ -277,7 +281,7 @@ fn report(q: Query, out: &mut impl Write, last: &mut Option<Index>) -> io::Resul
         _ => {
             let start = Instant::now();
             let mut reused = true;
-            let index = match last.take() {
+            let index = match last.take().filter(|index| q.can_use(index)) {
                 Some(index) => index,
                 None => {
                     let (index, saved) = results(&q).map_err(io::Error::other)?;
@@ -550,6 +554,42 @@ mod tests {
         assert_eq!(results[2]["rows"][0]["bytes"], results[0]["bytes"]);
         assert_eq!(results[3]["reused"], false);
         fs::remove_dir_all(root).unwrap()
+    }
+
+    #[test]
+    fn small_files_are_listed_and_compared() {
+        let root = testing::folder("small-query");
+        for name in ["one", "two"] {
+            fs::write(root.join(name), b"same").unwrap();
+        }
+        let (complete, reports) = ask(&root, "[\"top\"]\n[\"duplicates\"]\n");
+        assert!(complete);
+        assert_eq!(reports[0]["rows"].as_array().unwrap().len(), 2);
+        assert_eq!(reports[1]["rows"][0]["paths"].as_array().unwrap().len(), 2);
+
+        // Results where small files were only counted are no use for comparing them.
+        let mut last = Some(
+            scan::scan(
+                std::slice::from_ref(&root),
+                Some(1000),
+                &Arc::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let q = Query {
+            command: "duplicates".into(),
+            paths: vec![root.clone()],
+            json: true,
+            no_cache: true,
+            ..Default::default()
+        };
+        let mut out = vec![];
+        assert!(report(q, &mut out, &mut last).unwrap());
+        let data: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(data["reused"], false);
+        assert_eq!(data["rows"].as_array().unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

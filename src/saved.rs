@@ -1,8 +1,9 @@
 //! What Strata keeps between launches: the last scan of each place, and the hashes of large files.
 use crate::{
-    index::{Checkout, Index, Node, Type, UNREAD, name},
+    index::{Checkout, Index, Node, Type, UNREAD},
     kind::KINDS,
     mac::watch::log_id,
+    scan::{Root, roots},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -43,26 +44,33 @@ fn private(folder: &Path) -> bool {
             .is_ok_and(|m| m.is_dir() && m.uid() == me && m.mode() & 0o077 == 0)
 }
 
-/// The last scan of these places, if the same drives are still there.
+/// The last scan of these places, if they are still what they were.
 pub fn load(folder: &Path, paths: &[PathBuf]) -> Option<Index> {
     let data = fs::read(folder.join(file_name(paths))).ok()?;
-    decode(Bytes(data.strip_prefix(FORMAT)?)).map(Index::finish)
+    let roots = roots(paths, &mut vec![]);
+    decode(Bytes(data.strip_prefix(FORMAT)?), &roots).map(Index::finish)
 }
 
 pub fn save(folder: &Path, paths: &[PathBuf], index: &Index) -> io::Result<()> {
-    let to = folder.join(file_name(paths));
-    let part = to.with_extension(format!("{}.part", std::process::id()));
+    let written = replace(&folder.join(file_name(paths)), &encode(index));
+    tidy(folder);
+    written
+}
+
+/// Writes a new file next to this one and then puts it in its place, so that nobody ever reads
+/// half of it.
+pub fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+    let part = path.with_extension(format!("{}.part", std::process::id()));
     let written = File::options()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&part)
-        .and_then(|mut file| file.write_all(&encode(index)))
-        .and_then(|()| fs::rename(&part, &to));
+        .and_then(|mut file| file.write_all(data))
+        .and_then(|()| fs::rename(&part, path));
     if written.is_err() {
         fs::remove_file(&part).ok();
     }
-    tidy(folder);
     written
 }
 
@@ -131,7 +139,6 @@ fn encode(index: &Index) -> Vec<u8> {
         number(&mut out, n);
     }
     for &device in &index.devices {
-        number(&mut out, device.into());
         out.extend_from_slice(&log_id(device).unwrap_or_default());
     }
     number(&mut out, order.len() as u64);
@@ -188,7 +195,8 @@ fn encode(index: &Index) -> Vec<u8> {
     out
 }
 
-fn decode(mut data: Bytes) -> Option<Index> {
+/// `roots` are the places as they are now.
+fn decode(mut data: Bytes, roots: &[Root]) -> Option<Index> {
     let mut index = Index {
         event: data.number()?,
         scanned: data.number()?,
@@ -196,20 +204,26 @@ fn decode(mut data: Bytes) -> Option<Index> {
         keep: data.number()?,
         ..Default::default()
     };
-    let roots = data.count()?;
-    let mut logs = vec![];
-    for id in 0..roots as u32 {
-        index.roots.push(id);
-        index.devices.push(data.number()?.try_into().ok()?);
-        logs.push(data.take(16)?);
+    if data.number()? != roots.len() as u64 {
+        return None;
     }
-    let count = data.count()?;
+    for (root, id) in roots.iter().zip(0..) {
+        index.roots.push(id);
+        // Drives get new numbers when they are connected again, and a log can start over.
+        index.devices.push(root.device);
+        let log = data.take(16)?;
+        if log_id(root.device).is_none_or(|now| now != log) {
+            index.event = 0;
+        }
+    }
+    // The shortest is a group of small files.
+    let count = data.count(7)?;
     index.nodes.reserve_exact(count);
     // The folder that this node is in, and where the contents of the next folder start.
-    let (mut parent, mut next) = (0, roots);
+    let (mut parent, mut next) = (0, roots.len());
     let mut inode = 0;
     for id in 0..count {
-        while id >= roots && id >= index.nodes.get(parent)?.children.1 as usize {
+        while id >= roots.len() && id >= index.nodes.get(parent)?.children.1 as usize {
             parent += 1;
         }
         let mut flags = data.number()?;
@@ -231,7 +245,7 @@ fn decode(mut data: Bytes) -> Option<Index> {
             bytes: 0,
             amount: 0,
             inode: 0,
-            parent: if id < roots { id } else { parent } as u32,
+            parent: if id < roots.len() { id } else { parent } as u32,
             name: index.names.len() as u32,
             last: u32::from_le_bytes(*data.take(4)?.first_chunk()?),
             children: (0, 0),
@@ -253,7 +267,16 @@ fn decode(mut data: Bytes) -> Option<Index> {
         }
         if ty != Type::Small {
             node.inode = data.difference(&mut inode)?;
-            index.names.extend_from_slice(data.text()?);
+            let name = data.text()?;
+            // A damaged name could lead somewhere else.
+            let same = match roots.get(id) {
+                Some(root) => node.inode == root.inode && name == root.path.as_os_str().as_bytes(),
+                None => !matches!(name, b"" | b"." | b"..") && !name.contains(&b'/'),
+            };
+            if !same {
+                return None;
+            }
+            index.names.extend_from_slice(name);
         }
         if exclusive {
             index.exclusive.insert(id as u32, data.number()?);
@@ -263,24 +286,13 @@ fn decode(mut data: Bytes) -> Option<Index> {
     if next != count {
         return None;
     }
-    // Drives get new numbers when they are connected again, and a log can start over.
-    for (id, log) in logs.into_iter().enumerate() {
-        let info = fs::metadata(name(&index.nodes, &index.names, id)).ok()?;
-        if info.ino() != index.nodes[id].inode {
-            return None;
-        }
-        index.devices[id] = info.dev() as u32;
-        if log_id(index.devices[id]).is_none_or(|now| now != log) {
-            index.event = 0;
-        }
-    }
     let (mut inode, mut owner) = (0, 0);
-    for _ in 0..data.count()? {
+    for _ in 0..data.count(3)? {
         let device = *index.devices.get(data.number()? as usize)?;
         let link = (device, data.difference(&mut inode)?);
         index.links.insert(link, data.difference(&mut owner)?);
     }
-    for _ in 0..data.count()? {
+    for _ in 0..data.count(2)? {
         let path = std::ffi::OsStr::from_bytes(data.text()?).into();
         let reason = str::from_utf8(data.text()?).ok()?.to_owned();
         index.errors.push((path, reason));
@@ -342,11 +354,11 @@ impl<'a> Bytes<'a> {
         None
     }
 
-    /// How many items follow. Each takes at least a byte, so a damaged file can't ask for more
-    /// memory than its own size.
-    fn count(&mut self) -> Option<usize> {
+    /// How many items follow, when each takes at least this many bytes. A damaged file can't ask
+    /// for much more memory than its own size.
+    fn count(&mut self, least: usize) -> Option<usize> {
         let count = self.number()?.try_into().ok()?;
-        (count <= self.0.len()).then_some(count)
+        (count <= self.0.len() / least).then_some(count)
     }
 
     fn difference(&mut self, last: &mut u64) -> Option<u64> {
@@ -356,7 +368,7 @@ impl<'a> Bytes<'a> {
     }
 
     fn text(&mut self) -> Option<&'a [u8]> {
-        let count = self.count()?;
+        let count = self.count(1)?;
         self.take(count)
     }
 }
@@ -416,14 +428,31 @@ mod tests {
         for i in 0..data.len() {
             let mut damaged = data.clone();
             damaged[i] ^= 0x55;
-            decode(Bytes(damaged.strip_prefix(FORMAT).unwrap_or_default())).map(Index::finish);
+            let data = Bytes(damaged.strip_prefix(FORMAT).unwrap_or_default());
+            decode(data, &roots(&paths, &mut vec![])).map(Index::finish);
         }
+        let mut astray = data.clone();
+        let name = data.windows(3).position(|name| name == b"two").unwrap();
+        astray[name..name + 3].copy_from_slice(b"../");
+        fs::write(&path, astray).unwrap();
+        assert!(load(&kept, &paths).is_none());
 
         // The same place can hold another drive.
         fs::write(&path, &data).unwrap();
         fs::rename(&files, root.join("other")).unwrap();
         fs::create_dir(&files).unwrap();
         assert!(load(&kept, &paths).is_none());
+
+        // A link can lead somewhere else by the time a scan is saved.
+        let link = [root.join("link")];
+        std::os::unix::fs::symlink(root.join("other"), &link[0]).unwrap();
+        let index = scan(&link, None, &Arc::default(), None).unwrap();
+        save(&kept, &link, &index).unwrap();
+        assert!(load(&kept, &link).is_some());
+        fs::remove_file(&link[0]).unwrap();
+        std::os::unix::fs::symlink(&files, &link[0]).unwrap();
+        save(&kept, &link, &index).unwrap();
+        assert!(load(&kept, &link).is_none());
         fs::remove_dir_all(root).unwrap();
     }
 

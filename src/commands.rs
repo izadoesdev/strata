@@ -592,18 +592,10 @@ impl Strata {
         let Some(Panel::Confirm(plan, _)) = self.panel.take() else {
             return;
         };
-        let (disk, copies, page) = (self.disk.clone(), self.copies.clone(), self.query.page);
+        let (disk, copies) = (self.disk.clone(), self.copies.clone());
         self.panel = Some(Panel::Moving);
         self.operation = Some(cx.spawn(async move |this, cx| {
-            let mut moved = smol::unblock(move || {
-                let group = if let Group(id) = page {
-                    Some(copies.groups[&id].as_slice())
-                } else {
-                    None
-                };
-                trash::move_all(&disk, &plan, group)
-            })
-            .await;
+            let mut moved = smol::unblock(move || trash::move_all(&disk, &copies, &plan)).await;
             this.update(cx, |s, cx| {
                 s.order(Order::Refresh(std::mem::take(&mut moved.changes)));
                 s.panel = (!moved.failed.is_empty()).then_some(Panel::Failed(moved));
