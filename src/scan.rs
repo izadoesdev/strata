@@ -1052,7 +1052,7 @@ mod tests {
         fs::write(checkout.join(".git"), pointer).unwrap();
         let pointer = b"gitdir: ../.git/modules/lib\n";
         fs::write(checkout.join("submodule/.git"), pointer).unwrap();
-        let contents = vec![4; 32768];
+        let contents = vec![4; 1_200_000];
         fs::write(build.join("tool"), &contents).unwrap();
         fs::write(package.join("copy"), &contents).unwrap();
         fs::hard_link(package.join("copy"), package.join("copy-link")).unwrap();
@@ -1099,7 +1099,7 @@ mod tests {
         assert_eq!(index.total(), highlights.sum::<u64>());
 
         // Every name for the same file counts once, wherever it was read first.
-        let files = index.candidates(30000..u64::MAX);
+        let files = index.candidates(1_000_000..u64::MAX);
         assert_eq!(files.len(), 2);
         let groups = Mutex::new(0);
         let failed =
@@ -1111,6 +1111,31 @@ mod tests {
         cancelled.cancel.store(true, Relaxed);
         assert!(scan(std::slice::from_ref(&missing), None, &cancelled, None).is_err());
         assert!(read(&[missing], 0).errors.is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn suggests_packages_of_projects_and_not_of_tools() {
+        let root = testing::folder("suggest");
+        let project = root.join("website/node_modules");
+        let hidden = root.join(".agent/worktrees/fix/node_modules");
+        for (folder, size) in [
+            (&project, 1_200_000),
+            (&hidden, 1_200_000),
+            (&root.join("lib/node_modules"), 1_200_000),
+            (&root.join(".tool/global/node_modules"), 1_200_000),
+            (&root.join("Library/editor/node_modules"), 1_200_000),
+            (&root.join("tiny/node_modules"), 1200),
+        ] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("package"), vec![1; size]).unwrap();
+        }
+        let pointer = b"gitdir: /repository/.git/worktrees/fix\n";
+        fs::write(hidden.with_file_name(".git"), pointer).unwrap();
+        let index = read(std::slice::from_ref(&root), 0);
+        let mut found: Vec<_> = index.suggestions.keys().map(|&id| index.path(id)).collect();
+        found.sort_unstable();
+        assert_eq!(found, [hidden, project]);
         fs::remove_dir_all(root).unwrap();
     }
 

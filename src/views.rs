@@ -12,7 +12,7 @@ use crate::{
     ui::*,
 };
 use gpui::{prelude::*, *};
-use std::{cmp::Reverse, sync::atomic::Ordering::Relaxed};
+use std::{cmp::Reverse, path::Path, sync::atomic::Ordering::Relaxed};
 
 fn drag() -> Div {
     row()
@@ -37,14 +37,15 @@ fn heading(id: &'static str, s: impl Into<SharedString>) -> Stateful<Div> {
         .child(s)
 }
 fn title(disk: &crate::index::Listing, id: u32) -> String {
-    if disk[id].parent == id {
-        return match disk.name(id).to_str() {
-            Some("/") => "System volume".into(),
-            Some(DATA) => "Data volume".into(),
-            _ => place(&disk.path(id)),
-        };
+    // A place that was scanned has its whole path as its name.
+    match (disk.name(id).to_str(), Path::new(disk.name(id)).file_name()) {
+        (Some("/"), _) => "System volume".into(),
+        (Some(DATA), _) => "Data volume".into(),
+        (_, name) => {
+            let name = name.unwrap_or_default().to_string_lossy();
+            name.replace(['\r', '\n'], " ")
+        }
     }
-    disk.name(id).to_string_lossy().replace(['\r', '\n'], " ")
 }
 
 impl Strata {
@@ -244,7 +245,7 @@ impl Strata {
                 .rounded_none()
                 .child(spectrum(k.color(), true));
             chart = chart.child(part);
-            room -= k.name().len() as f32 * 7. + if width > 475. { 87. } else { 30. };
+            room -= k.name().len() as f32 * 6.3 + if width > 475. { 75. } else { 30. };
             if room > 0. {
                 legend = legend.child(
                     action(Go(Category(k)), cx)

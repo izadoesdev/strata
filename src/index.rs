@@ -394,12 +394,38 @@ impl Index {
         for kind in [Kind::Builds, Kind::Packages, Kind::Caches, Kind::Trash] {
             for i in 0..self.by_kind[kind as usize].len() {
                 let id = self.by_kind[kind as usize][i];
+                // Anything smaller isn't worth the time it takes to look at.
                 if self[id].dir()
+                    && self[id].bytes >= LISTED
+                    && (kind != Kind::Packages || self.for_a_project(id))
                     && let Some(reason) = kind::suggestion(&self.path(id), kind)
                 {
                     self.suggestions.insert(id, reason);
                 }
             }
+        }
+    }
+
+    /// Whether packages are for something someone works on. Others belong to a tool that is
+    /// installed, and it needs them.
+    fn for_a_project(&self, packages: u32) -> bool {
+        let mut id = self[packages].parent;
+        if Path::new(self.name(id)).ends_with("lib") {
+            return false;
+        }
+        loop {
+            let parent = self[id].parent;
+            if self[id].checkout.is_some() {
+                return true;
+            }
+            let mut names = Path::new(self.name(id)).iter();
+            if names.any(|name| name == "Library" || name.as_bytes().starts_with(b".")) {
+                return false;
+            }
+            if parent == id {
+                return true;
+            }
+            id = parent;
         }
     }
 
