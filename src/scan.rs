@@ -1012,12 +1012,16 @@ mod tests {
         fs::write(root.join("c.txt"), vec![1; 5000]).unwrap();
         fs::write(root.join("film.mov"), vec![1; 1_200_000]).unwrap();
         fs::hard_link(root.join("a.png"), root.join("same.png")).unwrap();
+        fs::create_dir(root.join("notes")).unwrap();
+        fs::write(root.join("notes/d.txt"), vec![1; 5000]).unwrap();
         let all = read(std::slice::from_ref(&root), 0);
         let index = read(std::slice::from_ref(&root), LISTED);
         let folder = index.roots[0];
-        assert_eq!(index[folder].children().len(), 3);
+        assert_eq!(index[folder].children().len(), 4);
         assert_eq!((index.files, index.totals), (all.files, all.totals));
         assert_eq!(index.small[Kind::Media as usize].0, 3);
+        let highlights: Vec<_> = index.highlights.iter().map(|&id| index.name(id)).collect();
+        assert_eq!(highlights, ["film.mov", "notes"]);
 
         let mut listing = crate::index::Listing::new(Arc::new(index));
         assert!(listing.outdated(folder));
@@ -1029,7 +1033,8 @@ mod tests {
             .map(|id| listing.name(id))
             .collect();
         names.sort_unstable();
-        assert_eq!(names, ["a.png", "b.png", "c.txt", "film.mov", "same.png"]);
+        let expected = ["a.png", "b.png", "c.txt", "film.mov", "notes", "same.png"];
+        assert_eq!(names, expected);
 
         // What was chosen stays chosen when the folder changes.
         let named = |listing: &crate::index::Listing, name: &str| {

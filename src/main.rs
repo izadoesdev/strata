@@ -1,4 +1,6 @@
 mod cli;
+#[cfg(test)]
+mod demo;
 mod duplicates;
 mod engine;
 mod hashes;
@@ -11,6 +13,8 @@ mod mac;
 mod mac;
 mod saved;
 mod scan;
+#[cfg(test)]
+mod screens;
 #[cfg(test)]
 mod testing;
 mod text;

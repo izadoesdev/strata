@@ -2052,6 +2052,7 @@ dependencies = [
  "unicode-segmentation",
  "web-sys",
  "wgpu",
+ "zed-font-kit",
 ]
 
 [[package]]
@@ -4704,6 +4705,9 @@ dependencies = [
  "dispatch2",
  "gpui",
  "gpui_platform",
+ "gpui_platform_apple",
+ "gpui_renderer_wgpu",
+ "image",
  "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",

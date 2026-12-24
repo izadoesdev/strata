@@ -444,7 +444,8 @@ impl Index {
             let split = n.parent == id
                 || n.children().len() == 1
                 || (n.bytes > total / 22 && loose < n.bytes / 2);
-            if split && n.dir() && n.kind == Kind::Other && !self.projects.contains_key(&id) {
+            let project = self.projects.contains_key(&id);
+            if split && loose < n.bytes && n.dir() && n.kind == Kind::Other && !project {
                 pending.extend(n.children());
             } else {
                 self.highlights.push(id)
