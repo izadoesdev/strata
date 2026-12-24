@@ -99,6 +99,11 @@ impl Node {
     pub fn idle_before(&self, cutoff: Option<u32>) -> bool {
         cutoff.is_none_or(|t| self.last != 0 && self.last < t)
     }
+
+    /// Sorts the largest first, and equal ones in the same order after every scan.
+    pub fn rank(&self) -> (Reverse<u64>, u64) {
+        (Reverse(self.bytes), self.inode)
+    }
 }
 
 /// A repository or worktree, and what can be made again inside it.
@@ -337,7 +342,7 @@ impl Index {
             }
         }
         let nodes = &self.nodes;
-        let largest = |&id: &u32| Reverse(nodes[id as usize].bytes);
+        let largest = |&id: &u32| nodes[id as usize].rank();
         self.large.sort_unstable_by_key(largest);
         self.by_kind
             .par_iter_mut()
@@ -453,7 +458,7 @@ impl Index {
         }
         let nodes = &self.nodes;
         self.highlights
-            .sort_unstable_by_key(|&id| Reverse(nodes[id as usize].bytes));
+            .sort_unstable_by_key(|&id| nodes[id as usize].rank());
     }
 
     fn measure(&mut self) {

@@ -396,7 +396,8 @@ fn ranked(
                     groups.len()
                 )?;
             }
-            groups.sort_unstable_by_key(|ids| Reverse(index[ids[0]].length()));
+            groups
+                .sort_unstable_by_key(|ids| (Reverse(index[ids[0]].length()), index[ids[0]].inode));
             for ids in groups.into_iter().take(limit) {
                 let length = index[ids[0]].length();
                 let paths = ids
@@ -429,7 +430,7 @@ fn ranked(
                 "projects" => index.projects.keys().copied().collect(),
                 _ => unreachable!(),
             };
-            sorted.sort_unstable_by_key(|&id| Reverse(index[id].bytes));
+            sorted.sort_unstable_by_key(|&id| index[id].rank());
             &sorted
         }
     };
