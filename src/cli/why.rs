@@ -122,7 +122,7 @@ fn folder(path: &Path, checkout: Option<&Path>, how: &How) -> io::Result<Why> {
     })
 }
 
-fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
+pub(crate) fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
     let whole = whole(path.parent().unwrap_or(path));
     let tracked = |checkout: &Path| {
         let tracked = git::tracked(checkout, &[path.to_owned()]);

@@ -5,6 +5,7 @@ mod print;
 mod report;
 mod terminal;
 mod why;
+pub(crate) use why::file;
 
 use crate::{
     advice::{Judge, safe},
