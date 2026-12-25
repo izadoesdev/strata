@@ -25,6 +25,7 @@ test:
 screens:
 	cargo test --locked every_page -- --ignored
 
+# Cargo strips the program too, but its tool fails with some versions of Rust.
 bundle:
 	cargo build --locked --release
 	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Resources"
@@ -33,6 +34,7 @@ bundle:
 	plutil -replace CFBundleVersion -string "$(VERSION)" "$(APP)/Contents/Info.plist"
 	cp Strata.icns "$(APP)/Contents/Resources/"
 	install -m 0755 target/release/strata "$(APP)/Contents/MacOS/Strata"
+	/usr/bin/strip "$(APP)/Contents/MacOS/Strata"
 	target/release/strata completions zsh > "$(APP)/Contents/Resources/_strata"
 	target/release/strata completions bash > "$(APP)/Contents/Resources/strata.bash"
 	target/release/strata completions fish > "$(APP)/Contents/Resources/strata.fish"
