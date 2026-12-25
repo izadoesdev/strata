@@ -1,45 +1,69 @@
-# Tests and packages Strata on a Mac. GitHub gives few minutes on one, so this only runs for
-# commits pushed to the `mac` branch.
-name: Mac
+# Checks every change on Linux and on a Mac. For a tag, it also builds the app and puts it in a
+# draft release.
+name: Checks
 on:
   push:
-    branches: [mac]
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
 permissions:
   contents: read
 concurrency:
-  group: mac
-  cancel-in-progress: true
+  group: ${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 jobs:
-  package:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: linux-${{ hashFiles('Cargo.lock') }}
+      # What GPUI needs to draw, though only the tests do that here.
+      - run: >
+          sudo apt-get update -qq && sudo apt-get install -y -qq fonts-inter libfontconfig1-dev
+          libfreetype-dev libvulkan1 libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+          mesa-vulkan-drivers
+      - run: make check
+
+  mac:
     runs-on: macos-26
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/cache/restore@v6
-        id: cache
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             target
           key: mac-${{ hashFiles('Cargo.lock') }}
-      - run: brew install --quiet cargo-about
       - run: make test
-      # This one uses the real Trash, so it only runs here.
-      - run: cargo test --locked trash_round_trip -- --ignored
-      - run: make screens
+      # These use the real Trash, so they only run here.
+      - run: cargo test --locked trash -- --ignored
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [linux, mac]
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: test "$GITHUB_REF_NAME" = "v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)"
+      - run: brew install --quiet cargo-about
       - run: make package
-      - uses: actions/upload-artifact@v7
-        if: always()
+      # Lets anyone check that this source is what the archive was built from.
+      - uses: actions/attest@v4
         with:
-          name: Strata
-          path: |
-            target/Strata-*.tar.xz
-            target/screens
-          retention-days: 7
-      - uses: actions/cache/save@v6
-        if: always() && steps.cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            target
-          key: ${{ steps.cache.outputs.cache-primary-key }}
+          subject-path: target/Strata-*.tar.xz
+      - run: gh release create "$GITHUB_REF_NAME" target/Strata-*.tar.xz --draft --verify-tag --title "Strata ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}
