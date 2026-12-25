@@ -67,8 +67,10 @@ A size starts you with enough safe items, if available.
 Space comes back after you empty the Trash. Shared files
 count once, when the last copy goes.
 
-Move with arrows or j/k. Space picks, a toggles safe items,
-/ filters, Enter reviews and Esc goes back. Only copies stay.
+Things that are alike are in one group. Space picks all of it.
+Right shows what is in it, to pick one by one, and Left hides
+that. a toggles safe items, / filters, Enter reviews and Esc
+goes back. Only copies stay.
 
 A pipe or --json shows a plan. With --yes, even in a pipe,
 Strata moves the safe selection. Use strata undo to put it

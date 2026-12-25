@@ -23,7 +23,7 @@ current folder. Give several paths to look at them together.
 
     --json          Answer in JSON
     --fresh         Read everything again, not only what changed
-    -n, --limit N   Show N results (20 unless you say)
+    -n, --limit N   Show N results (20 unless you say, 10 in the overview)
     --min SIZE      Only what takes at least this much: 500MB, 1.5GB, 2GiB
     --idle TIME     Only what hasn't changed for this long: 12h, 30d, 8w, 6mo, 1y
     --kind KIND     Only this kind, with find: builds, dependencies, git, caches, apps,
@@ -34,8 +34,8 @@ be moved, 2 when the command itself was wrong.
 
 ## Looking around
 
-`strata browse` shows one folder at a time, with how much of each thing is safe to remove. Below
-the list it says what the selected one is and whether it can go.
+`strata browse` shows one folder at a time, with how much could go from each thing. That is green
+when all of it is safe. Below the list it says what the selected one is and whether it can go.
 
 | Key | What it does |
 | --- | --- |
@@ -59,21 +59,25 @@ only copy, you confirm that with `Shift+M`.
 | Verdict | In JSON | Meaning |
 | --- | --- | --- |
 | Safe | `safe` | Nothing needs it, and nothing is lost. |
+| Up to you | `unknown` | Only you can tell, such as about the older builds of an app. |
 | Check first | `check` | Nothing is lost, but you or a program may still need it. |
 | Only copy | `only_copy` | Something in it is nowhere else. |
-| Up to you | `unknown` | Only you can tell. |
 
 - **What a project built or installed** is safe once nothing in the project changed for 14 days and
   no program runs in it. Packages also need a lockfile that says which versions to install again.
 - **A Git worktree** is safe once it hasn't changed for 7 days, everything is committed, a branch
   keeps its last commit, no program or terminal is in it, and it has no ignored file, such as
   `.env`, that the main checkout doesn't have too. Build output doesn't count, unless there is a
-  large recording, model, database or document in it.
+  large recording, model, database or document in it. When the main branch has all of its work, 2
+  days are enough. When it has to stay, Strata looks at what is in it instead.
 - **A Git repository** is never marked safe. It comes up as "Check first" after 180 days when
   everything is committed, every commit is on a server, and nothing is stashed.
+- **Older versions** of what a project makes again and again, such as `builds/App-1.4` next to
+  `builds/App-1.5`, come up as "Up to you". The newest three stay, and so does everything in Git.
 - **Caches** are safe unless a program has them open.
 - **Things with a command of their own**, such as Docker's disk, simulators and pnpm's store,
-  come with that command. `clean` and `browse` don't move them.
+  come with that command. They are listed as "Own command", and `clean` and `browse` don't move
+  them.
 - **A folder** is judged by the worst thing in it. If one repository in it has changes that nobody
   committed, the whole folder is an only copy.
 - **A file** that a program has open comes up as "Check first".
@@ -88,6 +92,20 @@ since then.
     strata clean 20GB ~/Dev     The same, but only in ~/Dev
     strata clean --yes          Move everything safe, without asking
     strata clean --json         Only show the plan, and move nothing
+
+`clean` puts things that are alike in one group, and starts with everything safe picked.
+
+| Key | What it does |
+| --- | --- |
+| `↑` `↓` or `k` `j` | Move |
+| `→` `←` or `l` `h` | Show what is in a group, or hide it again |
+| `Space` | Pick a whole group, or one thing in it |
+| `a` | Pick everything safe, or none of it |
+| `/` | Filter by name, kind or verdict |
+| `Enter` | Review what you picked, then move it to the Trash |
+| `Esc` | Go back |
+
+A number with `≤` isn't weighed yet, so no more than that comes back.
 
 In a pipe or with `--json`, `clean` prints what it would do. It only moves things if you add
 `--yes`, and then only the ones marked safe. Right before moving anything, it looks at each one
@@ -129,17 +147,21 @@ that it takes more than `bytes` says.
 
 | Command | Fields |
 | --- | --- |
-| `strata` | `disk` (`capacity`, `free`), `kinds`, `largest`, `clean` (`safe`, `check` and `only_copy`, each with `count` and `bytes`, and `frees`), `changes`, `trash`, `scan` |
+| `strata` | `disk` (`capacity`, `free`), `kinds`, `largest`, `clean` (`safe`, `unknown`, `check`, `tools` and `only_copy`, each with `count`, `bytes` and `frees`, then `groups` and `frees`), `changes`, `trash`, `scan` |
 | `ls`, `find` | `items`, `more`, `scan` |
-| `why` | The thing itself with `verdict`, `why`, `frees`, and if there are any `back`, `tool`, `part_of`, `project`, `used_by`, `source`, `largest` |
-| `clean` | `frees`, `wanted`, and `safe`, `check` and `only_copy`, each with `items` and `more`, then `scan` |
+| `why` | The thing itself with `verdict`, `why`, `frees`, and if there are any `back`, `tool`, `part_of`, `project`, `used_by`, `source`, `largest`, `groups` |
+| `clean` | `frees`, `wanted`, `groups`, and `safe`, `unknown`, `check` and `only_copy`, each with `items` and `more`, then `scan` |
 | `changes` | `since`, `by`, `remembered`, `items` (`path`, `kind`, `what`, `by`, `before`, `after`), `more`, `scan` |
 | `projects` | `items` with `worktree`, `branch` and `made_bytes`, then `more`, `scan` |
 | `duplicates` | `groups` (`bytes`, `frees`, `paths`), `more`, `frees`, `scan` |
 | `kinds` | A list of `kind` and `bytes` |
 | `trash`, `clean --yes`, `undo`, `empty` | `done`, `failed` (`path`, `reason`), `frees` |
 
-- `back` is the command that makes it again, and `tool` the one to clean it with.
+- `back` is the command that makes it again, and `tool` the one to clean it with. `tools` counts
+  what has one.
+- `groups` says in a few lines what could go: `verdict`, `name`, `why`, `count`, `bytes` and `frees`
+  of things that are alike. In `why` it is about what could go while the rest of the folder stays.
+- `frees` is null while nobody has weighed it. The overview only waits a second for that.
 - `more` counts what the limit left out. Use `-n` to see it.
 - `scan` has `places`, `bytes`, `files`, `complete` and `skipped` (`path`, `reason`). When
   `complete` is false, the real numbers are higher.

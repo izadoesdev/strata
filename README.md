@@ -40,12 +40,13 @@ Strata looks at what each thing is, when its project last changed, which program
 | Answer | What it means |
 | --- | --- |
 | **Safe** | Nothing needs it, and nothing is lost. |
+| **Up to you** | Only you can tell, such as about the older builds of an app. |
 | **Check first** | Nothing is lost, but you or a program may still need it. |
 | **Only copy** | Something in it is nowhere else. |
-| **Up to you** | Only you can tell. |
 
 - `node_modules`, `target` and other things a project installed or built are safe when the project hasn’t changed for 14 days and nothing runs in it. For packages, a lockfile also has to say which versions to install again.
-- A Git worktree is safe when it hasn’t changed for a week, everything is committed, a branch keeps the last commit, and it has no ignored file, such as `.env`, that the main checkout doesn’t have too.
+- A Git worktree is safe when it hasn’t changed for a week, everything is committed, a branch keeps the last commit, and it has no ignored file, such as `.env`, that the main checkout doesn’t have too. Once its work is in the main branch, two days are enough.
+- Older versions of what a project makes again and again, such as `builds/App-1.4`, are up to you. Strata never suggests the newest three.
 - Strata never calls a repository safe. It suggests one after half a year without changes, if everything is committed and every commit is on a server.
 - Docker’s disk, simulators and pnpm’s store come with the command that cleans them.
 - A folder is judged by the worst thing in it. If one repository in `~/Dev/old` has changes that you never committed, that whole folder is an only copy.

@@ -365,6 +365,60 @@ fn piped_clean_is_a_plan_even_with_a_size() {
 }
 
 #[test]
+fn what_could_go_comes_in_groups() {
+    let home = Home::new("groups");
+    for name in ["Library/Caches/one/data", "Library/Caches/two/data"] {
+        home.write(name, SIZE);
+    }
+    home.rest("Library", 60);
+    home.write("work/main.js", 10);
+    fs::write(home.0.join("work/.gitignore"), "builds\n").unwrap();
+    home.git("work", &["init"]);
+    for version in 1..=6 {
+        let build = format!("work/builds/App-1.{version}");
+        home.write(&format!("{build}/app"), 2 * SIZE);
+        home.rest(&build, 60 - 5 * version);
+    }
+
+    let plan = home.json(&["clean", "."]);
+    let groups = |answer: &Value| -> Vec<_> {
+        let groups = answer["groups"].as_array().unwrap().iter();
+        let about =
+            |group: &Value| ["verdict", "name"].map(|of| group[of].as_str().unwrap().to_owned());
+        groups
+            .map(|group| (about(group), group["count"].as_u64().unwrap()))
+            .collect()
+    };
+    let group = |verdict: &str, name: &str, count| ([verdict, name].map(String::from), count);
+    let older = group("unknown", "Older builds/App-*", 3);
+    assert_eq!(groups(&plan), [group("safe", "Caches", 2), older.clone()]);
+    assert_eq!(plan["frees"], plan["groups"][0]["frees"]);
+    let mut old = paths(&plan["unknown"]["items"]);
+    old.sort_unstable();
+    assert_eq!(
+        old,
+        [1, 2, 3].map(|version| home.path(&format!("work/builds/App-1.{version}")))
+    );
+
+    // The folder has to stay, but not everything in it.
+    let why = home.json(&["why", "work"]);
+    assert_eq!(
+        (&why["verdict"], groups(&why)),
+        (&"only_copy".into(), vec![older])
+    );
+    assert_eq!(why["groups"][0]["frees"], plan["groups"][1]["frees"]);
+
+    let overview = home.json(&["overview", ".", "-n", "1"]);
+    assert_eq!(overview["largest"].as_array().unwrap().len(), 1);
+    let clean = &overview["clean"];
+    assert_eq!(
+        [&clean["safe"]["count"], &clean["unknown"]["count"]],
+        [2, 3]
+    );
+    assert_eq!(clean["frees"], plan["frees"]);
+}
+
+#[test]
 fn browse_ends_when_its_terminal_closes() {
     use std::{
         io::{self, Read},
