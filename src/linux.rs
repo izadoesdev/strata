@@ -161,7 +161,21 @@ pub mod bulk {
 }
 
 pub mod running {
-    use std::{fs, path::Path};
+    use std::{
+        ffi::{OsStr, OsString},
+        fs,
+        os::unix::ffi::OsStrExt,
+        path::Path,
+    };
+
+    pub fn arguments(id: i32) -> Vec<OsString> {
+        let line = fs::read(format!("/proc/{id}/cmdline")).unwrap_or_default();
+        let parts = line.split_inclusive(|&byte| byte == 0);
+        let parts = parts.map(|part| part.strip_suffix(b"\0").unwrap_or(part));
+        parts
+            .map(|part| OsStr::from_bytes(part).to_owned())
+            .collect()
+    }
 
     pub fn each(mut visit: impl FnMut(i32, &Path)) {
         let programs = fs::read_dir("/proc").into_iter().flatten().flatten();

@@ -1,14 +1,16 @@
 //! What is running, and which files and folders each program uses.
 use std::{
-    ffi::{OsStr, c_int, c_void},
+    ffi::{OsStr, OsString, c_int, c_void},
     mem::MaybeUninit,
     os::unix::ffi::OsStrExt,
     path::Path,
+    ptr,
 };
 
-// sys/proc_info.h and sys/vnode.h values that libc leaves out.
+// sys/proc_info.h, sys/vnode.h and sys/syslimits.h values that libc leaves out.
 const PROC_PIDFDVNODEPATHINFO: c_int = 2;
 const VREG: c_int = 1;
+const ARG_MAX: usize = 1 << 20;
 
 /// An open file, as macOS describes it.
 #[repr(C)]
@@ -70,6 +72,30 @@ pub fn each(mut visit: impl FnMut(i32, &Path)) {
             }
         }
     }
+}
+
+/// How a program was started. Empty when macOS won't say.
+pub fn arguments(id: i32) -> Vec<OsString> {
+    // macOS has the count, the file it runs from, and then each of them with a zero after it.
+    let mut data = vec![0_u8; ARG_MAX];
+    let mut ask = [libc::CTL_KERN, libc::KERN_PROCARGS2, id];
+    let mut length = data.len();
+    // SAFETY: Both buffers are as long as they say.
+    let failed = unsafe {
+        let (ask, room, data) = (ask.as_mut_ptr(), &raw mut length, data.as_mut_ptr().cast());
+        libc::sysctl(ask, 3, data, room, ptr::null_mut(), 0)
+    };
+    data.truncate(if failed == 0 { length } else { 0 });
+    let Some((count, rest)) = data.split_first_chunk() else {
+        return vec![];
+    };
+    let count = usize::try_from(i32::from_ne_bytes(*count)).unwrap_or(0);
+    let mut parts = rest.split(|&byte| byte == 0);
+    parts.next();
+    let parts = parts.skip_while(|part| part.is_empty()).take(count);
+    parts
+        .map(|part| OsStr::from_bytes(part).to_owned())
+        .collect()
 }
 
 fn size<T>(buffer: &[T]) -> c_int {

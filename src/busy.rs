@@ -2,9 +2,39 @@
 use crate::{index::short, mac::running};
 use std::{
     collections::HashMap,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
 };
+
+/// What people ask Git without changing anything that is in a folder.
+const ASKS: [&str; 26] = [
+    "blame",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "config",
+    "count-objects",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "for-each-ref",
+    "fsmonitor--daemon",
+    "grep",
+    "log",
+    "ls-files",
+    "ls-tree",
+    "merge-base",
+    "name-rev",
+    "rev-list",
+    "rev-parse",
+    "shortlog",
+    "show",
+    "show-ref",
+    "status",
+    "var",
+];
 
 /// A program, by the name that people know it by.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,7 +70,7 @@ impl Busy {
             let first = program.as_ref().is_none_or(|program| program.id != id);
             if first {
                 program = Some(named(id, place));
-                looks = only_looks(place);
+                looks = only_looks(id, place);
             }
             if let Some(program) = &program
                 && (first || !looks)
@@ -79,9 +109,29 @@ impl Busy {
 
 /// Whether a program can be in a folder that nobody works in. Editors, agents and Strata itself ask
 /// Git about all of their folders again and again.
-fn only_looks(path: &Path) -> bool {
-    let name = path.file_name().and_then(OsStr::to_str);
-    matches!(name, Some("git" | "strata" | "Strata"))
+fn only_looks(id: i32, path: &Path) -> bool {
+    match path.file_name().and_then(OsStr::to_str) {
+        Some("strata" | "Strata") => true,
+        Some("git") => asks(&running::arguments(id)),
+        _ => false,
+    }
+}
+
+/// Whether Git only has to answer something, going by how it was started. Someone's work can be in
+/// what it is about to write.
+fn asks(arguments: &[OsString]) -> bool {
+    let mut arguments = arguments.iter().skip(1).filter_map(|part| part.to_str());
+    while let Some(part) = arguments.next() {
+        match part {
+            // These have a value.
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" => {
+                arguments.next();
+            }
+            option if option.starts_with('-') => {}
+            command => return ASKS.contains(&command),
+        }
+    }
+    false
 }
 
 fn named(id: i32, path: &Path) -> Program {
@@ -136,24 +186,49 @@ mod tests {
             id: tail.id() as i32,
             shell: false,
         };
-        // Git only answers someone who doesn't have to work there.
-        let git = Command::new("git")
-            .arg("-C")
-            .arg(&idle)
-            .args(["cat-file", "--batch"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn();
-        let mut git = git.unwrap();
-        writeln!(git.stdin.as_ref().unwrap(), "HEAD").unwrap();
-        git.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
-        let nobody = Busy::now().who(&idle).cloned();
-        for mut program in [tail, git] {
+        // Git only answers someone who doesn't have to work there, or it is about to write.
+        let git = |ask: &[&str], about: &str| {
+            let git = Command::new("git")
+                .arg("-C")
+                .arg(&idle)
+                .args(["-c", "core.pager=cat"])
+                .args(ask)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn();
+            let mut git = git.unwrap();
+            writeln!(git.stdin.as_ref().unwrap(), "{about}").unwrap();
+            git.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+            let who = Busy::now().who(&idle).map(|program| program.name.clone());
+            (git, who)
+        };
+        let (reads, nobody) = git(&["cat-file", "--batch"], "HEAD");
+        let (writes, somebody) = git(&["hash-object", "-w", "--stdin-paths"], "main.js");
+        for mut program in [tail, reads, writes] {
             program.kill().unwrap();
             program.wait().unwrap();
         }
         assert_eq!((found, nobody), (Some(expected), None));
+        assert_eq!(somebody.as_deref(), Some("git"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_only_asks_when_it_says_so() {
+        let asked = |arguments: &str| {
+            let arguments = arguments.split(' ').map(Into::into);
+            asks(&arguments.collect::<Vec<_>>())
+        };
+        for question in [
+            "git status",
+            "/usr/bin/git -C status --no-optional-locks -c a=b diff --stat",
+            "git --git-dir=/one/.git --work-tree /two ls-files -z",
+        ] {
+            assert!(asked(question), "{question}");
+        }
+        for change in ["git", "git apply -", "git -C status commit", "git -c log"] {
+            assert!(!asked(change), "{change}");
+        }
     }
 
     #[test]
