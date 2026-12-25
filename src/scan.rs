@@ -1,6 +1,6 @@
 //! Reads the disk: everything at first, then only the folders that changed.
 use crate::{
-    index::{BLOCK, DATA, GONE, Index, LISTED, Node, Small, Type, UNREAD, name, short},
+    index::{BLOCK, DATA, ELSEWHERE, GONE, Index, LISTED, Node, Small, Type, UNREAD, name, short},
     kind::{self, KINDS, Kind},
     known::{Signs, What},
     mac::{self, bulk::Reader},
@@ -378,6 +378,8 @@ struct Batch {
     folders: Vec<(usize, PathBuf)>,
     /// Files with several names: where each is counted here, its inode and the space it uses.
     links: Vec<(Place, u64, u64)>,
+    /// Some of those are counted in another folder.
+    elsewhere: bool,
     /// What the folder itself is.
     what: What,
     kind: Kind,
@@ -402,6 +404,7 @@ impl Batch {
         self.names.clear();
         self.folders.clear();
         self.links.clear();
+        self.elsewhere = false;
         let plain = job.kind == Kind::Other;
         let mut signs = Signs::default();
         let mut git = None;
@@ -540,9 +543,11 @@ impl Batch {
     fn count_once(&mut self, mut claim: impl FnMut(u64) -> bool) {
         let mut seen = HashSet::new();
         for (place, inode, bytes) in self.links.drain(..) {
-            if seen.insert(inode) && claim(inode) {
+            let first = seen.insert(inode);
+            if first && claim(inode) {
                 continue;
             }
+            self.elsewhere |= first;
             let node = match place {
                 Place::Listed(i) => &mut self.nodes[i],
                 Place::Small(kind) => {
@@ -616,6 +621,9 @@ impl Index {
                 };
                 self.errors.push((job.path.clone(), reason));
             }
+        }
+        if batch.elsewhere {
+            self.nodes[job.id as usize].unread |= ELSEWHERE;
         }
         self.names.extend_from_slice(&batch.names);
         self.nodes.extend(batch.nodes.iter().map(|n| Node {
@@ -1450,10 +1458,19 @@ mod tests {
                     }
                     index = newer;
                 }
+                let sums = |index: &Index| (index.files, index.total());
+                // What is known about one folder is also what a scan of only that one finds.
+                let part = &folders[random(folders.len())];
+                if let Some((id, true)) = index.locate(part) {
+                    let (only, again) = index.only(id, part);
+                    let again = refresh(&only, again, &Arc::default()).unwrap();
+                    let only = again.unwrap_or_else(|| only.finish());
+                    let fresh = read(std::slice::from_ref(part), keep);
+                    assert_eq!(sums(&only), sums(&fresh), "round {round}, only {part:?}");
+                }
                 let fresh = read(std::slice::from_ref(&root), keep);
                 if links {
                     // Which of its names a file counts for depends on what is read first.
-                    let sums = |index: &Index| (index.files, index.total());
                     assert_eq!(sums(&index), sums(&fresh), "round {round}, with links");
                     continue;
                 }

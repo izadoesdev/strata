@@ -4,7 +4,7 @@ use smol::process::{Command, Stdio};
 use std::{
     ffi::OsStr,
     fs,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::LazyLock,
     time::Duration,
@@ -104,6 +104,22 @@ pub fn has_worktrees(folder: &Path) -> bool {
 fn count(folder: &Path, commits: &[&str]) -> Option<u64> {
     let answer = run(folder, &[&["rev-list", "--count"], commits].concat())?;
     str::from_utf8(&answer).ok()?.trim().parse().ok()
+}
+
+/// Different after anything that Git does to a checkout, even when no file changes.
+pub fn stamp(folder: &Path) -> Option<[(i64, i64); 2]> {
+    let admin = admin(folder)?;
+    let time = |name: &str| {
+        let info = admin.join(name).metadata();
+        info.map_or((0, 0), |info| (info.mtime(), info.mtime_nsec()))
+    };
+    Some(["index", "logs/HEAD"].map(time))
+}
+
+/// The branch that a checkout is on, without asking Git.
+pub fn branch(folder: &Path) -> Option<String> {
+    let head = fs::read_to_string(admin(folder)?.join("HEAD")).ok()?;
+    Some(head.trim_end().strip_prefix("ref: refs/heads/")?.to_owned())
 }
 
 /// Where a repository can be cloned from again.
@@ -227,6 +243,8 @@ fn run(folder: &Path, arguments: &[impl AsRef<OsStr>]) -> Option<Vec<u8>> {
         .arg("--work-tree=.")
         .args(["-c", "core.fsmonitor=false"])
         .args(["-c", "core.hooksPath=/dev/null"])
+        // There is more to gain from asking about several checkouts at once.
+        .args(["-c", "core.preloadIndex=false"])
         .args(["-c", "core.quotePath=false"])
         .args(["-c", "status.showUntrackedFiles=normal"])
         .args(arguments)
@@ -310,6 +328,8 @@ pub(crate) mod tests {
         assert_eq!(clean.branch.as_deref(), Some("tree"));
         assert!(clean.kept && remote(&tree).is_some());
         assert_eq!(main_checkout(&tree), Some(main.clone()));
+        assert_eq!(branch(&tree).as_deref(), Some("tree"));
+        let before = stamp(&tree);
         let counts = |state: &State| (state.changed, state.untracked, state.unpushed);
         assert_eq!(counts(&clean), (0, 0, 0));
 
@@ -323,6 +343,7 @@ pub(crate) mod tests {
         git(&tree, &["add", "new.js"]);
         git(&tree, &["commit", "-am", "Second"]);
         let ahead = state(&tree).unwrap();
+        assert!(before.is_some() && stamp(&tree) != before);
         assert_eq!(counts(&ahead), (0, 0, 1));
         assert!(ahead.kept);
         assert_eq!(

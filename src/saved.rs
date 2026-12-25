@@ -1,10 +1,10 @@
 //! What Strata keeps between launches: the last scan of each place, and the hashes of large files.
 use crate::{
-    index::{Index, Node, Type, UNREAD},
+    index::{ELSEWHERE, Index, Node, Type, UNREAD},
     kind::KINDS,
     known::What,
     mac::watch::log_id,
-    scan::{Root, roots},
+    scan::{Change, Root, roots},
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -48,9 +48,28 @@ fn private(folder: &Path) -> bool {
 
 /// The last scan of these places, if they are still what they were.
 pub fn load(folder: &Path, paths: &[PathBuf]) -> Option<Index> {
+    read(folder, paths).map(Index::finish)
+}
+
+/// What the last scan of a place around this folder says about it, and the folders in it to read
+/// again.
+pub fn load_part(folder: &Path, path: &Path) -> Option<(Index, Vec<Change>)> {
+    let root = roots(&[path.to_owned()], &mut vec![]).pop()?;
+    let around = root.path.ancestors().skip(1);
+    let index = around.filter_map(|around| read(folder, &[around.to_owned()]));
+    let part = |index: Index| {
+        let (id, exact) = index.locate(&root.path)?;
+        let same = index[id].inode == root.inode && index.device(id) == root.device;
+        (exact && same).then(|| index.only(id, &root.path))
+    };
+    let (index, again) = { index }.find_map(part)?;
+    Some((index.finish(), again))
+}
+
+fn read(folder: &Path, paths: &[PathBuf]) -> Option<Index> {
     let data = fs::read(folder.join(file_name(paths))).ok()?;
     let roots = roots(paths, &mut vec![]);
-    decode(Bytes(data.strip_prefix(FORMAT)?), &roots).map(Index::finish)
+    decode(Bytes(data.strip_prefix(FORMAT)?), &roots)
 }
 
 pub fn save(folder: &Path, paths: &[PathBuf], index: &Index) -> io::Result<()> {
@@ -150,7 +169,8 @@ fn encode(index: &Index) -> Vec<u8> {
         let flags = [
             (node.kind as u64, 4),
             (node.ty as u64, 3),
-            (u64::from(node.unread & UNREAD), 1),
+            ((node.unread & UNREAD != 0).into(), 1),
+            ((node.unread & ELSEWHERE != 0).into(), 1),
             ((node.what != What::NOTHING).into(), 1),
             ((node.copied != 0 && !node.dir()).into(), 1),
         ];
@@ -235,7 +255,7 @@ fn decode(mut data: Bytes, roots: &[Root]) -> Option<Index> {
         };
         let kind = *KINDS.get(part(4) as usize)?;
         let ty = *TYPES.get(part(3) as usize)?;
-        let unread = part(1) as u8;
+        let unread = part(1) as u8 * UNREAD | part(1) as u8 * ELSEWHERE;
         let what = match part(1) {
             0 => What::NOTHING,
             _ => What::from_number(*data.take(1)?.first()?)?,
@@ -422,6 +442,21 @@ mod tests {
         );
         assert_eq!((loaded.scanned, loaded.keep), (index.scanned, 6000));
         assert!(load(&kept, &paths[..1]).is_none());
+
+        // It also answers for a folder inside.
+        let repo = files.join("repo");
+        assert!(load_part(&kept, &repo).is_none());
+        let around = std::slice::from_ref(&files);
+        save(
+            &kept,
+            around,
+            &scan(around, None, &Arc::default(), None).unwrap(),
+        )
+        .unwrap();
+        let (part, _) = load_part(&kept, &repo).unwrap();
+        assert_eq!((part.path(0), part.files), (repo.clone(), 3));
+        assert!(load_part(&kept, &files).is_none());
+        fs::remove_file(kept.join(file_name(around))).unwrap();
 
         // A file that was cut short or damaged is never shown, and never a crash.
         let path = kept.join(file_name(&paths));

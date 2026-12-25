@@ -4,16 +4,18 @@ use crate::{
     mac::{self, bulk::Reader},
     scan::Entry,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::OsString,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
+    time::Instant,
 };
 
 /// More threads only wait for each other when macOS counts who shares a file.
@@ -25,46 +27,75 @@ static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 /// Asking about one file takes a while, so smaller ones that share a part count as all shared.
 const WORTH_ASKING: u64 = 1_000_000;
 
-/// What deleting something does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Weight {
-    /// The space it uses, with every file counted once.
-    pub bytes: u64,
-    /// The part of that nothing else uses.
-    pub back: u64,
+/// What comes back for any choice from things that were weighed together.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Weights {
+    /// What each gives back by itself.
+    alone: Vec<u64>,
+    /// Space that several of them share with nothing else, so all of them have to go.
+    together: Vec<(Box<[u32]>, u64)>,
 }
 
-/// Weighs all of these together, because some of them may only share space with each other.
-/// `seen` counts the files on the way. `None` when it was stopped.
-pub fn weigh(paths: &[PathBuf], seen: &AtomicU64, stop: &AtomicBool) -> Option<Weight> {
-    let scale = Mutex::new(Scale::default());
-    let mut files: HashMap<&Path, HashSet<OsString>> = HashMap::new();
+impl Weights {
+    /// What this one gives back by itself, if it was weighed.
+    pub fn alone(&self, item: usize) -> Option<u64> {
+        self.alone.get(item).copied()
+    }
+
+    /// What these give back together.
+    pub fn back(&self, chosen: impl Fn(usize) -> bool) -> u64 {
+        let alone = self.alone.iter().enumerate();
+        let alone = alone
+            .filter(|&(item, _)| chosen(item))
+            .map(|(_, back)| back);
+        let together = self.together.iter();
+        let together =
+            together.filter(|(items, _)| items.iter().all(|&item| chosen(item as usize)));
+        alone.sum::<u64>() + together.map(|(_, back)| back).sum::<u64>()
+    }
+}
+
+/// Weighs all of these, none of which is inside another. `seen` counts the files on the way.
+/// `None` when it takes longer than until then.
+pub fn weigh(items: &[PathBuf], seen: &AtomicU64, until: Option<Instant>) -> Option<Weights> {
+    let scale = Mutex::new(Scale::new(items.len()));
+    let mut files: HashMap<&Path, HashMap<OsString, u32>> = HashMap::new();
     let mut folders = vec![];
-    for path in paths {
+    for (item, path) in (0..).zip(items) {
         let Ok(info) = path.symlink_metadata() else {
             continue;
         };
         if info.is_dir() {
-            folders.push((path.clone(), info.dev()));
+            folders.push((path.clone(), info.dev(), item));
         } else if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
-            files.entry(folder).or_default().insert(name.to_owned());
+            files
+                .entry(folder)
+                .or_default()
+                .insert(name.to_owned(), item);
         }
     }
     let visit = Visit {
         scale: &scale,
         seen,
-        stop,
+        until,
     };
     POOL.scope(|scope| {
-        for (folder, device) in folders {
-            scope.spawn(move |scope| visit.folder(scope, folder, device, None));
+        for (folder, device, item) in folders {
+            scope.spawn(move |scope| visit.folder(scope, folder, device, Only::Everything(item)));
         }
         for (folder, names) in files {
             let device = folder.symlink_metadata().map_or(0, |info| info.dev());
-            scope.spawn(move |scope| visit.folder(scope, folder.to_owned(), device, Some(names)));
+            let folder = folder.to_owned();
+            scope.spawn(move |scope| visit.folder(scope, folder, device, Only::Files(names)));
         }
     });
-    (!stop.load(Relaxed)).then(|| scale.into_inner().unwrap().read())
+    (!visit.late()).then(|| scale.into_inner().unwrap().read())
+}
+
+/// What belongs to which item in a folder.
+enum Only {
+    Everything(u32),
+    Files(HashMap<OsString, u32>),
 }
 
 /// A file that shares its space, by any of its names.
@@ -75,45 +106,141 @@ struct Copy {
     copies: u32,
 }
 
+/// Names of one file, or files with the same space.
 #[derive(Clone, Copy)]
 struct Group {
     seen: u32,
     all: u32,
+    /// The items that these are in.
+    items: Set,
     of: Copy,
 }
 
-#[derive(Default)]
 struct Scale {
-    weight: Weight,
+    /// What comes back when all items of a set go.
+    back: Vec<u64>,
+    sets: Sets,
     /// Files with several names, by device and inode.
     names: HashMap<(u64, u64), Group>,
     /// Files that share all of their space, by device and the file they were copied from.
     copies: HashMap<(u64, u64), Group>,
 }
 
-fn count(groups: &mut HashMap<(u64, u64), Group>, key: (u64, u64), all: u32, of: Copy) {
-    let new = Group { seen: 0, all, of };
-    groups.entry(key).or_insert(new).seen += 1;
-}
-
 impl Scale {
-    fn read(mut self) -> Weight {
-        // A file is only gone with its last name.
-        for ((device, _), names) in self.names.drain() {
-            self.weight.bytes += names.of.bytes;
+    fn new(items: usize) -> Self {
+        Self {
+            back: vec![0; items],
+            sets: Sets::new(items),
+            names: HashMap::new(),
+            copies: HashMap::new(),
+        }
+    }
+
+    fn add(&mut self, items: Set, bytes: u64) {
+        let set = items as usize;
+        if set >= self.back.len() {
+            self.back.resize(set + 1, 0);
+        }
+        self.back[set] += bytes;
+    }
+
+    fn read(mut self) -> Weights {
+        // A file is only gone with its last name, and its space with the last file that uses it.
+        for ((device, _), names) in std::mem::take(&mut self.names) {
             if names.seen < names.all {
                 continue;
             }
             if names.of.copies > 1 {
                 let key = (device, names.of.clone);
-                count(&mut self.copies, key, names.of.copies, names.of);
+                let of = names.of;
+                count(
+                    &mut self.copies,
+                    &mut self.sets,
+                    key,
+                    of.copies,
+                    of,
+                    names.items,
+                );
             } else {
-                self.weight.back += names.of.bytes;
+                self.add(names.items, names.of.bytes);
             }
         }
-        let whole = self.copies.values().filter(|group| group.seen >= group.all);
-        self.weight.back += whole.map(|group| group.of.bytes).sum::<u64>();
-        self.weight
+        for group in std::mem::take(&mut self.copies).into_values() {
+            if group.seen >= group.all {
+                self.add(group.items, group.of.bytes);
+            }
+        }
+        let mut sets = self.sets.all.into_iter();
+        let mut back = self.back.into_iter();
+        let alone = back.by_ref().take(self.sets.items).collect();
+        let sets = sets.by_ref().skip(self.sets.items);
+        let mut together: Vec<_> = sets.zip(back).filter(|&(_, back)| back > 0).collect();
+        together.sort_unstable();
+        Weights { alone, together }
+    }
+}
+
+fn count(
+    groups: &mut HashMap<(u64, u64), Group>,
+    sets: &mut Sets,
+    key: (u64, u64),
+    all: u32,
+    of: Copy,
+    items: Set,
+) {
+    let new = Group {
+        seen: 0,
+        all,
+        items,
+        of,
+    };
+    let group = groups.entry(key).or_insert(new);
+    group.seen += 1;
+    group.items = sets.both(group.items, items);
+}
+
+/// A set of items, by its number. The first ones are each item by itself.
+type Set = u32;
+
+/// Every set of items that shares something. There are few, and very many files have the same.
+struct Sets {
+    items: usize,
+    all: Vec<Box<[u32]>>,
+    numbers: HashMap<Box<[u32]>, Set>,
+    both: HashMap<(Set, Set), Set>,
+}
+
+impl Sets {
+    fn new(items: usize) -> Self {
+        let all: Vec<Box<[u32]>> = (0..items as u32).map(|item| [item].into()).collect();
+        Self {
+            items,
+            numbers: all.iter().cloned().zip(0..).collect(),
+            all,
+            both: HashMap::new(),
+        }
+    }
+
+    /// The set with everything in either of these.
+    fn both(&mut self, a: Set, b: Set) -> Set {
+        if a == b {
+            return a;
+        }
+        let key = (a.min(b), a.max(b));
+        if let Some(&both) = self.both.get(&key) {
+            return both;
+        }
+        let mut items = [&*self.all[a as usize], &*self.all[b as usize]].concat();
+        items.sort_unstable();
+        items.dedup();
+        let items: Box<[u32]> = items.into();
+        let next = self.all.len() as Set;
+        let set = *self.numbers.entry(items.clone()).or_insert(next);
+        if set == next {
+            self.all.push(items);
+        }
+        self.both.insert(key, set);
+        set
     }
 }
 
@@ -121,37 +248,41 @@ impl Scale {
 struct Visit<'a> {
     scale: &'a Mutex<Scale>,
     seen: &'a AtomicU64,
-    stop: &'a AtomicBool,
+    until: Option<Instant>,
 }
 
 impl<'a> Visit<'a> {
-    /// Adds everything in a folder, or only the files with these names.
-    fn folder(
-        self,
-        scope: &rayon::Scope<'a>,
-        path: PathBuf,
-        device: u64,
-        only: Option<HashSet<OsString>>,
-    ) {
+    fn late(self) -> bool {
+        self.until.is_some_and(|until| Instant::now() > until)
+    }
+
+    fn folder(self, scope: &rayon::Scope<'a>, path: PathBuf, device: u64, only: Only) {
+        type Shared = Vec<(u64, u32, Copy, u32)>;
         thread_local! {
-            static BUFFERS: RefCell<(Reader, Vec<(u64, u32, Copy)>)> = RefCell::default();
+            static BUFFERS: RefCell<(Reader, Shared)> = RefCell::default();
         }
-        if self.stop.load(Relaxed) {
+        if self.late() {
             return;
         }
         BUFFERS.with_borrow_mut(|(reader, shared)| {
             shared.clear();
-            let mut weight = Weight::default();
+            let mut own: HashMap<u32, u64> = HashMap::new();
             let mut files = 0;
             // What can't be read stays out, so there is never less space than this says.
             reader
                 .read(&path, true, |e: Entry| {
-                    if e.offline || only.as_ref().is_some_and(|names| !names.contains(e.name)) {
+                    let item = match &only {
+                        Only::Everything(item) => Some(item),
+                        Only::Files(names) => names.get(e.name),
+                    };
+                    let Some(&item) = item.filter(|_| !e.offline) else {
                         return;
-                    }
+                    };
                     if e.dir {
                         let folder = path.join(e.name);
-                        scope.spawn(move |scope| self.folder(scope, folder, device, None));
+                        scope.spawn(move |scope| {
+                            self.folder(scope, folder, device, Only::Everything(item));
+                        });
                         return;
                     }
                     files += 1;
@@ -161,11 +292,10 @@ impl<'a> Visit<'a> {
                             clone: e.clone,
                             copies: e.copies,
                         };
-                        shared.push((e.inode, e.links, copy));
+                        shared.push((e.inode, e.links, copy, item));
                         return;
                     }
-                    weight.bytes += e.allocated;
-                    weight.back += match e.partly {
+                    *own.entry(item).or_default() += match e.partly {
                         false => e.allocated,
                         true if e.allocated < WORTH_ASKING => 0,
                         true => mac::exclusive(&path.join(e.name)).unwrap_or_default(),
@@ -174,15 +304,17 @@ impl<'a> Visit<'a> {
                 .ok();
             self.seen.fetch_add(files, Relaxed);
             let mut scale = self.scale.lock().unwrap();
-            scale.weight.bytes += weight.bytes;
-            scale.weight.back += weight.back;
-            for &(inode, links, copy) in &*shared {
-                if links > 1 {
-                    count(&mut scale.names, (device, inode), links, copy);
+            let scale = &mut *scale;
+            for (item, back) in own {
+                scale.add(item, back);
+            }
+            for &(inode, links, copy, item) in &*shared {
+                let (groups, key, all) = if links > 1 {
+                    (&mut scale.names, inode, links)
                 } else {
-                    scale.weight.bytes += copy.bytes;
-                    count(&mut scale.copies, (device, copy.clone), copy.copies, copy);
-                }
+                    (&mut scale.copies, copy.clone, copy.copies)
+                };
+                count(groups, &mut scale.sets, (device, key), all, copy, item);
             }
         });
     }
@@ -194,10 +326,8 @@ mod tests {
     use crate::testing;
     use std::fs;
 
-    fn back(paths: &[&PathBuf]) -> (u64, u64) {
-        let paths: Vec<_> = paths.iter().map(|&path| path.clone()).collect();
-        let weight = weigh(&paths, &AtomicU64::default(), &AtomicBool::default()).unwrap();
-        (weight.bytes, weight.back)
+    fn weights(items: &[PathBuf]) -> Weights {
+        weigh(items, &AtomicU64::default(), None).unwrap()
     }
 
     #[test]
@@ -211,14 +341,22 @@ mod tests {
         fs::hard_link(store.join("shared"), project.join("shared")).unwrap();
         fs::hard_link(store.join("shared"), project.join("inside/again")).unwrap();
         fs::write(project.join("own"), vec![3; 4096]).unwrap();
-        assert_eq!(back(&[&project]), (45_056, 4096));
-        assert_eq!(back(&[&store]), (49_152, 8192));
-        assert_eq!(back(&[&store, &project]), (53_248, 53_248));
+        fs::write(root.join("file"), vec![4; 4096]).unwrap();
+        let items = [store, project.clone(), root.join("file"), root.join("none")];
+        let all = weights(&items);
         assert_eq!(
-            back(&[&project.join("own"), &root.join("none")]),
-            (4096, 4096)
+            [0, 1, 2, 3].map(|item| all.alone(item).unwrap()),
+            [8192, 4096, 4096, 0]
         );
-        assert_eq!(back(&[&project.join("shared")]), (40_960, 0));
+        assert_eq!(all.back(|item| item < 2), 53_248);
+        assert_eq!(all.back(|item| item > 0), 8192);
+        assert_eq!(all.back(|_| true), 57_344);
+        // One name of three isn't enough.
+        assert_eq!(weights(&[project.join("shared")]).alone(0), Some(0));
+        assert_eq!(
+            weigh(&items, &AtomicU64::default(), Some(Instant::now())),
+            None
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -226,27 +364,30 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn copies_come_back_together() {
         let root = testing::folder("weigh-copies");
-        let (cache, project) = (root.join("cache"), root.join("project"));
+        let [cache, one, two] = ["cache", "one", "two"].map(|name| root.join(name));
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("package"), vec![1; 2_000_000]).unwrap();
         fs::write(cache.join("other"), vec![2; 40_960]).unwrap();
-        let copied = std::process::Command::new("/bin/cp")
-            .args(["-c", "-R"])
-            .args([&cache, &project])
-            .status();
-        assert!(copied.unwrap().success());
-        let all = back(&[&cache]).0;
-        assert_eq!(back(&[&cache]), (all, 0));
-        assert_eq!(back(&[&project]), (all, 0));
-        assert_eq!(back(&[&cache, &project]).1, all);
+        let all = weights(std::slice::from_ref(&cache)).alone(0).unwrap();
+        assert!(all >= 2_040_960);
+        for copy in [&one, &two] {
+            let copied = std::process::Command::new("/bin/cp")
+                .args(["-c", "-R"])
+                .args([&cache, copy])
+                .status();
+            assert!(copied.unwrap().success());
+        }
+        let items = [cache, one.clone(), two];
+        let shared = weights(&items);
+        assert_eq!([0, 1, 2].map(|item| shared.alone(item)), [Some(0); 3]);
+        assert_eq!(shared.back(|item| item != 1), 0);
+        assert_eq!(shared.back(|_| true), all);
         // Only the part that was changed is this one's own.
-        let changed = fs::File::options()
-            .write(true)
-            .open(project.join("package"));
+        let changed = fs::File::options().write(true).open(one.join("package"));
         let changed = changed.unwrap();
         std::os::unix::fs::FileExt::write_all_at(&changed, &[9; 4096], 0).unwrap();
         changed.sync_all().unwrap();
-        let own = back(&[&project]).1;
+        let own = weights(&items).alone(1).unwrap();
         assert!((4096..200_000).contains(&own), "{own}");
         fs::remove_dir_all(root).unwrap();
     }

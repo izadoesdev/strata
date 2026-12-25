@@ -145,9 +145,40 @@ pub fn save(paths: &[PathBuf], index: &Index) {
     }
 }
 
-/// Brings results up to date with what macOS says changed since. `None` when it can't tell, or
-/// when reading everything again is quicker.
-pub fn catch_up(index: &Index, progress: &Arc<Progress>) -> Option<Index> {
+/// Results for these places as they are now, in the quickest way there is. `shortest` is for when
+/// all files from that length have to be listed one by one.
+pub fn look(
+    paths: &[PathBuf],
+    fresh: bool,
+    shortest: Option<u64>,
+    progress: &Arc<Progress>,
+) -> Result<Index, String> {
+    let fits = |index: &Index| shortest.is_none_or(|shortest| index.keep <= shortest);
+    if !fresh && let Some(folder) = saved::folder() {
+        let whole = saved::load(&folder, paths).filter(fits);
+        if let Some(index) = whole.and_then(|index| catch_up(&index, vec![], progress)) {
+            save(paths, &index);
+            return Ok(index);
+        }
+        if let [path] = paths
+            && let Some((index, again)) = saved::load_part(&folder, path)
+            && fits(&index)
+            && let Some(index) = catch_up(&index, again, progress)
+        {
+            return Ok(index);
+        }
+    }
+    let index = scan::scan(paths, None, progress, None)?;
+    if fits(&index) {
+        save(paths, &index);
+        return Ok(index);
+    }
+    scan::scan(paths, shortest, progress, None)
+}
+
+/// Brings results up to date with what macOS says changed since, and with `more` that did. `None`
+/// when it can't tell, or when reading everything again is quicker.
+pub fn catch_up(index: &Index, more: Vec<Change>, progress: &Arc<Progress>) -> Option<Index> {
     let behind = mac::watch::now().checked_sub(index.event)?;
     // macOS answers after about 150 ms, and gets through 250,000 changes a second.
     let answer = Duration::from_millis(150) + Duration::from_micros(behind.saturating_mul(4));
@@ -176,7 +207,7 @@ pub fn catch_up(index: &Index, progress: &Arc<Progress>) -> Option<Index> {
         }
     }
     // Someone may have let Strata read these since.
-    note(&mut changes, index.unread());
+    note(&mut changes, more.into_iter().chain(index.unread()));
     let updated = scan::refresh(index, take(&mut changes), progress).ok()?;
     let mut index = updated.unwrap_or_else(|| index.clone());
     index.event = event;
@@ -433,7 +464,7 @@ impl Worker {
             self.status.updating = true;
             self.show(index, vec![]);
             self.tell_status();
-            let updated = catch_up(&self.index, &self.progress(false));
+            let updated = catch_up(&self.index, vec![], &self.progress(false));
             self.status.updating = false;
             if let Some(index) = updated {
                 self.replace(index);
@@ -851,7 +882,7 @@ mod tests {
         fs::remove_file(folder.join("old")).unwrap();
         // macOS writes changes down after a moment.
         thread::sleep(Duration::from_secs(2));
-        let now = catch_up(&before, &Arc::default()).unwrap();
+        let now = catch_up(&before, vec![], &Arc::default()).unwrap();
         let fresh = scan::scan(&paths, None, &Arc::default(), None).unwrap();
         assert_eq!((now.files, now.total()), (fresh.files, fresh.total()));
         assert!(now.event > before.event);

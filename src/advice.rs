@@ -5,16 +5,20 @@ use crate::{
     git::{self, State},
     index::{Index, LISTED},
     known::{Back, What},
-    text::{days_ago, place, span, when},
-    weigh::Weight,
+    memory::Memory,
+    text::{days_ago, place, span, unix_now, when},
+    weigh::{Weights, weigh},
 };
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
+    sync::{LazyLock, atomic::AtomicU64},
+    time::Instant,
 };
 
 /// Days without a change before what a project's tools made counts as left behind.
@@ -24,110 +28,162 @@ const TREE_RESTING: u32 = 7;
 /// The same for a repository that is on a server too.
 const FORGOTTEN: u32 = 180;
 
+/// How many checkouts to ask Git about at once. More of them only wait for each other.
+const GITS: usize = 6;
+static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(GITS);
+    pool.build().expect("a few threads")
+});
+
+/// Whether something can go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    /// Nothing needs it, and nothing is lost.
+    Safe,
+    /// Nothing is lost, but someone or something may still need it.
+    Check,
+    /// Something in it is nowhere else.
+    OnlyCopy,
+}
+
 /// What Strata thinks of something that takes space.
 #[derive(Clone, Debug)]
 pub struct Advice {
     pub id: u32,
     /// What it is.
     pub name: &'static str,
-    /// Nothing is lost and nothing stops working when it goes.
-    pub safe: bool,
+    pub verdict: Verdict,
     /// Why, or why not.
     pub why: String,
     /// The command that makes it again, when it takes one.
     pub back: Option<String>,
     /// The command to clean it with, when that is better than moving it to the Trash.
     pub tool: Option<&'static str>,
-    /// How much really comes back, once that is known.
-    pub weight: Option<Weight>,
 }
 
-impl Advice {
-    /// The space to expect from this. Until it is weighed, that is what it takes.
-    pub fn frees(&self, index: &Index) -> u64 {
-        self.weight
-            .map_or(index[self.id].bytes, |weight| weight.back)
-    }
+/// The ones that are safe, which always come first.
+pub fn safe(advice: &[Advice]) -> impl Iterator<Item = &Advice> {
+    let safe = |advice: &&Advice| advice.verdict == Verdict::Safe;
+    advice.iter().take_while(safe)
 }
 
-/// Looks at everything that could go, the largest first. Something counts as left behind when it
-/// hasn't changed for this many days, or for as long as is usual for what it is.
-pub fn advise(index: &Index, busy: &Busy, resting: Option<u32>) -> Vec<Advice> {
-    let judge = Judge {
-        index,
-        busy,
-        resting,
-    };
-    let worth = |id: u32| index[id].bytes >= LISTED && !index[id].incomplete();
-    let checkouts: Vec<_> = index.projects.keys().copied().collect();
-    let mut advice: Vec<_> = checkouts
-        .into_par_iter()
-        .filter(|&id| worth(id))
-        .filter_map(|id| judge.checkout(id))
-        .collect();
+/// What a judgement goes by.
+pub struct Judge<'index> {
+    index: &'index Index,
+    busy: Busy,
+    /// What Git said about checkouts that haven't changed since, for example.
+    memory: Memory,
+    before: Option<u32>,
+}
 
-    // What is in a worktree goes with it, or needs a better reason than the worktree.
-    let trees: HashMap<u32, bool> = advice.iter().map(|tree| (tree.id, tree.safe)).collect();
-    let tree = |mut id: u32| loop {
-        id = index[id].parent;
-        match trees.get(&id) {
-            Some(&safe) if index[id].what == What::WORKTREE => break Some(safe),
-            _ if index[id].parent == id => break None,
-            _ => {}
+/// What Git says about a checkout.
+#[derive(Serialize, Deserialize)]
+struct Checked {
+    /// Something that nothing else has.
+    lost: Option<String>,
+    branch: Option<String>,
+}
+
+impl<'index> Judge<'index> {
+    /// Judges by what is running now. Things count as left behind when they haven't changed since
+    /// `before`. Without a time, that depends on what they are.
+    pub fn new(index: &'index Index, before: Option<u32>) -> Self {
+        Self {
+            index,
+            busy: Busy::now(),
+            memory: Memory::open("judged"),
+            before,
         }
-    };
-    let ids = index.suggestions.iter().copied();
-    let ids: Vec<_> = ids
-        .filter(|&id| worth(id) && tree(id) != Some(true))
-        .collect();
-    let kept = judge.kept(&ids);
-    let rest = ids.par_iter().filter(|id| !kept.contains(id));
-    let rest: Vec<_> = rest
-        .map(|&id| judge.made(id))
-        .filter(|advice| advice.safe || tree(advice.id).is_none())
-        .collect();
-    advice.extend(rest);
-    advice.extend(judge.installers());
-    advice.sort_unstable_by_key(|advice| index[advice.id].rank());
-    advice
-}
-
-/// What there is to say about this one thing, whatever it is. `None` when it is someone's own.
-pub fn explain(index: &Index, busy: &Busy, id: u32) -> Option<Advice> {
-    let judge = Judge {
-        index,
-        busy,
-        resting: None,
-    };
-    if index[id].what.checkout() {
-        return judge.checkout(id);
     }
-    let known = index[id].what.known()?;
-    let known_to_go = !matches!(known.back, Back::Keep | Back::Each);
-    (known_to_go && judge.kept(&[id]).is_empty()).then(|| judge.made(id))
-}
 
-struct Judge<'a> {
-    index: &'a Index,
-    busy: &'a Busy,
-    resting: Option<u32>,
-}
+    /// Looks at everything that could go: what is safe first, and the largest first of each.
+    pub fn all(&self) -> Vec<Advice> {
+        POOL.install(|| self.everything())
+    }
 
-impl Judge<'_> {
+    fn everything(&self) -> Vec<Advice> {
+        let index = self.index;
+        let worth = |id: u32| index[id].bytes >= LISTED && !index[id].incomplete();
+        let checkouts: Vec<_> = index.projects.keys().copied().collect();
+        let mut advice: Vec<_> = checkouts
+            .into_par_iter()
+            .filter(|&id| worth(id))
+            .filter_map(|id| self.checkout(id))
+            .collect();
+
+        // What is in a worktree goes with it, or needs a better reason than the worktree.
+        let trees = advice.iter().map(|tree| (tree.id, tree.verdict));
+        let trees: HashMap<u32, Verdict> = trees.collect();
+        let tree = |mut id: u32| loop {
+            id = index[id].parent;
+            match trees.get(&id) {
+                Some(&verdict) if index[id].what == What::WORKTREE => break Some(verdict),
+                _ if index[id].parent == id => break None,
+                _ => {}
+            }
+        };
+        let ids = index.suggestions.iter().copied();
+        let ids: Vec<_> = ids
+            .filter(|&id| worth(id) && tree(id) != Some(Verdict::Safe))
+            .collect();
+        let kept = self.kept(&ids);
+        let rest = ids.par_iter().filter(|id| !kept.contains(id));
+        let rest: Vec<_> = rest
+            .map(|&id| self.made(id))
+            .filter(|advice| advice.verdict == Verdict::Safe || tree(advice.id).is_none())
+            .collect();
+        advice.extend(rest);
+        advice.extend(self.installers());
+        advice.sort_unstable_by_key(|advice| (advice.verdict, index[advice.id].rank()));
+        advice
+    }
+
+    /// How much comes back for any choice from what is safe, which are the first of these. That
+    /// can take a while, but only once a day. `None` when it takes longer than until then.
+    pub fn weigh(
+        &self,
+        advice: &[Advice],
+        seen: &AtomicU64,
+        until: Option<Instant>,
+    ) -> Option<Weights> {
+        let ids: Vec<_> = safe(advice).map(|advice| advice.id).collect();
+        let about = |&id: &u32| {
+            let node = &self.index[id];
+            (node.inode, node.changed, node.bytes, node.amount)
+        };
+        let about: Vec<_> = ids.iter().map(about).collect();
+        // Files elsewhere can start or stop sharing their space at any time.
+        let today = unix_now() / 86_400;
+        let question = format!("weights {today} {about:?}");
+        let paths: Vec<_> = ids.iter().map(|&id| self.index.path(id)).collect();
+        let memory = &self.memory;
+        memory.ask(question, || weigh(&paths, seen, until))
+    }
+
+    /// Everything there is to say about one thing. `None` when it is someone's own.
+    pub fn one(&self, id: u32) -> Option<Advice> {
+        if self.index[id].what.checkout() {
+            return self.checkout(id);
+        }
+        let known = self.index[id].what.known()?;
+        let can_go = !matches!(known.back, Back::Keep | Back::Each);
+        (can_go && self.kept(&[id]).is_empty()).then(|| self.made(id))
+    }
+
     fn advice(&self, id: u32, name: &'static str) -> Advice {
         Advice {
             id,
             name,
-            safe: false,
+            verdict: Verdict::Check,
             why: String::new(),
             back: None,
             tool: None,
-            weight: None,
         }
     }
 
     fn rested(&self, changed: u32, usual: u32) -> bool {
-        changed != 0 && changed < days_ago(self.resting.unwrap_or(usual))
+        changed != 0 && changed < self.before.unwrap_or_else(|| days_ago(usual))
     }
 
     fn checkout(&self, id: u32) -> Option<Advice> {
@@ -137,43 +193,67 @@ impl Judge<'_> {
             return self.repository(id, &path, project.changed);
         }
         let mut advice = self.advice(id, "Git worktree");
-        let state = match (self.busy.who(&path), git::state(&path)) {
-            (Some(program), _) if program.shell => {
-                advice.why = "A terminal is open in it.".into();
-                return Some(advice);
-            }
-            (Some(program), _) => {
-                advice.why = format!("{} is using it.", program.name);
-                return Some(advice);
-            }
-            (_, Err(reason)) => {
-                advice.why = format!("{reason}.");
-                return Some(advice);
-            }
-            (None, Ok(state)) => state,
-        };
-        if let Some(lost) = self.lost(id, &path, &state) {
+        if let Some(program) = self.busy.who(&path) {
+            advice.why = if program.shell {
+                "A terminal is open in it.".into()
+            } else {
+                format!("{} is using it.", program.name)
+            };
+            return Some(advice);
+        }
+        let checked = self.checked(id, &path);
+        if let Some(lost) = checked.lost {
+            advice.verdict = Verdict::OnlyCopy;
             advice.why = lost;
             return Some(advice);
         }
-        let commit = match &state.branch {
+        let commit = match &checked.branch {
             Some(branch) => format!("“{branch}” stays in the repository"),
             None => "other branches have its last commit".into(),
         };
-        let start = state.branch.as_deref().unwrap_or("--detach");
+        let start = checked.branch.as_deref().unwrap_or("--detach");
         advice.back = Some(format!("git worktree add {} {start}", place(&path)));
-        advice.safe = self.rested(project.changed, TREE_RESTING);
-        advice.why = if advice.safe {
-            let idle = span(project.changed);
-            format!("Unchanged for {idle}. Everything is committed, and {commit}.")
+        let since = if self.rested(project.changed, TREE_RESTING) {
+            advice.verdict = Verdict::Safe;
+            format!("Unchanged for {}.", span(project.changed))
         } else {
-            let last = when(project.changed);
-            format!("You changed it {last}. Everything is committed, and {commit}.")
+            format!("You changed it {}.", when(project.changed))
         };
+        advice.why = format!("{since} Everything is committed, and {commit}.");
         Some(advice)
     }
 
-    /// What nothing but this worktree has.
+    fn checked(&self, id: u32, path: &Path) -> Checked {
+        let mut problem = None;
+        let question = self.question("checkout", id, path);
+        let checked = self.memory.ask(question, || match git::state(path) {
+            Ok(state) => Some(Checked {
+                lost: self.lost(id, path, &state),
+                branch: state.branch,
+            }),
+            Err(reason) => {
+                problem = Some(format!("{reason}."));
+                None
+            }
+        });
+        checked.unwrap_or_else(|| Checked {
+            lost: problem,
+            branch: None,
+        })
+    }
+
+    /// Changes with anything that Git would answer differently about.
+    fn question(&self, about: &str, id: u32, path: &Path) -> String {
+        let node = &self.index[id];
+        let files = (node.inode, node.changed, node.bytes, node.amount);
+        format!(
+            "{about} {} {files:?} {:?}",
+            path.display(),
+            git::stamp(path)
+        )
+    }
+
+    /// What nothing but this checkout has.
     fn lost(&self, id: u32, path: &Path, state: &State) -> Option<String> {
         let changes = state.changed + state.untracked;
         if changes > 0 {
@@ -245,13 +325,17 @@ impl Judge<'_> {
         if !self.rested(changed, FORGOTTEN) || self.busy.who(path).is_some() {
             return None;
         }
-        let state = git::state(path).ok()?;
-        let safe = !state.empty
-            && state.stashed == 0
-            && !git::has_worktrees(path)
-            && self.lost(id, path, &state).is_none()
-            && git::unpushed(path) == Some(0);
-        let remote = git::remote(path).filter(|_| safe)?;
+        let question = self.question("repository", id, path);
+        let remote: Option<Option<String>> = self.memory.ask(question, || {
+            let state = git::state(path).ok()?;
+            let elsewhere = !state.empty
+                && state.stashed == 0
+                && !git::has_worktrees(path)
+                && self.lost(id, path, &state).is_none()
+                && git::unpushed(path) == Some(0);
+            Some(git::remote(path).filter(|_| elsewhere))
+        });
+        let remote = remote.flatten()?;
         let mut advice = self.advice(id, "Git repository");
         advice.why = format!("Unchanged for {}, and all of it is pushed.", span(changed));
         advice.back = Some(format!("git clone {remote}"));
@@ -272,7 +356,11 @@ impl Judge<'_> {
         }
         let kept = checkouts.into_par_iter().flat_map_iter(|(checkout, ids)| {
             let paths: Vec<_> = ids.iter().map(|&id| self.index.path(id)).collect();
-            let kept = git::tracked(&self.index.path(checkout), &paths);
+            let checkout = self.index.path(checkout);
+            let question = format!("tracked {paths:?} {:?}", git::stamp(&checkout));
+            let kept: Option<Vec<PathBuf>> = self
+                .memory
+                .ask(question, || git::tracked(&checkout, &paths));
             let ids = ids.into_iter().zip(paths);
             ids.filter(move |(_, path)| kept.as_ref().is_none_or(|kept| kept.contains(path)))
                 .map(|(id, _)| id)
@@ -299,32 +387,29 @@ impl Judge<'_> {
             self.part_of_project(&mut advice, known.back);
             return advice;
         }
+        use Verdict::*;
         let who = self.busy.who(&self.index.path(id));
-        let (safe, why) = match known.back {
-            _ if let Some(program) = who => (false, format!("{} is using it.", program.name)),
-            Back::Itself => (true, "Whatever made it makes it again.".into()),
-            Back::Download => (true, "It downloads again when something needs it.".into()),
+        let (verdict, why) = match known.back {
+            _ if let Some(program) = who => (Check, format!("{} is using it.", program.name)),
+            Back::Itself => (Safe, "Whatever made it makes it again.".into()),
+            Back::Download => (Safe, "It downloads again when something needs it.".into()),
             Back::Run(command) => {
                 advice.back = Some(command.into());
-                (
-                    false,
-                    "What uses it stops working until you get it again.".into(),
-                )
+                let why = "What uses it stops working until you get it again.";
+                (Check, why.into())
             }
             Back::Tool(command) => {
                 advice.tool = Some(command);
-                (
-                    false,
-                    "Its own command cleans it without breaking anything.".into(),
-                )
+                let why = "Its own command cleans it without breaking anything.";
+                (Check, why.into())
             }
-            _ => (false, "It doesn’t come back.".into()),
+            _ => (OnlyCopy, "It doesn’t come back.".into()),
         };
-        advice.safe = safe;
+        advice.verdict = verdict;
         advice.why = match (who, known.note) {
             (Some(_), _) | (_, "") => why,
             // A note says more than what goes for everything like it.
-            (None, note) if safe => note.into(),
+            (None, note) if verdict == Safe => note.into(),
             (None, note) => format!("{why} {note}"),
         };
         advice
@@ -352,7 +437,9 @@ impl Judge<'_> {
         };
         let changed = newest.max(self.index[id].changed);
         let rested = self.rested(changed, RESTING);
-        advice.safe = used.is_none() && listed && rested;
+        if used.is_none() && listed && rested {
+            advice.verdict = Verdict::Safe;
+        }
         advice.why = if let Some(program) = used {
             format!("{} is running in this project.", program.name)
         } else if !listed {
@@ -425,26 +512,24 @@ fn output(path: &Path) -> bool {
     ) || matches!(extension, "log" | "pyc" | "tsbuildinfo" | "egg-info")
 }
 
-/// The things to delete to get this much back: the ones that nobody would miss first.
-pub fn enough(index: &Index, advice: &[Advice], wanted: u64) -> Vec<u32> {
-    let mut safe: Vec<_> = advice.iter().filter(|advice| advice.safe).collect();
+/// Which of the safe ones to delete to get this much back: those that nobody would miss first.
+pub fn enough(advice: &[Advice], weights: &Weights, wanted: u64) -> Vec<usize> {
+    let mut safe: Vec<_> = (0..safe(advice).count()).collect();
     // A few large ones are easier to agree with than many small ones.
-    safe.sort_unstable_by_key(|advice| (advice.back.is_some(), Reverse(advice.frees(index))));
-    let mut found = 0;
+    safe.sort_by_key(|&i| (advice[i].back.is_some(), Reverse(weights.alone(i))));
     let mut chosen = vec![];
-    for advice in safe {
-        if found >= wanted {
+    for i in safe {
+        if weights.back(|i| chosen.contains(&i)) >= wanted {
             break;
         }
-        found += advice.frees(index);
-        chosen.push(advice.id);
+        chosen.push(i);
     }
     chosen
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Verdict::*, *};
     use crate::{
         git::tests::{git, repository},
         scan::scan,
@@ -460,9 +545,15 @@ mod tests {
     }
 
     /// What Strata says about everything in a folder, by path.
-    fn judge(root: &Path, busy: &Busy) -> HashMap<String, Advice> {
+    fn judge(root: &Path, busy: Busy) -> HashMap<String, Advice> {
         let index = scan(&[root.to_owned()], None, &Arc::default(), None).unwrap();
-        let advice = advise(&index, busy, None).into_iter();
+        let judge = Judge {
+            index: &index,
+            busy,
+            memory: Memory::default(),
+            before: None,
+        };
+        let advice = judge.all().into_iter();
         let named = advice.map(|advice| {
             let path = index.path(advice.id);
             let path = path.strip_prefix(root).unwrap();
@@ -489,28 +580,31 @@ mod tests {
         testing::rest(&root, 60);
         write(new.join("index.js"), 10);
 
-        let found = judge(&root, &Busy::default());
+        let found = judge(&root, Busy::default());
         let packages = &found["old/node_modules"];
         assert!(
-            packages.safe && packages.why.contains("2 months"),
+            packages.verdict == Safe && packages.why.contains("2 months"),
             "{packages:?}"
         );
         assert_eq!(packages.back.as_deref(), Some("bun install"));
         let recent = &found["new/node_modules"];
-        assert!(!recent.safe && recent.why.contains("today"), "{recent:?}");
+        assert!(
+            recent.verdict == Check && recent.why.contains("today"),
+            "{recent:?}"
+        );
         assert!(found.keys().all(|path| !path.starts_with("tool")));
-        assert!(found["Library/Caches/com.example"].safe);
+        assert_eq!(found["Library/Caches/com.example"].verdict, Safe);
         let browsers = &found["Library/Caches/ms-playwright"];
-        assert!(!browsers.safe && browsers.back.is_some());
+        assert!(browsers.verdict == Check && browsers.back.is_some());
         let store = &found[".cache/uv"];
-        assert!(!store.safe && store.tool == Some("uv cache clean"));
+        assert!(store.verdict == Check && store.tool == Some("uv cache clean"));
         let conversations = &found[".codex/sessions"];
-        assert!(!conversations.safe && conversations.why.contains("opened again"));
+        assert!(conversations.verdict == OnlyCopy && conversations.why.contains("opened again"));
 
         // Nothing says which versions to install again.
         fs::remove_file(old.join("bun.lock")).unwrap();
-        let found = judge(&root, &Busy::default());
-        assert!(!found["old/node_modules"].safe);
+        let found = judge(&root, Busy::default());
+        assert_eq!(found["old/node_modules"].verdict, Check);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -524,19 +618,22 @@ mod tests {
         let busy = |place: &str, name: &str| {
             let mut busy = Busy::default();
             busy.note(name, &root.join(place));
-            judge(&root, &busy)
+            judge(&root, busy)
         };
         let shell = busy("site", "/bin/zsh");
-        assert!(shell["site/node_modules"].safe);
+        assert_eq!(shell["site/node_modules"].verdict, Safe);
         let server = busy("site", "/usr/local/bin/node");
         let packages = &server["site/node_modules"];
         assert_eq!(
-            (packages.safe, &*packages.why),
-            (false, "node is running in this project.")
+            (packages.verdict, &*packages.why),
+            (Check, "node is running in this project.")
         );
         let app = "/Applications/Example.app/Contents/MacOS/Example";
         let cache = &busy("Library/Caches/com.example/data", app)["Library/Caches/com.example"];
-        assert_eq!((cache.safe, &*cache.why), (false, "Example is using it."));
+        assert_eq!(
+            (cache.verdict, &*cache.why),
+            (Check, "Example is using it.")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -572,19 +669,19 @@ mod tests {
 
         let mut busy = Busy::default();
         busy.note("/bin/zsh", &root.join("open"));
-        let found = judge(&root, &busy);
-        for (name, safe, why) in [
-            ("clean", true, "Everything is committed, and “clean” stays"),
-            ("same", true, "Everything is committed"),
-            ("built", true, "Everything is committed"),
-            ("secret", false, ".env is only here"),
-            ("changed", false, "2 changes aren’t committed"),
-            ("recent", false, "You changed it today"),
-            ("open", false, "A terminal is open in it"),
+        let found = judge(&root, busy);
+        for (name, verdict, why) in [
+            ("clean", Safe, "Everything is committed, and “clean” stays"),
+            ("same", Safe, "Everything is committed"),
+            ("built", Safe, "Everything is committed"),
+            ("secret", OnlyCopy, ".env is only here"),
+            ("changed", OnlyCopy, "2 changes aren’t committed"),
+            ("recent", Check, "You changed it today"),
+            ("open", Check, "A terminal is open in it"),
         ] {
             let tree = &found[name];
             assert!(
-                tree.safe == safe && tree.why.contains(why),
+                tree.verdict == verdict && tree.why.contains(why),
                 "{name}: {tree:?}"
             );
         }
@@ -597,7 +694,7 @@ mod tests {
         );
         // This goes with its worktree. The other one is worth it by itself.
         assert!(!found.contains_key("built/node_modules"));
-        assert!(found["changed/app/node_modules"].safe);
+        assert_eq!(found["changed/app/node_modules"].verdict, Safe);
         // Someone put these in Git.
         assert!(found.keys().all(|path| !path.contains("vendor")));
         // Others need this one, and not all of it is on the server.
@@ -621,10 +718,12 @@ mod tests {
         fs::write(root.join("secret/.env"), "KEY=1").unwrap();
         testing::rest(&root, 400);
         fs::write(root.join("recent/main.js"), "1").unwrap();
-        let found = judge(&root, &Busy::default());
+        let found = judge(&root, Busy::default());
         assert_eq!(found.keys().collect::<Vec<_>>(), ["pushed"]);
         let pushed = &found["pushed"];
-        assert!(!pushed.safe && pushed.back.as_deref().unwrap().starts_with("git clone "));
+        assert!(
+            pushed.verdict == Check && pushed.back.as_deref().unwrap().starts_with("git clone ")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -637,10 +736,18 @@ mod tests {
         write(root.join("Library/Caches/two/data"), 2 * LARGE);
         testing::rest(&root, 60);
         let index = scan(&[root.clone()], None, &Arc::default(), None).unwrap();
-        let advice = advise(&index, &Busy::default(), None);
+        let judge = Judge {
+            index: &index,
+            busy: Busy::default(),
+            memory: Memory::default(),
+            before: None,
+        };
+        let advice = judge.all();
+        let paths: Vec<_> = advice.iter().map(|advice| index.path(advice.id)).collect();
+        let weights = judge.weigh(&advice, &AtomicU64::default(), None).unwrap();
         let names = |wanted| {
-            let chosen = enough(&index, &advice, wanted).into_iter();
-            let names = chosen.map(|id| index.name(id).to_str().unwrap().to_owned());
+            let chosen = enough(&advice, &weights, wanted).into_iter();
+            let names = chosen.map(|i| paths[i].file_name().unwrap().to_str().unwrap());
             names.collect::<Vec<_>>()
         };
         assert_eq!(names(2_000_000), ["two"]);

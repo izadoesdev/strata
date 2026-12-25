@@ -20,6 +20,46 @@ pub fn bytes(n: u64) -> String {
     format!("{value:.decimals$} {unit}")
 }
 
+/// The opposite: 500MB, 1.5 GB, 2GiB or a number of bytes.
+pub fn parse_bytes(text: &str) -> Option<u64> {
+    let (number, unit) = split(text)?;
+    let factor: f64 = match unit.as_str() {
+        "" | "b" => 1.,
+        "k" | "kb" => 1e3,
+        "m" | "mb" => 1e6,
+        "g" | "gb" => 1e9,
+        "t" | "tb" => 1e12,
+        "kib" => 1024.,
+        "mib" => 1_048_576.,
+        "gib" => 1_073_741_824.,
+        "tib" => 1_099_511_627_776.,
+        _ => return None,
+    };
+    Some((number * factor) as u64)
+}
+
+/// The time this long ago, in Unix seconds: 12h, 30d, 2w, 6mo or 1y.
+pub fn parse_ago(text: &str) -> Option<u32> {
+    let (number, unit) = split(text)?;
+    let factor = match unit.as_str() {
+        "h" => 3600.,
+        "d" => 86_400.,
+        "w" => 7. * 86_400.,
+        "mo" => 30. * 86_400.,
+        "y" => 365. * 86_400.,
+        _ => return None,
+    };
+    let time = unix_now().saturating_sub((number * factor) as u64);
+    Some(time.min(u32::MAX.into()) as u32)
+}
+
+fn split(text: &str) -> Option<(f64, String)> {
+    let text = text.trim();
+    let end = text.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let (number, unit) = text.split_at(end.unwrap_or(text.len()));
+    Some((number.parse().ok()?, unit.trim().to_ascii_lowercase()))
+}
+
 pub fn count(n: u64) -> String {
     if n < 1000 {
         return n.to_string();
@@ -74,12 +114,18 @@ pub fn days_ago(days: u32) -> u32 {
     time.min(u32::MAX.into()) as u32
 }
 
+/// A path without the volume that macOS hides from people.
+pub fn visible(path: &Path) -> PathBuf {
+    match path.strip_prefix(DATA) {
+        Ok(rest) => Path::new("/").join(rest),
+        Err(_) => path.to_owned(),
+    }
+}
+
 /// A path as people write it: `~` for the home folder, and no hidden volume.
 pub fn place(path: &Path) -> String {
     static HOME: LazyLock<PathBuf> = LazyLock::new(|| std::env::home_dir().unwrap_or_default());
-    let path = path
-        .strip_prefix(DATA)
-        .map_or_else(|_| path.to_owned(), |rest| Path::new("/").join(rest));
+    let path = visible(path);
     if path == *HOME {
         return "~".into();
     }
@@ -107,4 +153,30 @@ pub fn usage_note(index: &Index, used: u64) -> String {
         );
     }
     note
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_sizes_and_times_as_people_write_them() {
+        for (text, size) in [
+            ("100", Some(100)),
+            ("1.5GB", Some(1_500_000_000)),
+            ("20 g", Some(20_000_000_000)),
+            ("1GiB", Some(1 << 30)),
+            ("GB", None),
+            ("-1GB", None),
+            ("5 parsecs", None),
+        ] {
+            assert_eq!(parse_bytes(text), size, "{text}");
+        }
+        let days = |text| parse_ago(text).map(|time| (unix_now() - u64::from(time)) / 86_400);
+        assert_eq!(
+            [days("36h"), days("2w"), days("1y")],
+            [Some(1), Some(14), Some(365)]
+        );
+        assert_eq!([days("3"), days("3m"), days("d")], [None; 3]);
+    }
 }

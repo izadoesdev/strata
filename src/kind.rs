@@ -51,6 +51,45 @@ impl Kind {
     }
 }
 
+impl Kind {
+    /// The same in one word, to type and for programs.
+    pub fn word(self) -> &'static str {
+        use Kind::*;
+        match self {
+            Builds => "builds",
+            Packages => "dependencies",
+            Git => "git",
+            Caches => "caches",
+            Apps => "apps",
+            Media => "media",
+            Archives => "archives",
+            Documents => "documents",
+            Disks => "disks",
+            Trash => "trash",
+            Models => "models",
+            Databases => "databases",
+            Logs => "logs",
+            Other => "other",
+        }
+    }
+}
+
+impl clap::ValueEnum for Kind {
+    fn value_variants<'a>() -> &'a [Self] {
+        &KINDS
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(self.word().into())
+    }
+}
+
+impl serde::Serialize for Kind {
+    fn serialize<S: serde::Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_str(self.word())
+    }
+}
+
 /// What a file is for. `known` has what folders are.
 pub fn file(name: &OsStr) -> Kind {
     use Kind::*;

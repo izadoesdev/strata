@@ -8,7 +8,7 @@ use crate::{
 use rayon::prelude::*;
 use std::{
     cmp::Reverse,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     ops::Range,
     os::unix::ffi::OsStrExt,
@@ -66,12 +66,16 @@ pub struct Node {
     pub ty: Type,
     /// What a folder is.
     pub what: What,
-    /// Whether something here (`UNREAD`) or further inside (`INSIDE`) couldn't be read.
+    /// What is missing from this, if anything.
     pub(crate) unread: u8,
 }
 
+/// Something in this folder couldn't be read.
 pub(crate) const UNREAD: u8 = 1;
+/// The same for a folder further inside.
 const INSIDE: u8 = 2;
+/// Some files in this folder have another name in a different one, and count there.
+pub(crate) const ELSEWHERE: u8 = 4;
 
 impl Node {
     pub fn dir(&self) -> bool {
@@ -80,7 +84,7 @@ impl Node {
 
     /// Whether this or anything inside it couldn't be read, so its size is too small.
     pub fn incomplete(&self) -> bool {
-        self.unread != 0
+        self.unread & (UNREAD | INSIDE) != 0
     }
 
     pub fn children(&self) -> Range<u32> {
@@ -286,6 +290,58 @@ impl Index {
         best.map(|(exact, _, id)| (id, exact))
     }
 
+    /// One folder as if only that was scanned, and which folders in it have to be read again for
+    /// that, because some of their files were counted outside.
+    pub fn only(&self, folder: u32, path: &Path) -> (Self, Vec<Change>) {
+        let mut only = Self {
+            roots: vec![0],
+            devices: vec![self.device(folder)],
+            keep: self.keep,
+            scanned: self.scanned,
+            event: self.event,
+            stopped: self.stopped,
+            ..Default::default()
+        };
+        let mut order = vec![(folder, 0)];
+        let mut i = 0;
+        while let Some(&(id, parent)) = order.get(i) {
+            let name = if i == 0 {
+                path.as_os_str()
+            } else {
+                self.name(id)
+            };
+            let children = self[id].children();
+            let first = order.len() as u32;
+            only.nodes.push(Node {
+                parent,
+                name: only.names.len() as u32,
+                children: (first, first + children.len() as u32),
+                ..self[id]
+            });
+            only.names.extend_from_slice(name.as_bytes());
+            order.extend(children.map(|child| (child, i as u32)));
+            i += 1;
+        }
+        let share = order.len() as f64 / self.nodes.len() as f64;
+        only.elapsed = self.elapsed.mul_f64(share);
+        let folders = only.nodes.iter().filter(|n| n.dir());
+        let folders: HashSet<_> = folders.map(|n| n.inode).collect();
+        let links = self.links.iter();
+        let links = links
+            .filter(|((device, _), owner)| *device == only.devices[0] && folders.contains(owner));
+        only.links = links.map(|(&link, &owner)| (link, owner)).collect();
+        let errors = self.errors.iter();
+        let errors = errors.filter(|(at, _)| short(at).starts_with(short(path)));
+        only.errors = errors.cloned().collect();
+        let again = (0..only.nodes.len() as u32).filter(|&id| only[id].unread & ELSEWHERE != 0);
+        let again = again.map(|id| Change {
+            path: only.path(id),
+            deep: false,
+        });
+        let again = again.collect();
+        (only, again)
+    }
+
     /// Tells something apart from the rest of its folder, and from anything that takes its name
     /// later.
     fn key(&self, id: u32) -> (u64, Option<Kind>, &OsStr) {
@@ -352,7 +408,7 @@ impl Index {
             if !n.children().is_empty() {
                 n.changed = 0;
             }
-            n.unread &= UNREAD;
+            n.unread &= UNREAD | ELSEWHERE;
             if n.ty == Type::Pending {
                 n.unread = UNREAD;
             }
