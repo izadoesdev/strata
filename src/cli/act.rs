@@ -19,7 +19,7 @@ use std::{
 };
 
 /// Whether there is someone to ask.
-fn someone(how: &How) -> bool {
+pub(super) fn someone(how: &How) -> bool {
     !how.json && io::stdin().is_terminal() && io::stdout().is_terminal()
 }
 
@@ -113,7 +113,7 @@ pub fn trash(paths: &[PathBuf], yes: bool, how: &How) -> io::Result<bool> {
     finish(outcome, Some(frees), how, print::moved)
 }
 
-fn journal() -> io::Result<Journal> {
+pub(super) fn journal() -> io::Result<Journal> {
     Journal::open().ok_or_else(|| io::Error::other("Strata can’t find your Library folder."))
 }
 

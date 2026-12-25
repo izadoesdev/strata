@@ -1,5 +1,6 @@
 //! The command line. Every command answers in text for people, and with --json for programs.
 mod act;
+mod browse;
 mod pick;
 mod print;
 mod terminal;
@@ -41,6 +42,7 @@ const HELP: &str = "\
 
 \x1b[1mExplore\x1b[0m
   overview      Disk, largest items and what could go
+  browse        Explore folders and choose what goes
   ls            List a folder by size
   find          Search by name, kind, size or age
   why           What needs a file and how to get it back
@@ -56,7 +58,6 @@ const HELP: &str = "\
   undo          Put back the last move
   empty         Delete what Strata moved for good
 
-\x1b[1;36mstrata find --min 1GB\x1b[0m     strata why ./node_modules
 \x1b[1;36mstrata clean 20GB ~/Dev\x1b[0m   strata help clean
 --json  Machine output    --fresh  Read everything again
 -h  Help                  -V  Version";
@@ -103,6 +104,17 @@ enum Command {
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
         paths: Vec<PathBuf>,
+    },
+    /// Explore folders and choose what goes to the Trash
+    #[command(
+        after_help = "Arrows or hjkl move and open folders. Use / to filter, s to sort,
+Space to pick, a to pick all shown, r to review and u to put back.
+Press f to show in Finder or q to quit. For a list, use strata ls."
+    )]
+    Browse {
+        /// Where to start [default: the whole disk]
+        #[arg(value_hint = ValueHint::DirPath)]
+        path: Option<PathBuf>,
     },
     /// What is in a folder
     Ls {
@@ -312,6 +324,7 @@ fn answer(command: Command, how: &How) -> io::Result<bool> {
         Command::Undo => return act::undo(how),
         Command::Empty { yes } => return act::empty(yes, how),
         Command::Overview { paths } => overview(&paths, how),
+        Command::Browse { path } => browse::browse(path.as_slice(), how),
         Command::Why { path } => why::why(&path, how),
         Command::Ls { path, filter } => ls(path, &filter, how),
         Command::Find {

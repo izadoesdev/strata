@@ -132,6 +132,7 @@ fn fails_the_way_programs_expect() {
     let home = Home::new("fails");
     home.write("file", 10);
     for (arguments, code, message) in [
+        (vec!["browse"], 1, "strata ls"),
         (vec!["claen"], 2, "'clean'"),
         (vec!["ls", "--min", "many"], 2, "500MB"),
         (vec!["ls", "missing"], 1, "missing"),
@@ -146,6 +147,10 @@ fn fails_the_way_programs_expect() {
         );
         assert!(output.stdout.is_empty());
     }
+    let output = home.run(&["browse", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(answer["error"].as_str().unwrap().contains("strata ls"));
     let output = home.run(&["ls", "missing", "--json"]);
     let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(answer["error"].as_str().unwrap().contains("missing"));
@@ -285,4 +290,67 @@ fn piped_clean_is_a_plan_even_with_a_size() {
     assert!(output.status.success() && built.exists());
     assert!(plan.contains(&home.path("work/app/target")));
     assert!(!plan.contains('\x1b') && output.stderr.is_empty());
+}
+
+#[test]
+fn browse_ends_when_its_terminal_closes() {
+    use std::{
+        io::{self, Read},
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::process::{CommandExt, ExitStatusExt},
+        },
+        ptr::null_mut,
+        thread,
+    };
+    let home = Home::new("hangup");
+    let (mut master, mut slave) = (-1, -1);
+    // SAFETY: openpty returns two new descriptors, each owned by one File.
+    let (mut master, slave) = unsafe {
+        assert_eq!(
+            libc::openpty(&mut master, &mut slave, null_mut(), null_mut(), null_mut()),
+            0
+        );
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_strata"));
+    command
+        .args(["browse", "."])
+        .current_dir(&home.0)
+        .env("HOME", &home.0)
+        .env("TERM", "xterm")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave);
+    // SAFETY: only async-signal-safe operations in the child before exec.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    drop(command);
+    let mut fd = libc::pollfd {
+        fd: master.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: poll has one valid descriptor. Wait for the alternate screen.
+    let ready = unsafe { libc::poll(&mut fd, 1, 5000) };
+    let opened = ready > 0 && master.read_exact(&mut [0; 8]).is_ok();
+    drop(master);
+    for _ in 0..100 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(opened);
+            assert_eq!(status.signal(), Some(libc::SIGHUP));
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("Browse stayed alive after its terminal closed");
 }

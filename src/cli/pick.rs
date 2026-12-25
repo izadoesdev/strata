@@ -154,6 +154,10 @@ impl Choice {
                 .all(|&i| self.advice[i].verdict == Verdict::Safe)
     }
 
+    pub fn cancel_confirmation(&mut self) {
+        self.confirm = false;
+    }
+
     fn warnings(&self, verdict: Verdict) -> usize {
         self.visible
             .iter()
@@ -174,7 +178,7 @@ impl Choice {
         match key.code {
             Esc if self.review => {
                 self.review = false;
-                self.confirm = false;
+                self.cancel_confirmation();
                 self.refresh();
             }
             Esc if self.typing || !self.filter.is_empty() => {
@@ -238,7 +242,7 @@ impl Choice {
                 .map(|v| (v, self.warnings(v)))
                 .filter(|&(_, n)| n > 0)
                 .peekable();
-            if warnings.peek().is_some() {
+            if self.visible.len() > 1 && warnings.peek().is_some() {
                 let mut row = page.row();
                 for (v, n) in warnings {
                     row.add(v.into(), format!("{}  {n}   ", v.name()));
@@ -293,7 +297,10 @@ impl Choice {
         page.row()
             .add(advice.verdict.into(), advice.verdict.name())
             .text("   ")
-            .add(Bold, item.what.unwrap_or(item.kind.name()))
+            .add(
+                Bold,
+                print::label(item.kind, item.what, item.folder, usize::MAX),
+            )
             .add(Quiet, format!("   {} on disk", bytes(item.bytes)));
         page.note("", &advice.why, Plain);
         if let Some(parent) = self.inside(i) {
@@ -380,7 +387,10 @@ impl Choice {
             if wide {
                 row.cell(ink, &place(&item.path), path_width - 2)
                     .text("  ")
-                    .add(Quiet, item.what.unwrap_or(item.kind.name()));
+                    .add(
+                        Quiet,
+                        print::label(item.kind, item.what, item.folder, usize::MAX),
+                    );
             } else {
                 row.add(ink, place(&item.path));
             }
