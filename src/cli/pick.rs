@@ -2,7 +2,7 @@
 //! what goes.
 use super::{
     print,
-    terminal::{Ink, Ink::*, Page, dumb, interact, navigate},
+    terminal::{Ink, Ink::*, Page, cut, dumb, interact, navigate},
 };
 use crate::{
     advice::{Advice, Judge, Verdict, safe, up_to},
@@ -23,6 +23,11 @@ use std::{
     thread,
 };
 use unicode_width::UnicodeWidthStr;
+
+/// A terminal this wide also has room for a reason next to each name.
+const WIDE: usize = 100;
+/// What the longest of those takes that are about a group.
+const REASON: usize = 38;
 
 #[derive(Default)]
 pub(super) struct Choice {
@@ -443,6 +448,9 @@ impl Choice {
                 print::label(item.kind, item.what, item.folder, usize::MAX),
             )
             .add(Quiet, format!("   {} on disk", bytes(item.bytes)));
+        if self.name(self.cursor).width() > self.room(width) {
+            page.note("", &place(&item.path), Quiet);
+        }
         page.note("", &advice.why, Plain);
         if let Some(parent) = self.inside(i) {
             page.row()
@@ -483,6 +491,36 @@ impl Choice {
         }
     }
 
+    /// Whether the list has groups, which also say how many are in them.
+    fn grouped(&self) -> bool {
+        self.rows.iter().any(|row| matches!(row, Row::Group(_)))
+    }
+
+    /// What a row is called. What is in an open group is a step further in.
+    fn name(&self, at: usize) -> String {
+        match self.rows[at] {
+            Row::Group(group) => {
+                let group = &self.groups[group];
+                let arrow = if self.is_open(group) { '▾' } else { '▸' };
+                format!("{arrow} {}", group.name)
+            }
+            Row::Item(i) => {
+                let step = match self.around(at) {
+                    Some(_) => "    ",
+                    None if self.grouped() => "  ",
+                    None => "",
+                };
+                format!("{step}{}", place(&self.items[i].path))
+            }
+        }
+    }
+
+    /// The most room that a name has in the list.
+    fn room(&self, width: usize) -> usize {
+        let left = width.saturating_sub(if self.grouped() { 24 } else { 18 });
+        left.saturating_sub(if width < WIDE { 0 } else { REASON })
+    }
+
     fn list(&self, page: &mut Page, end: usize, weights: &Weights) {
         // Every viewport begins with a verdict, even halfway through a group.
         let mut start = self.cursor;
@@ -496,10 +534,10 @@ impl Choice {
             room -= cost;
             start -= 1;
         }
-        let wide = page.width >= 88;
-        let left = page.width.saturating_sub(18);
-        let names = self.groups.iter().map(|group| group.name.width());
-        let name = names.max().unwrap_or(0).min(left / 2);
+        let names: Vec<_> = (0..self.rows.len()).map(|at| self.name(at)).collect();
+        let widest = names.iter().map(|name| name.width()).max().unwrap_or(0);
+        let column = widest.min(self.room(page.width));
+        let (grouped, wide) = (self.grouped(), page.width >= WIDE);
         for pos in start..self.rows.len() {
             let row = self.rows[pos];
             let (verdict, tool) = section(pos);
@@ -531,42 +569,25 @@ impl Choice {
                     if current { Bold } else { Plain },
                     format!("{amount:>10}  "),
                 );
-            let ink = if current { Accent } else { Plain };
-            match row {
+            let name = &names[pos];
+            let (count, name, about) = match row {
                 Row::Group(group) => {
-                    let group = &self.groups[group];
-                    let arrow = if self.is_open(group) { "▾ " } else { "▸ " };
-                    line.add(Accent, arrow)
-                        .cell(ink, &group.name, if wide { name } else { left - 8 })
-                        .add(Quiet, format!("{count:>5}  "));
-                    if wide {
-                        line.add(Quiet, &group.why);
-                    }
+                    let why = &*self.groups[group].why;
+                    (count.to_string(), cut(name, column), why)
                 }
                 Row::Item(i) => {
                     let item = &self.items[i];
-                    // What is in an open group is a step further in.
-                    let step = match self.around(pos) {
-                        Some(_) => "    ",
-                        None if self.groups.is_empty() => "",
-                        None => "  ",
-                    };
-                    line.text(step);
-                    if wide {
-                        line.cell(
-                            ink,
-                            &place(&item.path),
-                            left.saturating_sub(step.len() + 26),
-                        )
-                        .text("  ")
-                        .add(
-                            Quiet,
-                            print::label(item.kind, item.what, item.folder, usize::MAX),
-                        );
-                    } else {
-                        line.add(ink, place(&item.path));
-                    }
+                    let what = print::label(item.kind, item.what, item.folder, usize::MAX);
+                    let about = self.around(pos).map_or(what, |_| &self.advice[i].why);
+                    (String::new(), name.into(), about)
                 }
+            };
+            if grouped {
+                line.add(Quiet, format!("{count:>4}  "));
+            }
+            line.cell(if current { Accent } else { Plain }, &name, column);
+            if wide {
+                line.text("  ").prose(Quiet, about);
             }
         }
     }

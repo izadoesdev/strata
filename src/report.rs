@@ -416,16 +416,14 @@ impl Sort {
     fn why(&self, verdict: Verdict) -> &'static str {
         match (self, verdict) {
             (Self::Series(_), _) => "The newest ones stay.",
-            (Self::Tools, _) => "Their own commands clean them without breaking anything.",
-            (_, Verdict::OnlyCopy) => "Something in each of them is nowhere else.",
-            (Self::Worktrees, Verdict::Safe) => {
-                "Everything in them is committed, and nobody used them lately."
-            }
-            (Self::Worktrees, _) => "Everything in them is committed, but they are still in use.",
-            (Self::Repositories, _) => "Everything in them is pushed, and nobody used them lately.",
-            (Self::Installers, _) => "Nothing needs them after they have installed something.",
-            (_, Verdict::Safe) => "Nothing needs them now, and they can be made again.",
-            _ => "They can be made again, but something may still need them.",
+            (Self::Tools, _) => "Their own commands clean them.",
+            (_, Verdict::OnlyCopy) => "Something in each is nowhere else.",
+            (Self::Worktrees, Verdict::Safe) => "All committed, and nobody uses them.",
+            (Self::Worktrees, _) => "All committed, but still in use.",
+            (Self::Repositories, _) => "All pushed, and nobody uses them.",
+            (Self::Installers, _) => "Nothing needs them after installing.",
+            (_, Verdict::Safe) => "Unused, and they can be made again.",
+            _ => "Something may still need them.",
         }
     }
 }
@@ -492,7 +490,8 @@ pub fn groups(
 
 /// What comes back from each folder when everything in it goes that nothing worse than this was
 /// said about, if all of that was weighed. Files that several things share only come back with the
-/// last one, so a folder can give back more than the folders in it do.
+/// last one, so a folder can give back more than the folders in it do. What has a command of its
+/// own to clean it doesn't count.
 pub fn inside(
     listing: &Listing,
     advice: &[Advice],
@@ -501,7 +500,7 @@ pub fn inside(
 ) -> HashMap<u32, u64> {
     let mut inside = HashMap::<u32, Vec<usize>>::new();
     let known = up_to(worst, advice).iter().enumerate();
-    for (i, one) in known.filter(|(_, one)| one.id != GONE) {
+    for (i, one) in known.filter(|(_, one)| one.id != GONE && one.tool.is_none()) {
         let mut id = one.id;
         loop {
             inside.entry(id).or_default().push(i);

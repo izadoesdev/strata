@@ -335,7 +335,7 @@ pub fn judged(index: &Arc<Index>) -> Arc<Judged> {
         let back = (verdict == Safe).then_some(&*back);
         say(&format!("{trees}/{tree}"), verdict, why, back);
     }
-    let rested = "Nothing in this project changed for 2 months.";
+    let rested = "Project unchanged for 2 months.";
     let recent = "You worked on this project 2 days ago.";
     let today = "You worked on this project yesterday.";
     let install = Some("bun install");

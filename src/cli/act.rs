@@ -78,9 +78,7 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
 }
 
 pub fn trash(paths: &[PathBuf], yes: bool, how: &How) -> io::Result<bool> {
-    let found = paths
-        .iter()
-        .map(|path| examine(path, how, |listing| Judge::again(listing, None)));
+    let found = paths.iter().map(|path| examine(path, how));
     let (found, mut chosen): (Vec<_>, Vec<_>) =
         found.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     // Strata can't tell about someone's own things, but they can, and `undo` puts them back.

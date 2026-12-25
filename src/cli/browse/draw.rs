@@ -48,10 +48,16 @@ impl Browser {
             if self.typing {
                 status.add(Accent, "▏");
             }
-        } else if self.judging.is_some() {
-            status.add(Quiet, "Checking what could go…");
-        } else if let Some(&safe) = self.safe.get(&self.folder) {
-            status.add(Good, format!("{} safe to remove", bytes(safe)));
+        } else {
+            let safe = self.safe.get(&self.folder);
+            if let Some(&safe) = safe {
+                status.add(Good, format!("{} safe to remove   ", bytes(safe)));
+            }
+            if self.judging.is_some() {
+                status.add(Quiet, "Checking what could go…");
+            } else if let Some(all) = self.all.get(&self.folder).filter(|&all| Some(all) != safe) {
+                status.text(format!("{} could go", bytes(*all)));
+            }
         }
         let mut footer = page.blank();
         footer.row().add(Quiet, "─".repeat(width));
@@ -141,7 +147,7 @@ impl Browser {
         let mut header = page.row();
         header
             .cell(Quiet, "          Size", 16 + bars)
-            .add(Good, "    Safe  ")
+            .add(Quiet, "Could go  ")
             .cell(Quiet, "Changed", 11);
         if kind > 0 {
             header.cell(Quiet, "Kind", kind);
@@ -177,18 +183,16 @@ impl Browser {
                     &bar(node.bytes, self.rows.largest, bars.saturating_sub(2)),
                     bars,
                 );
-            if let Some(&safe) = self.safe.get(&id) {
-                row.add(Good, format!("{:>8}  ", bytes(safe)));
-            } else {
-                row.add(
-                    Quiet,
-                    if self.judging.is_some() {
-                        "       …  "
-                    } else {
-                        "       ·  "
-                    },
-                );
-            }
+            // Green is only what is safe, all of it.
+            let safe = self.safe.get(&id);
+            match self.all.get(&id).or(safe) {
+                Some(all) => {
+                    let ink = if Some(all) == safe { Good } else { Plain };
+                    row.add(ink, format!("{:>8}  ", bytes(*all)))
+                }
+                None if self.judging.is_some() => row.add(Quiet, "       …  "),
+                None => row.add(Quiet, "       ·  "),
+            };
             row.cell(Quiet, &age(changed(listing, id)), 11);
             if kind > 0 {
                 row.cell(

@@ -277,7 +277,7 @@ fn groups(page: &mut Page, groups: &[Group]) {
             .add(if stays { Quiet } else { Bold }, format!("{amount:>9}"))
             .add(Quiet, format!("{:>5}  ", group.count))
             .cell(Plain, &group.name, name)
-            .add(Quiet, &group.why);
+            .prose(Quiet, &group.why);
     }
 }
 
@@ -608,7 +608,9 @@ pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
         page.row();
         page.title("What in it could go");
         groups(&mut page, &answer.groups);
-        page.row().add(Accent, format!("strata clean {path}"));
+        page.row()
+            .add(Accent, format!("strata clean {path}"))
+            .text("   Choose what goes to the Trash");
     }
     page.write(out)
 }

@@ -147,6 +147,32 @@ fn fit(value: &str, width: usize) -> Cow<'_, str> {
     Cow::Owned(format!("{}…{}", &value[..start], &value[end..]))
 }
 
+/// As much of some prose as there is room for. Whole sentences say more than the start of one.
+pub(super) fn cut(text: &str, room: usize) -> Cow<'_, str> {
+    if text.width() <= room {
+        return Cow::Borrowed(text);
+    }
+    let sentences = text.match_indices(". ").map(|(end, _)| &text[..=end]);
+    if let Some(whole) = sentences.take_while(|text| text.width() <= room).last() {
+        return Cow::Borrowed(whole);
+    }
+    let start = &text[..line_end(text, room.saturating_sub(1))];
+    Cow::Owned(format!("{}…", start.trim_end_matches([' ', ',', '.'])))
+}
+
+/// Where a line of prose ends that has this much room: between two words, if it can.
+fn line_end(text: &str, room: usize) -> usize {
+    let mut used = 0;
+    for (offset, part) in text.grapheme_indices(true) {
+        used += part.width();
+        if used > room && offset > 0 {
+            let space = text[..offset + part.len()].rfind(' ');
+            return space.filter(|&space| space > 0).unwrap_or(offset);
+        }
+    }
+    text.len()
+}
+
 pub(super) struct Page {
     pub width: usize,
     pub pipe: bool,
@@ -216,20 +242,11 @@ impl Page {
         let mut rest = message.as_ref();
         let mut first = true;
         while !rest.is_empty() {
-            let mut end = rest.len();
-            if !self.pipe && rest.width() > room {
-                let mut used = 0;
-                for (offset, part) in rest.grapheme_indices(true) {
-                    used += part.width();
-                    if used > room && offset > 0 {
-                        end = rest[..offset]
-                            .rfind(' ')
-                            .filter(|&i| i > 0)
-                            .unwrap_or(offset);
-                        break;
-                    }
-                }
-            }
+            let end = if self.pipe {
+                rest.len()
+            } else {
+                line_end(rest, room)
+            };
             let prefix = if first {
                 label.to_owned()
             } else {
@@ -268,6 +285,11 @@ impl Row<'_> {
 
     pub fn text(&mut self, value: impl AsRef<str>) -> &mut Self {
         self.add(Ink::Plain, value)
+    }
+
+    /// Prose loses its end when there is no room for all of it. A name would lose its middle.
+    pub fn prose(&mut self, ink: Ink, text: &str) -> &mut Self {
+        self.add(ink, cut(text, self.left))
     }
 
     pub fn cell(&mut self, ink: Ink, value: &str, width: usize) -> &mut Self {

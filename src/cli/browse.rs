@@ -8,7 +8,7 @@ use super::{
     terminal::{dumb, interact, navigate},
 };
 use crate::{
-    advice::{Judge, Verdict, safe},
+    advice::{Judge, Verdict, up_to},
     busy::Busy,
     index::{Index, Listing},
     journal::Outcome,
@@ -22,7 +22,11 @@ use std::{
     collections::HashMap,
     io,
     path::PathBuf,
-    sync::{Arc, atomic::AtomicU64},
+    sync::{
+        Arc,
+        atomic::AtomicU64,
+        mpsc::{Receiver, Sender, TryRecvError, channel},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -66,12 +70,21 @@ fn finished<T>(job: &mut Option<JoinHandle<T>>) -> Option<T> {
     None
 }
 
-/// What comes back from each folder when everything safe in it goes.
-fn savings(listing: &Listing) -> HashMap<u32, u64> {
+/// What comes back from each folder, by the worst thing said about anything that goes.
+type Savings = (Verdict, HashMap<u32, u64>);
+
+/// Tells what each folder could give back: first from what is safe, then from everything that
+/// could go, which takes longer to weigh.
+fn savings(listing: &Listing, tell: &Sender<Savings>) {
     let judge = Judge::new(listing, None);
     let advice = judge.all();
-    let weights = judge.weigh(safe(&advice), &AtomicU64::default(), &|| false);
-    report::inside(listing, &advice, &weights.unwrap(), Verdict::Safe)
+    for worst in [Verdict::Safe, Verdict::Check] {
+        let weights = judge.weigh(up_to(worst, &advice), &AtomicU64::default(), &|| false);
+        let inside = report::inside(listing, &advice, &weights.unwrap_or_default(), worst);
+        if tell.send((worst, inside)).is_err() {
+            break;
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -178,8 +191,10 @@ struct Browser {
     order: Order,
     filter: String,
     typing: bool,
-    judging: Option<JoinHandle<HashMap<u32, u64>>>,
+    judging: Option<Receiver<Savings>>,
     safe: HashMap<u32, u64>,
+    /// The same with everything that could go.
+    all: HashMap<u32, u64>,
     rested: Instant,
     explaining: Option<JoinHandle<io::Result<Why>>>,
     detail: Option<io::Result<Why>>,
@@ -208,6 +223,7 @@ impl Browser {
             typing: false,
             judging: None,
             safe: HashMap::new(),
+            all: HashMap::new(),
             rested: Instant::now(),
             explaining: None,
             detail: None,
@@ -226,8 +242,11 @@ impl Browser {
 
     fn judge(&mut self) {
         self.safe.clear();
+        self.all.clear();
         let listing = Listing::new(self.index.clone());
-        self.judging = Some(thread::spawn(move || savings(&listing)));
+        let (tell, news) = channel();
+        self.judging = Some(news);
+        thread::spawn(move || savings(&listing, &tell));
     }
 
     fn open(&mut self, focus: Option<PathBuf>) {
@@ -316,9 +335,20 @@ impl Browser {
             }
             redraw = true;
         }
-        if let Some(safe) = finished(&mut self.judging) {
-            self.safe = safe;
-            redraw = true;
+        match self.judging.as_ref().map(Receiver::try_recv) {
+            Some(Ok((Verdict::Safe, inside))) => {
+                self.safe = inside;
+                redraw = true;
+            }
+            Some(Ok((_, inside))) => {
+                self.all = inside;
+                redraw = true;
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.judging = None;
+                redraw = true;
+            }
+            Some(Err(TryRecvError::Empty)) | None => {}
         }
         if let Some(result) = finished(&mut self.planning) {
             match result {
@@ -675,7 +705,9 @@ mod tests {
         fs::hard_link(shared, root.join("two/target/shared")).unwrap();
         testing::rest(&root, 30);
         let listing = listing(&root, 0);
-        let safe = savings(&listing);
+        let (tell, news) = channel();
+        savings(&listing, &tell);
+        let (_, safe) = news.try_recv().unwrap();
         let [a, b] = ["one", "two"].map(|name| testing::find(&listing, &root.join(name)));
         assert!(safe[&listing.roots[0]] > safe[&a] + safe[&b]);
         fs::remove_dir_all(root).unwrap();

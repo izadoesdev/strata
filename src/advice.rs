@@ -659,15 +659,15 @@ impl<'index> Judge<'index> {
         let (verdict, why) = match known.back {
             _ if let Some(program) = who => (Check, program.using()),
             Back::Itself => (Safe, "Whatever made it makes it again.".into()),
-            Back::Download => (Safe, "It downloads again when something needs it.".into()),
+            Back::Download => (Safe, "It downloads again when needed.".into()),
             Back::Run(command) => {
                 advice.back = Some(command.into());
-                let why = "What uses it stops working until you get it again.";
+                let why = "What uses it stops working without it.";
                 (Check, why.into())
             }
             Back::Tool(command) => {
                 advice.tool = Some(command);
-                let why = "Its own command cleans it without breaking anything.";
+                let why = "Its own command cleans it.";
                 (Check, why.into())
             }
             _ => return irreplaceable(id, known),
@@ -713,9 +713,9 @@ impl<'index> Judge<'index> {
         advice.why = if let Some(program) = used {
             format!("{} is running in this project.", program.name)
         } else if !listed {
-            "No lockfile says which versions to install again.".into()
+            "No lockfile lists the versions.".into()
         } else if rested {
-            format!("Nothing in this project changed for {}.", span(changed))
+            format!("Project unchanged for {}.", span(changed))
         } else {
             format!("You worked on this project {}.", when(changed))
         };
@@ -829,7 +829,7 @@ fn installer(id: u32, path: &Path) -> Option<Advice> {
             Some(downloaded) if downloaded != 0 => {
                 format!("You downloaded it {}.", when(downloaded))
             }
-            _ => "Nothing needs it after it has installed something.".into(),
+            _ => "Nothing needs it after installing.".into(),
         };
         Advice::new(id, Verdict::Check, &why)
     })
@@ -1328,11 +1328,7 @@ mod tests {
                 OnlyCopy,
                 ".codex/sessions: It doesn’t come back. Deleted conversations can’t be opened again.",
             ),
-            (
-                "home/.cache",
-                Check,
-                "uv: Its own command cleans it without breaking anything.",
-            ),
+            ("home/.cache", Check, "uv: Its own command cleans it."),
             ("letters", Check, "tail is using it."),
             ("letters/one", Check, "tail is using it."),
             (
