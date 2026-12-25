@@ -32,8 +32,8 @@ pub struct State {
     pub commit: String,
     /// Files that were changed, added or deleted since the last commit.
     pub changed: u64,
-    /// Files that Git was never told about.
-    pub untracked: u64,
+    /// Files and folders that Git was never told about.
+    pub untracked: Vec<PathBuf>,
     /// Files and folders that Git was told to leave alone.
     pub ignored: Vec<PathBuf>,
     /// Changes that were put aside. All checkouts of a repository share them.
@@ -42,6 +42,8 @@ pub struct State {
     pub kept: bool,
     /// Nothing was ever committed here.
     pub empty: bool,
+    /// Other repositories belong to it, and nothing here says what is in those.
+    pub submodules: bool,
 }
 
 /// Looks at a repository or a worktree. The reason when that isn't possible is for people.
@@ -78,15 +80,18 @@ pub fn state(folder: &Path) -> Result<State, &'static str> {
             "--show-stash",
             "--ignored=matching",
             "--untracked-files=normal",
+            "--ignore-submodules=dirty",
             "--no-renames",
             "-z",
         ],
     );
     let mut state = parse(&status.ok_or(unclear)?);
-    let files = run(folder, &["ls-files", "-v", "--stage", "-z"]);
-    if let Some(reason) = overlooked(folder, &files.ok_or(unclear)?) {
-        return Err(reason);
+    let files = run(folder, &["ls-files", "-v", "--stage", "-z"]).ok_or(unclear)?;
+    let mut files = files.split(|&byte| byte == 0);
+    if files.clone().any(|file| overlooked(folder, file)) {
+        return Err("Git was told to overlook changes in some of its files");
     }
+    state.submodules = files.any(|file| file.get(2..).is_some_and(|of| of.starts_with(b"160000")));
     if !state.empty {
         let elsewhere = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
         state.kept = state.branch.is_some() || count(folder, &elsewhere) == Some(0);
@@ -94,18 +99,14 @@ pub fn state(folder: &Path) -> Result<State, &'static str> {
     Ok(state)
 }
 
-/// Why the status of these files leaves something out, if it does.
-fn overlooked(folder: &Path, files: &[u8]) -> Option<&'static str> {
-    files.split(|&byte| byte == 0).find_map(|file| {
-        let tab = file.iter().position(|&byte| byte == b'\t')?;
-        let (about, name) = (&file[..tab], &file[tab + 1..]);
-        if about.get(2..)?.starts_with(b"160000") {
-            return Some("It has submodules, which Strata doesn’t check");
-        }
-        let told = about[0] == b'S' || about[0].is_ascii_lowercase();
-        let here = || folder.join(OsStr::from_bytes(name)).symlink_metadata();
-        (told && here().is_ok()).then_some("Git was told to overlook changes in some of its files")
-    })
+/// Whether the status leaves out what changed in this file.
+fn overlooked(folder: &Path, file: &[u8]) -> bool {
+    let told = |&how: &u8| how == b'S' || how.is_ascii_lowercase();
+    let Some(tab) = file.iter().position(|&byte| byte == b'\t') else {
+        return false;
+    };
+    let name = OsStr::from_bytes(&file[tab + 1..]);
+    file.first().is_some_and(told) && folder.join(name).symlink_metadata().is_ok()
 }
 
 /// Commits on any branch or tag that no server has.
@@ -113,22 +114,74 @@ pub fn unpushed(folder: &Path) -> Option<u64> {
     count(folder, &["--branches", "--tags", "--not", "--remotes"])
 }
 
-/// The branch where people bring their work together, if it has everything that is committed here.
-pub fn merged(folder: &Path) -> Option<String> {
-    // Every branch has what is on it.
-    let own = branch(folder);
-    let here = MAIN.iter().filter(|name| own.as_deref() != Some(name));
-    let here = here.map(|name| format!("refs/heads/{name}"));
+/// Whether someone committed something here that no server has. A checkout that a tool made can be
+/// at such a commit too, but Git writes down that it only went there.
+pub fn authored(folder: &Path) -> bool {
+    let log = admin(folder).and_then(|admin| fs::read(admin.join("logs/HEAD")).ok());
+    let log = log.unwrap_or_default();
+    let log = String::from_utf8_lossy(&log);
+    let went = |how: &str| {
+        let ways = ["clone:", "checkout:", "reset:"];
+        how.is_empty()
+            || how.ends_with("Fast-forward")
+            || ways.iter().any(|way| how.starts_with(way))
+    };
+    let steps = log.lines().filter_map(|line| line.split_once('\t'));
+    let made = steps.filter(|(_, how)| !went(how));
+    let made: Vec<_> = made.filter_map(|(ids, _)| ids.split(' ').nth(1)).collect();
+    let only_here = |commits: &[&str]| {
+        let elsewhere = &["--not", "--remotes", "--tags"][..];
+        count(folder, &[commits, elsewhere].concat()) != Some(0)
+    };
+    // Some tools don't say what the server has, and then no commit seems to be there.
+    let server = || run(folder, &["for-each-ref", "--count=1", "refs/remotes"]);
+    !made.is_empty() && only_here(&made)
+        || server().is_none_or(|any| !any.is_empty()) && only_here(&["--branches"])
+}
+
+/// The branches where people bring their work together, on the server and here.
+fn gathering() -> impl Iterator<Item = String> {
     let server = MAIN.iter().chain(&["HEAD"]);
     let server = server.map(|name| format!("refs/remotes/origin/{name}"));
-    // The server says which one is its own HEAD.
-    let name = "%(if)%(symref)%(then)%(symref:lstrip=3)%(else)%(refname:lstrip=-1)%(end)";
-    let ask = ["for-each-ref", "--contains=HEAD", "--format", name].map(String::from);
-    let ask: Vec<_> = ask.into_iter().chain(server).chain(here).collect();
+    server.chain(MAIN.iter().map(|name| format!("refs/heads/{name}")))
+}
+
+/// The branch where people bring their work together, if it has everything that is committed here.
+pub fn merged(folder: &Path) -> Option<String> {
+    let ask = [
+        "for-each-ref",
+        "--contains=HEAD",
+        "--format=%(refname) %(symref:lstrip=3)",
+    ];
+    let ask: Vec<_> = ask
+        .map(String::from)
+        .into_iter()
+        .chain(gathering())
+        .collect();
     let found = String::from_utf8(run(folder, &ask)?).ok()?;
-    let usual = |name: &&str| found.lines().any(|found| found == *name);
-    let main = MAIN.into_iter().find(usual);
-    main.or_else(|| found.lines().next()).map(Into::into)
+    // Every branch has what is on it, and Git also answers with dev/this for dev.
+    let own = branch(folder).map(|name| format!("refs/heads/{name}"));
+    let counts = |name: &str| own.as_deref() != Some(name) && gathering().any(|main| main == name);
+    let found = found.lines().filter_map(|line| line.split_once(' '));
+    let found = found.filter(|(name, _)| counts(name));
+    // The server says which one is its own HEAD.
+    let found = found.filter_map(|(name, head)| match head {
+        "" => name.rsplit('/').next(),
+        head => Some(head),
+    });
+    let found: Vec<_> = found.collect();
+    let main = MAIN.into_iter().find(|main| found.contains(main));
+    main.or(found.first().copied()).map(Into::into)
+}
+
+/// Whether this is a worktree, so that its commits are in a repository somewhere else.
+pub fn linked(folder: &Path) -> bool {
+    admin(folder).is_some_and(|admin| admin.join("commondir").exists())
+}
+
+/// Whether this is a checkout, and not only something that has a file or folder like one.
+pub fn checked_out(folder: &Path) -> bool {
+    admin(folder).is_some_and(|admin| admin.join("HEAD").exists())
 }
 
 /// Whether worktrees somewhere else need this repository.
@@ -142,14 +195,43 @@ fn count(folder: &Path, commits: &[&str]) -> Option<u64> {
     str::from_utf8(&answer).ok()?.trim().parse().ok()
 }
 
+/// When something last changed. Zero when it isn't there.
+type Time = (i64, i64);
+
+fn time(path: &Path) -> Time {
+    let info = path.metadata();
+    info.map_or((0, 0), |info| (info.mtime(), info.mtime_nsec()))
+}
+
 /// Different after anything that Git does to a checkout, even when no file changes.
-pub fn stamp(folder: &Path) -> Option<[(i64, i64); 3]> {
+pub fn stamp(folder: &Path) -> Option<[Time; 3]> {
     let admin = admin(folder)?;
-    let time = |name: &str| {
-        let info = admin.join(name).metadata();
-        info.map_or((0, 0), |info| (info.mtime(), info.mtime_nsec()))
-    };
-    Some(["index", "logs/HEAD", LOCKED].map(time))
+    Some(["index", "logs/HEAD", LOCKED].map(|name| time(&admin.join(name))))
+}
+
+/// Where Git keeps many branches and tags in one file.
+const PACKED: [&str; 2] = ["packed-refs", "reftable/tables.list"];
+
+/// Different after a branch that `merged` goes by moved.
+pub fn gathered(folder: &Path) -> Option<Vec<Time>> {
+    let shared = shared(&admin(folder)?);
+    let names = gathering().chain(PACKED.map(String::from));
+    Some(names.map(|name| time(&shared.join(name))).collect())
+}
+
+/// Different after any branch, tag or worktree of its repository came, moved or went.
+pub fn refs(folder: &Path) -> Option<Time> {
+    /// Git replaces a file to move a branch, which changes the folder it is in.
+    fn newest(folder: &Path) -> Time {
+        let inside = fs::read_dir(folder).into_iter().flatten().flatten();
+        let folders = inside.filter(|item| item.file_type().is_ok_and(|kind| kind.is_dir()));
+        let inside = folders.map(|item| newest(&item.path()));
+        inside.fold(time(folder), Time::max)
+    }
+    let shared = shared(&admin(folder)?);
+    let others = PACKED.into_iter().chain(["worktrees"]);
+    let others = others.map(|name| time(&shared.join(name)));
+    Some(others.fold(newest(&shared.join("refs")), Time::max))
 }
 
 /// When Git last did something to a checkout, in Unix seconds. Zero for any other folder.
@@ -261,7 +343,7 @@ fn parse(status: &[u8]) -> State {
         };
         match kind {
             b"1 " | b"2 " | b"u " => state.changed += 1,
-            b"? " => state.untracked += 1,
+            b"? " => state.untracked.push(OsStr::from_bytes(rest).into()),
             b"! " => state.ignored.push(OsStr::from_bytes(rest).into()),
             b"# " => {
                 let rest = String::from_utf8_lossy(rest);
@@ -404,7 +486,7 @@ pub(crate) mod tests {
         assert_eq!(main_checkout(&tree), Some(main.clone()));
         assert_eq!(branch(&tree).as_deref(), Some("tree"));
         let before = stamp(&tree);
-        let counts = |state: &State| (state.changed, state.untracked);
+        let counts = |state: &State| (state.changed, state.untracked.len());
         assert_eq!((counts(&clean), unpushed(&main)), ((0, 0), Some(0)));
         assert_eq!(merged(&tree).as_deref(), Some("main"));
 
@@ -449,6 +531,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_counts_where_people_bring_their_work_together() {
+        let root = testing::folder("git-merged");
+        let (main, tree) = (root.join("main"), root.join("tree"));
+        repository(&main);
+        git(&main, &["worktree", "add", tree.to_str().unwrap()]);
+        git(&tree, &["commit", "--allow-empty", "-m", "Second"]);
+        let mut last = merged(&tree);
+        let mut after = |ask: &[&str]| {
+            let before = (gathered(&tree), refs(&tree));
+            git(&main, ask);
+            let now = merged(&tree);
+            // Nobody should hear what was true before.
+            assert!(now == last || gathered(&tree) != before.0, "{ask:?}");
+            assert!(refs(&tree) != before.1, "{ask:?}");
+            last = now.clone();
+            now
+        };
+        // A branch for one thing can have any of those names in front.
+        assert_eq!(after(&["push", "origin", "tree:refs/heads/dev/new"]), None);
+        assert_eq!(after(&["branch", "main-2", "tree"]), None);
+        let staging = after(&["push", "origin", "tree:refs/heads/staging"]);
+        assert_eq!(staging.as_deref(), Some("staging"));
+        // They can also go back to what they were.
+        assert_eq!(after(&["push", "origin", ":staging"]), None);
+        assert_eq!(after(&["merge", "tree"]).as_deref(), Some("main"));
+        assert_eq!(after(&["reset", "--hard", "HEAD~"]), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn knows_who_made_a_commit() {
+        let root = testing::folder("git-authored");
+        let (repo, copy) = (root.join("repo"), root.join("copy"));
+        repository(&repo);
+        git(&repo, &["commit", "--allow-empty", "-m", "Second"]);
+        assert!(authored(&repo));
+        // A tool can get a commit that is on no server without anything that says so.
+        fs::create_dir(&copy).unwrap();
+        git(&copy, &["init"]);
+        let from = repo.to_str().unwrap();
+        git(&copy, &["fetch", from, "main"]);
+        git(&copy, &["reset", "--hard", "FETCH_HEAD"]);
+        assert!(checked_out(&copy) && !linked(&copy) && !authored(&copy));
+        fs::write(copy.join("main.js"), "2").unwrap();
+        git(&copy, &["commit", "-am", "Third"]);
+        assert!(authored(&copy));
+        // From here on, a server has it.
+        git(&copy, &["remote", "add", "origin", from]);
+        git(&copy, &["push", "origin", "HEAD:theirs"]);
+        assert!(!authored(&copy));
+        fs::write(root.join(".git"), "").unwrap();
+        assert!(!checked_out(&root));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn sees_what_git_was_told_to_overlook() {
         let root = testing::folder("git-overlooked");
         let (repo, inner) = (root.join("repo"), root.join("repo/inner"));
@@ -468,7 +606,7 @@ pub(crate) mod tests {
         repository(&inner);
         git(&repo, &["add", "inner"]);
         git(&repo, &["commit", "-m", "Inner"]);
-        assert!(state(&repo).unwrap_err().contains("submodules"));
+        assert!(state(&repo).unwrap().submodules);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -484,7 +622,7 @@ pub(crate) mod tests {
         fs::write(repo.join(".gitattributes"), "* filter=bad\n").unwrap();
         fs::write(repo.join("main.js"), "2").unwrap();
         let found = state(&repo).unwrap();
-        assert_eq!((found.changed, found.untracked), (1, 1));
+        assert_eq!((found.changed, found.untracked.len()), (1, 1));
         assert!(!proof.exists());
         fs::create_dir_all(repo.join(".git/info")).unwrap();
         fs::write(repo.join(".git/info/attributes"), "* filter=bad\n").unwrap();
@@ -497,7 +635,7 @@ pub(crate) mod tests {
         // It can also claim to be about another folder.
         fs::remove_file(repo.join(".git/info/attributes")).unwrap();
         git(&repo, &["config", "core.worktree", tree.to_str().unwrap()]);
-        assert_eq!(state(&repo).unwrap().untracked, 1);
+        assert_eq!(state(&repo).unwrap().untracked.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

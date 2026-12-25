@@ -262,14 +262,14 @@ pub fn small_files(index: &Index, folder: u32) -> io::Result<Small> {
                 .is_none_or(|&o| o == owner)
         });
         for (i, node) in batch.nodes.iter().enumerate() {
-            let listed = node.length() >= index.keep || node.bytes >= index.keep;
+            let name = name(&batch.nodes, &batch.names, i);
+            let listed = job.lists(name, node.length(), node.bytes, index.keep);
             if !node.dir() && node.ty != Type::Offline && !listed {
                 small.nodes.push(Node {
                     parent: folder,
                     name: small.names.len() as u32,
                     ..*node
                 });
-                let name = name(&batch.nodes, &batch.names, i);
                 small.names.extend_from_slice(name.as_bytes());
             }
         }
@@ -343,6 +343,15 @@ struct Job {
     /// What it is, going by its name.
     what: What,
     kind: Kind,
+}
+
+impl Job {
+    /// Whether the index has a file by itself, and doesn't only count it with others.
+    fn lists(&self, name: &OsStr, size: u64, allocated: u64, keep: u64) -> bool {
+        // Someone can work in a checkout that a tool made, and this is how to find it.
+        let hidden = self.kind != Kind::Other && name == ".git";
+        size >= keep || allocated >= keep || hidden
+    }
 }
 
 impl Index {
@@ -445,7 +454,7 @@ impl Batch {
                 if plain {
                     node.kind = kind::file(e.name);
                 }
-                let listed = e.offline || e.size >= keep || e.allocated >= keep;
+                let listed = e.offline || job.lists(e.name, e.size, e.allocated, keep);
                 if e.links > 1 {
                     let place = if listed {
                         Place::Listed(i)
@@ -1043,6 +1052,8 @@ mod tests {
             "{:?} {:?} {:?}",
             index.totals, index.small, index.errors
         ));
+        let hidden = index.hidden.iter();
+        all.extend(hidden.map(|&id| format!("{} is hidden", index.path(id).display())));
         let ranked = [&index.highlights, &index.large]
             .into_iter()
             .chain(&index.by_kind);
@@ -1232,6 +1243,18 @@ mod tests {
         names.sort_unstable();
         let expected = ["a.png", "b.png", "c.txt", "film.mov", "notes", "same.png"];
         assert_eq!(names, expected);
+        // One file says that there is a checkout in what a tool made.
+        let package = root.join("node_modules/package");
+        fs::create_dir_all(&package).unwrap();
+        fs::write(package.join(".git"), "gitdir: ../../.git/modules/package\n").unwrap();
+        fs::write(package.join("index.js"), "1").unwrap();
+        let newer = refresh(&listing, [change(&root, false)], &Arc::default());
+        let newer = crate::index::Listing::new(Arc::new(newer.unwrap().unwrap()));
+        let hidden = testing::find(&newer, &package);
+        assert_eq!(newer.hidden, [hidden]);
+        let small = small_files(&newer, hidden).unwrap();
+        assert_eq!((newer[hidden].children().len(), small.nodes.len()), (2, 1));
+        fs::remove_dir_all(root.join("node_modules")).unwrap();
 
         // What was chosen stays chosen when the folder changes.
         let named = |listing: &crate::index::Listing, name: &str| {

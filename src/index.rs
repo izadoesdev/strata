@@ -149,6 +149,8 @@ pub struct Project {
     pub worktree: bool,
     /// When anything else was last changed, except by Git.
     pub changed: u32,
+    /// Repositories and worktrees right inside this one. Each stands by itself.
+    pub nested: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -181,6 +183,8 @@ pub struct Index {
     pub highlights: Vec<u32>,
     pub large: Vec<u32>,
     pub projects: HashMap<u32, Project>,
+    /// Checkouts in what tools made, such as the sources of a package. They aren't projects.
+    pub hidden: Vec<u32>,
     /// Folders that tools made and that nobody wrote anything in, the largest first.
     pub suggestions: Vec<u32>,
     /// Folders that never answered, usually because macOS is asking for permission.
@@ -589,9 +593,14 @@ impl Index {
     }
 
     fn find_projects(&mut self) {
-        let found: Vec<_> = (0..self.nodes.len() as u32)
-            .filter(|&id| self[id].what.checkout())
-            .collect();
+        let all = 0..self.nodes.len() as u32;
+        let hidden = |&id: &u32| {
+            let around = &self[self[id].parent];
+            self.name(id) == ".git" && !around.plain() && around.kind != Kind::Trash
+        };
+        let hidden = all.clone().filter(hidden).map(|id| self[id].parent);
+        self.hidden = hidden.collect();
+        let found: Vec<_> = all.filter(|&id| self[id].what.checkout()).collect();
         self.projects = found
             .into_par_iter()
             .map(|id| (id, self.project(id)))
@@ -629,8 +638,8 @@ impl Index {
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             let n = &self[id];
-            // One inside another stands by itself.
             if n.what.checkout() && id != root {
+                project.nested.push(id);
                 continue;
             }
             if n.plain() {
