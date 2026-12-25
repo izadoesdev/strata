@@ -95,7 +95,8 @@ again.
 
 Everything goes to the Trash, so the space comes back when you empty it. `strata undo` puts back
 the last move, and you can repeat it. `strata empty` deletes what Strata moved there and nothing
-else. That can't be undone.
+else. That can't be undone. macOS can refuse both to a terminal without Full Disk Access. Strata
+then says so and changes nothing, and Finder still puts things back.
 
 `strata trash PATH` moves anything you name. When the verdict is "Check first" or "Only copy",
 Strata says why and asks first. In a pipe it stops instead, unless you add `--yes`.
