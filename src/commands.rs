@@ -370,6 +370,7 @@ impl Strata {
             self.editing = false;
             self.menu_index = 0;
             self.menu_scroll = Default::default();
+            self.operation = None;
             self.panel = Some(Panel::Menu(items, at));
             cx.notify();
         }
@@ -441,6 +442,12 @@ impl Strata {
         }
         if self.edit(cmd, cx) {
             return;
+        }
+        if self.inspector(w.viewport_size().width)
+            && !matches!(cmd, Copy | CopyCommand | Next | Prev | Accept | Cancel)
+        {
+            self.panel = None;
+            self.operation = None;
         }
         if self.panel.is_some() {
             if matches!(self.panel, Some(Panel::Moving(_))) {

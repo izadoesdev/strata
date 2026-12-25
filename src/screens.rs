@@ -906,3 +906,25 @@ fn choosing_cleanup_groups_from_the_keyboard() {
         }
     });
 }
+
+#[test]
+fn inspect_and_choose_without_closing_details() {
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let mut s = Screen::open(1200., 660.);
+    s.show(disk, copies);
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
+    s.keys("cmd-3 / t a r g e t down cmd-i");
+    s.until(|s| matches!(s.panel, Some(Panel::Details(_))));
+    let bounds = s.read(|s| s.scroll.list.viewport_bounds());
+    assert!(bounds.right() < px(900.));
+    s.click(
+        f32::from(bounds.left()) + 18.,
+        f32::from(bounds.top()) + 62.,
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    assert!(s.read(|s| matches!(s.panel, Some(Panel::Details(_))) && s.picked.ids.len() == 1));
+    s.keys("escape");
+    assert!(s.read(|s| s.panel.is_none() && s.scroll.list.viewport_bounds().right() > px(1150.)));
+}

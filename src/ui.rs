@@ -220,6 +220,8 @@ impl Strata {
                     if palette {
                         s.search.press(e)
                     } else {
+                        s.panel = None;
+                        s.operation = None;
                         s.editing = true;
                         s.field.press(e)
                     }
@@ -326,7 +328,51 @@ impl Strata {
             .when(items > 0, |d| d.child(choices))
     }
 
-    fn explanation(&self, found: &Why, size: Size<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
+    pub fn inspector(&self, width: Pixels) -> bool {
+        width >= px(1040.) && matches!(self.panel, Some(Panel::Details(_) | Panel::Looking(_)))
+    }
+
+    pub fn details(&self, size: Size<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
+        let side = self.inspector(size.width);
+        let frame = if side {
+            col()
+                .h_full()
+                .w(px(355.))
+                .flex_none()
+                .border_l_1()
+                .border_color(rgb(SEAM))
+                .bg(rgb(SIDE))
+        } else {
+            panel()
+                .w((size.width - px(30.)).min(px(490.)))
+                .max_h(size.height - px(24.))
+        }
+        .id("details")
+        .role(if side { Role::Pane } else { Role::Dialog })
+        .p(px(18.))
+        .gap(px(13.));
+        match self.panel.as_ref().unwrap() {
+            Panel::Looking(path) => frame
+                .aria_label("Looking into this…")
+                .child(
+                    line()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Looking into this…"),
+                )
+                .child(small().text_ellipsis_middle().child(place(path)))
+                .child(action(Cancel, cx).child("Cancel")),
+            Panel::Details(found) => self.explanation(frame, found, side, cx),
+            _ => unreachable!(),
+        }
+    }
+
+    fn explanation(
+        &self,
+        frame: Stateful<Div>,
+        found: &Why,
+        side: bool,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let (item, advice) = (&found.item, &found.advice);
         let back = |n| format!("{} after you empty the Trash", bytes(n));
         // In the same order as `strata why`.
@@ -350,14 +396,8 @@ impl Strata {
             .filter_map(|(name, text)| Some((name, text?)));
         let what = item.what.unwrap_or(item.kind.name());
         let label = format!("What is this? {what}");
-        panel()
-            .id("details")
-            .role(Role::Dialog)
-            .aria_label(label.clone())
-            .w((size.width - px(30.)).min(px(490.)))
-            .max_h(size.height - px(24.))
-            .p(px(18.))
-            .gap(px(13.))
+        frame
+            .aria_label(label)
             .child(
                 line()
                     .text_size(px(16.))
@@ -367,10 +407,11 @@ impl Strata {
             .child(
                 col()
                     .id("facts")
+                    .when(side, |d| d.flex_1())
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.detail_scroll)
-                    .gap(px(11.))
+                    .gap(px(if side { 18. } else { 11. }))
                     .children(facts.enumerate().map(|(i, (name, text))| {
                         row()
                             .id(("fact", i))
@@ -378,7 +419,8 @@ impl Strata {
                             .aria_label(format!("{name}, {text}"))
                             .items_start()
                             .flex_none()
-                            .gap(px(10.))
+                            .gap(px(if side { 3. } else { 10. }))
+                            .when(side, |d| d.flex_col())
                             .child(
                                 small()
                                     .flex_none()
@@ -390,7 +432,14 @@ impl Strata {
                                     }))
                                     .child(name),
                             )
-                            .child(div().flex_1().min_w_0().whitespace_normal().child(text))
+                            .child(
+                                div()
+                                    .when(side, |d| d.w_full())
+                                    .when(!side, |d| d.flex_1())
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .child(text),
+                            )
                     })),
             )
             .child(
@@ -430,8 +479,8 @@ impl Strata {
             );
         match state {
             Panel::Menu(_, at) => return Some(shade.child(self.options(Some(*at), size, cx))),
-            Panel::Details(found) => {
-                return Some(shade.child(self.explanation(found, size, cx)));
+            Panel::Details(_) | Panel::Looking(_) => {
+                return Some(shade.child(self.details(size, cx)));
             }
             Panel::Palette => return Some(shade.child(self.options(None, size, cx))),
             _ => {}
@@ -442,7 +491,6 @@ impl Strata {
                 usage_note(&self.disk, self.disk.startup_used()?),
                 0,
             ),
-            Panel::Looking(path) => ("Looking into this…".into(), place(path), 0),
             Panel::Confirm(plan) => {
                 let n = plan.items.len();
                 let what = if n == 1 {
@@ -589,7 +637,7 @@ impl Strata {
                             |d| d.child(action(Undo, cx).text_color(rgb(GOLD)).child("Undo")),
                         )
                         .child(action(Cancel, cx).bg(rgb(0x414146)).px(px(14.)).child(
-                            if confirm || matches!(state, Panel::Planning | Panel::Looking(_)) {
+                            if confirm || matches!(state, Panel::Planning) {
                                 "Cancel"
                             } else {
                                 "Done"

@@ -1219,7 +1219,8 @@ impl Render for Strata {
         } else {
             0.
         };
-        let width = full - side;
+        let inspector = self.inspector(size.width);
+        let width = full - side - if inspector { 355. } else { 0. };
         let short = size.height < px(470.);
         let mut body = col()
             .flex_1()
@@ -1310,6 +1311,7 @@ impl Render for Strata {
                     d.child(self.footer(width, cx).id("footer"))
                 }),
             )
-            .children(self.overlay(size, cx))
+            .when(inspector, |d| d.child(self.details(size, cx)))
+            .when(!inspector, |d| d.children(self.overlay(size, cx)))
     }
 }
