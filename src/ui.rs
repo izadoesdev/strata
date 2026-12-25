@@ -1,4 +1,5 @@
 use crate::{
+    advice::{Advice, Verdict},
     app::{Page, Panel, Strata},
     commands::{Cmd, Cmd::*},
     kind::Kind,
@@ -429,7 +430,7 @@ impl Strata {
             ),
             Panel::Looking(path) => ("Looking into this…".into(), place(path), 0),
             Panel::Confirm(plan) => {
-                let n = plan.ids.len();
+                let n = plan.items.len();
                 let what = if n == 1 {
                     "1 item".into()
                 } else {
@@ -437,11 +438,14 @@ impl Strata {
                 };
                 let mut detail =
                     format!("{} comes back when you empty the Trash.", bytes(plan.back));
-                if plan.ids.iter().any(|&id| {
-                    self.advice(id)
-                        .is_some_and(|a| a.verdict == crate::advice::Verdict::OnlyCopy)
-                }) {
-                    detail.push_str(" At least one item has no other copy.");
+                let lost = plan.items.iter();
+                match lost.filter(|(_, a)| a.verdict == Verdict::OnlyCopy).count() {
+                    0 => {}
+                    1 if n == 1 => detail.push_str(" Something in it is nowhere else."),
+                    1 => detail.push_str(" One of them has something that is nowhere else."),
+                    lost => {
+                        detail += &format!(" {lost} of them have something that is nowhere else.")
+                    }
                 }
                 (format!("Move {what} to the Trash?"), detail, n)
             }
@@ -467,6 +471,10 @@ impl Strata {
             _ => unreachable!(),
         };
         let confirm = matches!(state, Panel::Confirm(_) | Panel::Empty(_));
+        // What speaks against moving something needs another line.
+        let warned = |(_, a): &(u32, Advice)| a.verdict >= Verdict::Check;
+        let warned = matches!(state, Panel::Confirm(plan) if plan.items.iter().any(warned));
+        let height = if warned { 66. } else { 48. };
         let accept = if matches!(state, Panel::Empty(_)) {
             "Delete for good"
         } else {
@@ -501,23 +509,34 @@ impl Strata {
                     n,
                     cx.processor(move |s, r: std::ops::Range<usize>, _, _| {
                         r.map(|i| {
+                            let mut warning = None;
                             let (path, note) = match &s.panel {
                                 Some(Panel::Empty(items)) => {
                                     (items[i].from.clone(), bytes(items[i].frees))
                                 }
                                 Some(Panel::Confirm(plan)) => {
-                                    let id = plan.ids[i];
-                                    let amount = s.alone(id).map_or_else(
-                                        || format!("{} on disk", bytes(s.disk[id].bytes)),
+                                    let (id, advice) = &plan.items[i];
+                                    warning = (advice.verdict >= Verdict::Check).then_some(advice);
+                                    let amount = s.alone(*id).map_or_else(
+                                        || format!("{} on disk", bytes(s.disk[*id].bytes)),
                                         |n| format!("{} back", bytes(n)),
                                     );
-                                    (s.disk.path(id), amount)
+                                    (s.disk.path(*id), amount)
                                 }
                                 Some(Panel::Failed(m)) => m.failed[i].clone(),
                                 _ => unreachable!(),
                             };
                             let full = place(&path);
-                            let spoken = format!("{full}, {note}");
+                            let warning = warning.map(|advice| {
+                                let color = if advice.verdict == Verdict::OnlyCopy {
+                                    RED
+                                } else {
+                                    SUB
+                                };
+                                (format!("{}. {}", advice.verdict.name(), advice.why), color)
+                            });
+                            let said = warning.as_ref().map_or("", |(said, _)| said);
+                            let spoken = format!("{full}, {note}. {said}");
                             let (name, note) = if confirm {
                                 let name = path.file_name().unwrap_or_default();
                                 let folder = place(path.parent().unwrap_or(&path));
@@ -528,19 +547,22 @@ impl Strata {
                             };
                             col()
                                 .id(("path", i))
-                                .h(px(48.))
+                                .h(px(height))
                                 .justify_center()
                                 .role(Role::ListItem)
                                 .aria_label(spoken.clone())
                                 .tooltip(tip(spoken))
                                 .child(line().text_ellipsis_middle().child(name))
                                 .child(small().text_ellipsis_middle().child(note))
+                                .when_some(warning, |d, (said, color)| {
+                                    d.child(small().text_color(rgb(color)).child(said))
+                                })
                         })
                         .collect::<Vec<_>>()
                     }),
                 )
                 .track_scroll(&self.menu_scroll)
-                .h((size.height - px(212.)).min(px(48. * n.min(7) as f32)))
+                .h((size.height - px(212.)).min(px(height * n.min(7) as f32)))
                 .bg(rgb(SIDE))
                 .px(px(7.)),
             );

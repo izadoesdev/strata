@@ -463,7 +463,7 @@ impl Strata {
             }
             if matches!(cmd, Next | Prev) {
                 let count = match &self.panel {
-                    Some(Panel::Confirm(plan)) => plan.ids.len(),
+                    Some(Panel::Confirm(plan)) => plan.items.len(),
                     Some(Panel::Empty(items)) => items.len(),
                     Some(Panel::Failed(outcome)) => outcome.failed.len(),
                     _ => 0,

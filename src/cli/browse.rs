@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     advice::{Judge, safe},
+    busy::Busy,
     index::{Index, Listing, Type},
     journal::Outcome,
     report::{self, Why},
@@ -399,7 +400,8 @@ impl Browser {
                     Ok(report::why(&listing, id))
                 } else {
                     let path = listing.path(id);
-                    Ok(report::why_file(&path, &path.symlink_metadata()?))
+                    let info = path.symlink_metadata()?;
+                    Ok(report::why_file(&path, &info, &Busy::now()))
                 }
             }));
         }
@@ -591,6 +593,7 @@ impl Browser {
 mod tests {
     use super::*;
     use crate::{
+        advice::Verdict,
         cli::terminal::Page,
         journal::Trashed,
         scan::{Change, scan},
@@ -686,7 +689,7 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_is_protected_even_through_its_parent() {
+    fn a_tool_cleans_its_own_folders() {
         let root = testing::folder("browse-tool");
         let cache = root.join(".cache/uv");
         fs::create_dir_all(&cache).unwrap();
@@ -703,10 +706,12 @@ mod tests {
             );
             assert!(marks.is_empty());
         }
+        // Someone can still decide about everything around them.
         marks
             .toggle(&listing, &[testing::find(&listing, &root.join(".cache"))])
             .unwrap();
-        assert!(Plan::new(&listing.index, marks, &Default::default()).is_err());
+        let plan = Plan::new(&listing.index, marks, &Default::default()).unwrap();
+        assert_eq!(plan.choice.advice[0].verdict, Verdict::Check);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -747,7 +752,9 @@ mod tests {
         load(&mut browser);
         let old = root.join("file");
         let info = old.metadata().unwrap();
-        browser.explaining = Some(thread::spawn(move || Ok(report::why_file(&old, &info))));
+        browser.explaining = Some(thread::spawn(move || {
+            Ok(report::why_file(&old, &info, &Busy::default()))
+        }));
         browser.key(End.into(), 10);
         browser.tick().unwrap();
         assert!(browser.detail.is_none() && browser.explaining.is_none());

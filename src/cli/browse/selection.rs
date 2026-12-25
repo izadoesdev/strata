@@ -1,8 +1,8 @@
-//! A mark outlives the open folder. Always move the original device and
-//! inode, even if another file has taken its place since the review.
-use super::super::{How, pick::Choice, why::examine};
+//! What someone marked in any folder. A mark is for one file or folder on the disk, and never for
+//! another one that took its place.
+use super::super::pick::Choice;
 use crate::{
-    advice::{Advice, Judge, Verdict},
+    advice::Judge,
     engine::Matches,
     index::{Index, Listing},
     journal::Outcome,
@@ -12,7 +12,9 @@ use crate::{
     trash::{self, Chosen},
     weigh::{Weights, weigh},
 };
+use rayon::prelude::*;
 use std::{
+    cmp::Reverse,
     collections::BTreeMap,
     io,
     os::unix::fs::MetadataExt,
@@ -25,9 +27,9 @@ use std::{
 
 #[derive(Clone)]
 struct Mark {
+    /// The folder itself, or the one that a file is in.
     folder: u32,
     directory: bool,
-    frees: u64,
     inode: u64,
     device: u32,
 }
@@ -35,28 +37,18 @@ struct Mark {
 #[derive(Default, Clone)]
 pub(super) struct Marks(BTreeMap<PathBuf, Mark>);
 
-fn tool(index: &Index, id: u32) -> Option<&'static str> {
-    match index[id].what.known()?.back {
-        Back::Tool(command) => Some(command),
-        _ => None,
-    }
-}
-
-pub(super) fn managed(listing: &Listing, id: u32) -> Option<&'static str> {
-    let mut folder = if listing[id].dir() {
-        id
-    } else {
-        listing[id].parent
-    };
+/// The command that cleans something, or what it is a part of, better than the Trash.
+pub(super) fn managed(listing: &Listing, mut id: u32) -> Option<&'static str> {
     loop {
-        if let Some(command) = tool(listing, folder) {
+        let known = listing[id].what.known();
+        if let Some(Back::Tool(command)) = known.map(|known| known.back) {
             return Some(command);
         }
-        let parent = listing[folder].parent;
-        if parent == folder {
+        let parent = listing[id].parent;
+        if parent == id {
             return None;
         }
-        folder = parent;
+        id = parent;
     }
 }
 
@@ -123,7 +115,6 @@ impl Marks {
                         } else {
                             listing[id].parent
                         },
-                        frees: listing[id].bytes.saturating_sub(listing[id].copied()),
                         inode: listing[id].inode,
                         device: listing.device(id),
                     },
@@ -152,164 +143,87 @@ pub(super) struct Plan {
     pub weights: Weights,
     pub back: u64,
     chosen: Vec<Chosen>,
-    checks: Vec<Advice>,
-}
-
-/// A parent must not hide a tool, an only copy or an uncommitted checkout.
-fn check_folder(
-    listing: &Listing,
-    id: u32,
-    judge: &Judge,
-    checks: &mut Vec<Advice>,
-) -> io::Result<(Item, Advice)> {
-    let mut advice = judge.one(judge.whole(id).unwrap_or(id));
-    checks.push(advice.clone());
-    let mut pending = vec![id];
-    while let Some(child) = pending.pop() {
-        let node = &listing[child];
-        if let Some(command) = tool(listing, child) {
-            let path = place(&listing.path(child));
-            return Err(io::Error::other(format!(
-                "{path} stays. Clean with  {command}"
-            )));
-        }
-        let known = node.what.known();
-        if child != advice.id
-            && (node.what.checkout() || known.is_some_and(|k| k.back == Back::Never))
-        {
-            let inner = judge.one(child);
-            if inner.verdict == Verdict::OnlyCopy
-                || (inner.verdict == Verdict::Check && advice.verdict != Verdict::OnlyCopy)
-            {
-                advice = inner.clone();
-                advice.why = format!("{}  {}", place(&listing.path(child)), inner.why);
-            }
-            checks.push(inner);
-        }
-        pending.extend(node.children().filter(|&id| listing[id].dir()));
-    }
-    Ok((Item::new(listing, id), advice))
 }
 
 impl Plan {
     pub fn new(index: &Arc<Index>, marks: Marks, cancel: &AtomicBool) -> io::Result<Self> {
+        let stopped = || cancel.load(Relaxed);
         let listing = Listing::new(index.clone());
         let judge = Judge::new(index, None);
-        let mut entries = Vec::new();
-        let mut checks = vec![];
-        let stopped = || cancel.load(Relaxed);
-        for (path, mark) in marks.0 {
+        let entry = |(path, mark): (PathBuf, Mark)| -> io::Result<_> {
             if stopped() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let info = path.symlink_metadata()?;
-            if info.dev() as u32 != mark.device || info.ino() != mark.inode {
-                return Err(io::Error::other(format!(
-                    "{} changed. Pick again.",
-                    place(&path)
-                )));
-            }
+            let info = path.symlink_metadata().ok();
+            let info =
+                info.filter(|info| (info.dev() as u32, info.ino()) == (mark.device, mark.inode));
+            let Some(info) = info else {
+                let message = format!("{} changed. Pick it again.", place(&path));
+                return Err(io::Error::other(message));
+            };
             let (item, advice) = if mark.directory {
-                check_folder(&listing, mark.folder, &judge, &mut checks)?
+                let advice = judge.each(&[mark.folder]).remove(0);
+                (Item::new(&listing, mark.folder), advice)
             } else {
-                let mut found = report::why_file(&path, &info);
-                let whole = judge.whole(mark.folder).unwrap_or(mark.folder);
-                if index[whole]
-                    .what
-                    .known()
-                    .is_some_and(|k| k.back == Back::Never)
-                {
-                    found.advice = judge.one(whole);
-                    checks.push(found.advice.clone());
-                }
+                let found = report::why_file(&path, &info, &judge.busy);
                 (found.item, found.advice)
             };
-            if let Some(tool) = advice.tool {
-                return Err(io::Error::other(format!("Clean with  {tool}")));
-            }
             let chosen = Chosen {
                 path,
                 device: mark.device,
                 inode: mark.inode,
-                frees: mark.frees,
+                frees: 0,
             };
-            entries.push((advice, item, chosen));
-        }
-        entries.sort_by_key(|(a, item, _)| {
-            let priority = match a.verdict {
-                Verdict::OnlyCopy => 0,
-                Verdict::Check => 1,
-                Verdict::Unknown => 2,
-                Verdict::Safe => 3,
-            };
-            (priority, std::cmp::Reverse(item.bytes))
-        });
+            Ok((advice, item, chosen))
+        };
+        // There can be thousands of files, and Git gets a question about each.
+        let entries = marks.0.into_par_iter().map(entry);
+        let mut entries: Vec<_> = entries.collect::<io::Result<_>>()?;
+        // What speaks against going comes first.
+        entries.sort_by_key(|(advice, item, _)| Reverse((advice.verdict, item.bytes)));
         let paths: Vec<_> = entries
             .iter()
             .map(|(_, _, chosen)| chosen.path.clone())
             .collect();
         let weights =
             weigh(&paths, &AtomicU64::default(), &stopped).ok_or(io::ErrorKind::Interrupted)?;
-        let back = weights.back(|_| true);
         let mut advice = vec![];
         let mut items = vec![];
         let mut chosen = vec![];
-        for (entry, item, mut mark) in entries {
-            if paths.len() == 1 {
-                mark.frees = back;
-            }
-            advice.push(entry);
-            items.push(item);
-            chosen.push(mark);
+        for (i, entry) in entries.into_iter().enumerate() {
+            advice.push(entry.0);
+            items.push(entry.1);
+            chosen.push(Chosen {
+                frees: weights.alone(i).unwrap_or(0),
+                ..entry.2
+            });
         }
         Ok(Self {
             choice: Choice::review(advice, items),
+            back: weights.back(|_| true),
             weights,
-            back,
             chosen,
-            checks,
         })
     }
 
+    /// Moves everything but what has more against it than when someone agreed.
     pub fn send(self, index: &Index) -> Outcome {
-        let checks = self.checks.iter().collect::<Vec<_>>();
-        let doubts = Judge::new(index, None).doubts(&checks);
-        if !doubts.is_empty() {
-            return Outcome {
-                failed: doubts
-                    .into_iter()
-                    .map(|(id, reason)| (index.path(id), reason))
-                    .collect(),
-                ..Default::default()
-            };
-        }
-        let mut failed = vec![];
-        let how = How {
-            json: true,
-            fresh: false,
-        };
-        for (chosen, advice) in self.chosen.iter().zip(self.choice.advice) {
-            if chosen.path.is_dir() {
-                continue;
-            }
-            match examine(&chosen.path, &how) {
-                Ok((now, _))
-                    if (now.advice.verdict != advice.verdict
-                        && advice.verdict != Verdict::OnlyCopy)
-                        || now.advice.tool.is_some() =>
-                {
-                    failed.push((chosen.path.clone(), now.advice.why));
-                }
-                Err(error) => failed.push((chosen.path.clone(), error.to_string())),
-                _ => {}
-            }
-        }
-        if !failed.is_empty() {
-            return Outcome {
-                failed,
-                ..Default::default()
-            };
-        }
-        trash::send(self.chosen)
+        let all = self.choice.advice.iter().zip(&self.choice.items);
+        let folders = all.filter(|(_, item)| item.folder);
+        let folders: Vec<_> = folders.map(|(advice, _)| advice).collect();
+        let doubts = Judge::new(index, None).doubts(&folders).into_iter();
+        let doubts: Vec<_> = doubts.map(|(id, why)| (index.path(id), why)).collect();
+        let mut stays = vec![];
+        let mut goes = self.chosen;
+        goes.retain(|chosen| {
+            let doubt = doubts
+                .iter()
+                .find(|(path, _)| chosen.path.starts_with(path));
+            stays.extend(doubt.map(|(_, why)| (chosen.path.clone(), why.clone())));
+            doubt.is_none()
+        });
+        let mut outcome = trash::send(goes);
+        outcome.failed.extend(stays);
+        outcome
     }
 }

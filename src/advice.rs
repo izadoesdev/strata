@@ -4,7 +4,7 @@ use crate::{
     busy::Busy,
     git::{self, State},
     index::{Index, LISTED},
-    known::{Back, What},
+    known::{Back, Known, What},
     mac,
     memory::Memory,
     text::{days_ago, place, span, unix_now, when},
@@ -35,18 +35,18 @@ static POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
     pool.build().expect("a few threads")
 });
 
-/// Whether something can go.
+/// Whether something can go. More speaks against it with each of these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
     /// Nothing needs it, and nothing is lost.
     Safe,
+    /// Only a person can tell.
+    Unknown,
     /// Nothing is lost, but someone or something may still need it.
     Check,
     /// Something in it is nowhere else.
     OnlyCopy,
-    /// Only a person can tell.
-    Unknown,
 }
 
 impl Verdict {
@@ -97,7 +97,7 @@ pub fn safe(advice: &[Advice]) -> &[Advice] {
 /// What a judgement goes by.
 pub struct Judge<'index> {
     index: &'index Index,
-    busy: Busy,
+    pub busy: Busy,
     /// What Git said about checkouts that haven't changed since, for example.
     memory: Memory,
     before: Option<u32>,
@@ -215,18 +215,34 @@ impl<'index> Judge<'index> {
         POOL.install(|| advice.par_iter().filter_map(doubt).collect())
     }
 
-    /// What there is to say about one thing, whatever it is.
+    /// What there is to say about each of these, or about what they are only a part of.
+    pub fn each(&self, ids: &[u32]) -> Vec<Advice> {
+        let whole = |&id: &u32| self.whole(id).unwrap_or(id);
+        let ids: Vec<_> = ids.iter().map(whole).collect();
+        // Many of them can be a part of the same thing.
+        let once: HashSet<_> = ids.iter().copied().collect();
+        let once = once.into_par_iter().map(|id| (id, self.one(id)));
+        let advice: HashMap<_, _> = POOL.install(|| once.collect());
+        ids.iter().map(|id| advice[id].clone()).collect()
+    }
+
+    /// What there is to say about something with everything in it, whatever it is.
     pub fn one(&self, id: u32) -> Advice {
-        if !self.index[id].dir()
-            && let Some(advice) = installer(id, &self.index.path(id))
+        let node = &self.index[id];
+        let someones = "Only you know whether you still need it.";
+        if !node.dir() {
+            let advice = file(id, &self.index.path(id), &self.busy);
+            return advice.unwrap_or_else(|| Advice::new(id, Verdict::Unknown, someones));
+        }
+        if node.what.checkout() {
+            return self.checkout(id);
+        }
+        if node.plain()
+            && let Some(advice) = self.inside(id)
         {
             return advice;
         }
-        let what = self.index[id].what;
-        if what.checkout() {
-            return self.checkout(id);
-        }
-        let why = match what.known() {
+        let why = match node.what.known() {
             Some(known) if known.back == Back::Each => {
                 "It holds separate things, so look at them one by one."
             }
@@ -235,9 +251,51 @@ impl<'index> Judge<'index> {
                 "Git keeps files in it."
             }
             Some(known) if known.back != Back::Keep => return self.made(id),
-            _ => "Only you know whether you still need it.",
+            _ => someones,
         };
         Advice::new(id, Verdict::Unknown, why)
+    }
+
+    /// What speaks most against losing everything in a folder, if Strata knows of anything.
+    fn inside(&self, folder: u32) -> Option<Advice> {
+        let path = self.index.path(folder);
+        let mut found = vec![];
+        let mut pending = vec![folder];
+        while let Some(id) = pending.pop() {
+            for id in self.index[id].children() {
+                let node = &self.index[id];
+                let back = node.what.known().map(|known| known.back);
+                if node.what.checkout() || matches!(back, Some(Back::Never | Back::Tool(_))) {
+                    found.push(id);
+                } else if node.plain() {
+                    pending.push(id);
+                }
+            }
+        }
+        let found: Vec<_> = POOL.install(|| found.into_par_iter().map(|id| self.one(id)).collect());
+        let about = |advice: &Advice| {
+            let inner = self.index.path(advice.id);
+            let name = inner.strip_prefix(&path).unwrap_or(&inner).display();
+            format!("{name}: {}", advice.why)
+        };
+        let lost = found.iter();
+        let lost = lost.filter(|advice| advice.verdict == Verdict::OnlyCopy);
+        let rank = |advice: &&Advice| self.index[advice.id].rank();
+        if let Some(largest) = lost.clone().min_by_key(rank) {
+            let more = match lost.count() - 1 {
+                0 => String::new(),
+                1 => " One more thing in it is nowhere else.".into(),
+                more => format!(" {more} more things in it are nowhere else."),
+            };
+            let why = about(largest) + &more;
+            return Some(Advice::new(folder, Verdict::OnlyCopy, &why));
+        }
+        let program = self.busy.who(&path).filter(|program| !program.shell);
+        let why = match program {
+            Some(program) => program.using(),
+            None => about(found.iter().find(|advice| advice.tool.is_some())?),
+        };
+        Some(Advice::new(folder, Verdict::Check, &why))
     }
 
     /// The outermost thing that something is part of, such as the `node_modules` around a package.
@@ -291,7 +349,7 @@ impl<'index> Judge<'index> {
         let who = self.busy.who(&path);
         let since = match who {
             Some(program) if program.shell => "A terminal is open in it.".into(),
-            Some(program) => format!("{} is using it.", program.name),
+            Some(program) => program.using(),
             None if rested => format!("Unchanged for {}.", span(project.changed)),
             None => format!("You changed it {}.", when(project.changed)),
         };
@@ -455,9 +513,11 @@ impl<'index> Judge<'index> {
             return advice;
         }
         use Verdict::*;
+        // That a program uses it says less than that it never comes back.
         let who = self.busy.who(&self.index.path(id));
+        let who = who.filter(|_| known.back != Back::Never);
         let (verdict, why) = match known.back {
-            _ if let Some(program) = who => (Check, format!("{} is using it.", program.name)),
+            _ if let Some(program) = who => (Check, program.using()),
             Back::Itself => (Safe, "Whatever made it makes it again.".into()),
             Back::Download => (Safe, "It downloads again when something needs it.".into()),
             Back::Run(command) => {
@@ -470,7 +530,7 @@ impl<'index> Judge<'index> {
                 let why = "Its own command cleans it without breaking anything.";
                 (Check, why.into())
             }
-            _ => (OnlyCopy, "It doesn’t come back.".into()),
+            _ => return irreplaceable(id, known),
         };
         advice.verdict = verdict;
         advice.why = match (who, known.note) {
@@ -524,6 +584,13 @@ impl<'index> Judge<'index> {
     }
 }
 
+/// What there is to say about a file by itself, if anything.
+pub fn file(id: u32, path: &Path, busy: &Busy) -> Option<Advice> {
+    let used = busy.who(path);
+    let used = used.map(|program| Advice::new(id, Verdict::Check, &program.using()));
+    used.or_else(|| installer(id, path))
+}
+
 /// Whether this is a disk image or a package that someone downloaded to install something.
 pub fn installs(path: &Path) -> bool {
     let extension = path.extension().and_then(OsStr::to_str);
@@ -534,10 +601,16 @@ pub fn installs(path: &Path) -> bool {
 }
 
 /// What there is to say about something that was downloaded to install something, if it was.
-pub fn installer(id: u32, path: &Path) -> Option<Advice> {
+fn installer(id: u32, path: &Path) -> Option<Advice> {
     let downloaded = installs(path).then(|| mac::added(path).unwrap_or(0))?;
     let why = format!("You downloaded it {}.", when(downloaded));
     Some(Advice::new(id, Verdict::Check, &why))
+}
+
+/// What there is to say about something that nothing makes again.
+pub fn irreplaceable(id: u32, known: &Known) -> Advice {
+    let why = format!("It doesn’t come back. {}", known.note);
+    Advice::new(id, Verdict::OnlyCopy, why.trim_end())
 }
 
 /// The command for the first of these files that is around something, up to its project.
@@ -807,6 +880,74 @@ mod tests {
         assert!(
             pushed.verdict == Check && pushed.back.as_deref().unwrap().starts_with("git clone ")
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_is_judged_by_the_worst_thing_in_it() {
+        let root = testing::folder("advice-inside");
+        for name in ["work/pushed", "work/deep/changed", "work/deep/new"] {
+            repository(&root.join(name));
+        }
+        write(root.join("work/deep/changed/art.bin"), LARGE);
+        write(root.join("work/deep/new/notes"), 10);
+        write(root.join("home/.codex/sessions/one.jsonl"), 10);
+        write(root.join("home/.cache/uv/wheel"), 10);
+        write(root.join("letters/one"), LARGE);
+        write(root.join("letters/two"), LARGE);
+        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
+        let mut busy = Busy::default();
+        busy.note("/usr/bin/tail", &root.join("home/.codex/sessions"));
+        busy.note("/usr/bin/tail", &root.join("letters/one"));
+        busy.note("/bin/zsh", &root.join("work/pushed"));
+        let judge = Judge {
+            index: &index,
+            busy,
+            memory: Memory::default(),
+            before: None,
+        };
+        let ids = |names: &[&str]| -> Vec<u32> {
+            let find = |name| testing::find(&index, &root.join(name));
+            names.iter().map(find).collect()
+        };
+        let expected = [
+            (
+                "work",
+                OnlyCopy,
+                "deep/changed: 1 change isn’t committed. One more thing in it is nowhere else.",
+            ),
+            (
+                "home",
+                OnlyCopy,
+                ".codex/sessions: It doesn’t come back. Deleted conversations can’t be opened again.",
+            ),
+            (
+                "home/.cache",
+                Check,
+                "uv: Its own command cleans it without breaking anything.",
+            ),
+            ("letters", Check, "tail is using it."),
+            ("letters/one", Check, "tail is using it."),
+            (
+                "letters/two",
+                Unknown,
+                "Only you know whether you still need it.",
+            ),
+        ];
+        let advice = judge.each(&ids(&expected.map(|(name, ..)| name)));
+        for ((name, verdict, why), advice) in expected.into_iter().zip(&advice) {
+            assert_eq!((advice.verdict, &*advice.why), (verdict, why), "{name}");
+        }
+
+        // Someone who gave up these letters may not know about what came later.
+        repository(&root.join("letters"));
+        write(root.join("letters/three"), 10);
+        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
+        let judge = Judge::new(&index, None);
+        let letters = testing::find(&index, &root.join("letters"));
+        let before = Advice::new(letters, Unknown, "");
+        let doubts = judge.doubts(&[&before]);
+        assert_eq!(doubts[&letters], "1 change isn’t committed.");
         fs::remove_dir_all(root).unwrap();
     }
 

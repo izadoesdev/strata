@@ -1,7 +1,8 @@
 //! Looking up a path, weighing a selection and changing files all run off the window thread.
 use super::{Page, Panel, Strata};
 use crate::{
-    advice::Judge,
+    advice::{Advice, Judge},
+    busy::Busy,
     engine::{Judged, Order},
     index::Listing,
     journal::{Journal, Outcome, Trashed},
@@ -12,7 +13,8 @@ use crate::{
 };
 use gpui::Context;
 use std::{
-    collections::HashSet,
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, atomic::AtomicU64},
 };
@@ -24,7 +26,7 @@ fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result
     } else {
         let info = path.symlink_metadata();
         let info = info.map_err(|e| format!("{} · {e}", place(&path)))?;
-        report::why_file(&path, &info)
+        report::why_file(&path, &info, &Busy::now())
     };
     found.frees = measured.or_else(|| {
         let weights = weigh(&[path], &AtomicU64::default(), &|| false);
@@ -34,39 +36,35 @@ fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result
 }
 
 pub struct Plan {
-    pub ids: Vec<u32>,
+    /// What goes, with what there is to say about it. What speaks against that comes first.
+    pub items: Vec<(u32, Advice)>,
     pub back: u64,
     // A mixed selection can include things the engine never weighed.
     measured: Option<Weights>,
     judged: Arc<Judged>,
-    cleanup: bool,
 }
 
 impl Plan {
     fn send(self, disk: &Listing, copies: &crate::engine::Matches) -> (Outcome, u64) {
-        let mut ids = self.ids.clone();
-        let mut stayed = vec![];
-        if self.cleanup {
-            let selected: HashSet<_> = ids.iter().copied().collect();
-            let advice: Vec<_> = self
-                .judged
-                .advice
-                .iter()
-                .filter(|a| selected.contains(&a.id))
-                .collect();
-            let doubts = Judge::new(disk, None).doubts(&advice);
-            ids.retain(|id| !doubts.contains_key(id));
-            stayed.extend(doubts.into_iter().map(|(id, why)| (disk.path(id), why)));
+        let advice: Vec<_> = self.items.iter().map(|(_, advice)| advice).collect();
+        let doubts = Judge::new(disk, None).doubts(&advice);
+        let mut stay = vec![];
+        let mut go = vec![];
+        for (id, advice) in &self.items {
+            match doubts.get(&advice.id) {
+                Some(why) => stay.push((disk.path(*id), why.clone())),
+                None => go.push(*id),
+            }
         }
-        let mut outcome = trash::move_all(disk, copies, &ids);
-        outcome.failed.extend(stayed);
-        let back = if outcome.done.len() == self.ids.len() {
+        let mut outcome = trash::move_all(disk, copies, &go);
+        outcome.failed.extend(stay);
+        let back = if outcome.done.len() == self.items.len() {
             self.back
         } else {
             let moved: HashSet<_> = outcome.done.iter().map(|item| &item.from).collect();
             let gone = |id| id != crate::index::GONE && moved.contains(&disk.path(id));
             match self.measured {
-                Some(weights) => weights.back(|i| gone(self.ids[i])),
+                Some(weights) => weights.back(|i| gone(self.items[i].0)),
                 None => self
                     .judged
                     .weights
@@ -142,7 +140,6 @@ impl Strata {
         let selected = self.picked.ids.clone();
         let exact = self.picked.back;
         let judged = self.judged.clone();
-        let cleanup = self.query.page == Page::Cleanup;
         self.inspect(
             Panel::Planning,
             move || {
@@ -159,21 +156,29 @@ impl Strata {
                     .filter(|id| selected.contains(id))
                     .collect();
                 let ids = trash::plan(&disk, &copies, &ids)?;
+                let known = judged.advice.iter().map(|a| (a.id, a.clone()));
+                let mut advice: HashMap<_, _> = known.collect();
+                let mut new = ids.clone();
+                new.retain(|id| !advice.contains_key(id));
+                let judge = Judge::new(&disk, None);
+                advice.extend(new.iter().copied().zip(judge.each(&new)));
+                let about = |id| (id, advice.remove(&id).expect("advice"));
+                let mut items: Vec<_> = ids.into_iter().map(about).collect();
+                items.sort_by_key(|(_, advice)| Reverse(advice.verdict));
                 let (back, measured) = match exact {
                     Some(back) => (back, None),
                     None => {
-                        let paths: Vec<_> = ids.iter().map(|&id| disk.path(id)).collect();
+                        let paths: Vec<_> = items.iter().map(|&(id, _)| disk.path(id)).collect();
                         let weights =
                             weigh(&paths, &AtomicU64::default(), &|| false).unwrap_or_default();
                         (weights.back(|_| true), Some(weights))
                     }
                 };
                 Ok(Panel::Confirm(Plan {
-                    ids,
+                    items,
                     back,
                     measured,
                     judged,
-                    cleanup,
                 }))
             },
             cx,

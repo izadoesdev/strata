@@ -1,12 +1,13 @@
 //! What every command answers. People and programs get the same facts, and so does the window.
 use crate::{
-    advice::{Advice, Judge, Verdict, installer, installs},
+    advice::{self, Advice, Judge, Verdict, installs, irreplaceable},
+    busy::Busy,
     git,
     history::{Difference, differences},
     index::{Index, Listing, Type},
     journal::{Outcome, Trashed},
     kind::{self, KINDS, Kind},
-    known::What,
+    known::{Back, What},
     mac,
     text::visible,
     weigh::Weights,
@@ -458,7 +459,7 @@ pub fn why(listing: &Listing, id: u32) -> Why {
 }
 
 /// The same for a file. A scan only counts small ones, so this asks the disk.
-pub fn why_file(path: &Path, info: &Metadata) -> Why {
+pub fn why_file(path: &Path, info: &Metadata, busy: &Busy) -> Why {
     let checkout = git::checkout(path);
     let whole = path.parent().and_then(What::around);
     let tracked = |checkout: &Path| {
@@ -472,6 +473,10 @@ pub fn why_file(path: &Path, info: &Metadata) -> Why {
     } else {
         "Only you know whether you still need it."
     };
+    let advice = match whole.and_then(|(_, what)| what.known()) {
+        Some(known) if known.back == Back::Never => irreplaceable(0, known),
+        _ => advice::file(0, path, busy).unwrap_or_else(|| Advice::new(0, Verdict::Unknown, why)),
+    };
     Why {
         item: Item {
             path: visible(path),
@@ -484,14 +489,14 @@ pub fn why_file(path: &Path, info: &Metadata) -> Why {
             added: mac::added(path).unwrap_or(0),
             incomplete: false,
         },
-        advice: installer(0, path).unwrap_or_else(|| Advice::new(0, Verdict::Unknown, why)),
+        advice,
         frees: None,
         part_of: whole.map(|(whole, what)| Part {
             path: visible(whole),
             what: what.name(),
         }),
         project: checkout.map(visible),
-        used_by: None,
+        used_by: busy.who(path).map(|program| program.name.clone()),
         source: mac::source(path),
         largest: vec![],
     }

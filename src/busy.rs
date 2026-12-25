@@ -15,7 +15,14 @@ pub struct Program {
     pub shell: bool,
 }
 
-/// Every folder that a program works in, runs from or has a file open in.
+impl Program {
+    /// Why something has to wait for it.
+    pub fn using(&self) -> String {
+        format!("{} is using it.", self.name)
+    }
+}
+
+/// Every folder that a program works in, runs from or has a file open in, and those files.
 #[derive(Default)]
 pub struct Busy(HashMap<PathBuf, Program>);
 
@@ -57,10 +64,10 @@ impl Busy {
         }
     }
 
-    /// Something that uses this folder or anything in it. A shell only counts when nothing else
-    /// does.
-    pub fn who(&self, folder: &Path) -> Option<&Program> {
-        self.0.get(short(folder))
+    /// Something that uses this file, or anything in this folder. A shell only counts when nothing
+    /// else does.
+    pub fn who(&self, place: &Path) -> Option<&Program> {
+        self.0.get(short(place))
     }
 }
 

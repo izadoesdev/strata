@@ -21,7 +21,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Choice {
     pub advice: Vec<Advice>,
-    items: Vec<Item>,
+    pub items: Vec<Item>,
     parent: Vec<Option<usize>>,
     locked: Vec<bool>,
     selected: Vec<bool>,

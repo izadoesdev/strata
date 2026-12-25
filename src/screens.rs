@@ -68,6 +68,7 @@ impl Screen {
     fn read<T>(&mut self, f: impl FnOnce(&Strata) -> T) -> T {
         self.window.update(&mut self.cx, |s, _, _| f(s)).unwrap()
     }
+    #[track_caller]
     fn until(&mut self, f: impl Fn(&Strata) -> bool) {
         let start = Instant::now();
         loop {
@@ -477,7 +478,9 @@ fn refresh_open_folder() {
         fs::create_dir(root.join(format!("new{i}"))).unwrap();
     }
     s.keys("cmd-r");
-    s.until(|s| !Arc::ptr_eq(&original, &s.disk.index) && s.work.is_none());
+    s.until(|s| {
+        !Arc::ptr_eq(&original, &s.disk.index) && s.status.scan.is_none() && s.work.is_none()
+    });
     s.read(|s| {
         assert_eq!(s.query.page, Folder(testing::find(&s.disk, &folder)));
         assert_eq!(s.disk.path(s.current().unwrap()), path);
@@ -562,7 +565,7 @@ fn trash_from_window() {
             && s.status.search.is_none()
     });
     s.keys("cmd-3 cmd-a cmd-backspace");
-    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.ids.len() == 2));
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 2));
     fs::remove_file(lock).unwrap();
     s.keys("enter");
     s.until(|s| matches!(&s.panel, Some(Panel::Failed(outcome)) if outcome.failed.len() == 1 && outcome.failed[0].0 == packages));

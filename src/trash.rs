@@ -58,8 +58,8 @@ pub fn plan(listing: &Listing, matches: &Matches, ids: &[u32]) -> Result<Vec<u32
             || (node.dir() && protected(&listing.path(id)))
         {
             return Err(
-                "Deselect protected locations, scanned places, the Trash and folders \
-                 that couldn’t be read completely.",
+                "Protected locations, scanned places, the Trash and folders that couldn’t \
+                 be read completely have to stay.",
             );
         }
         if selected(node.parent).is_none() {
@@ -133,8 +133,11 @@ pub fn send(chosen: impl IntoIterator<Item = Chosen>) -> Outcome {
                     frees: item.frees,
                 };
                 // Right away, because someone can stop this before the last one.
-                if let Some(journal) = &journal {
-                    journal.add(&item).ok();
+                let noted = journal.as_ref().map(|journal| journal.add(&item));
+                if !matches!(noted, Some(Ok(()))) {
+                    let reason = "It’s in the Trash, but Strata couldn’t write that down. \
+                                  Use Finder to put it back or to delete it.";
+                    moved.failed.push((item.from.clone(), reason.into()));
                 }
                 moved.done.push(item);
             }

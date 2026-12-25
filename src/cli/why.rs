@@ -1,6 +1,7 @@
 //! Looks closely at one thing: what it is, what needs it, and what would happen without it.
 use super::{How, look, print};
 use crate::{
+    busy::Busy,
     git,
     index::Listing,
     known::What,
@@ -31,7 +32,7 @@ pub fn examine(path: &Path, how: &How) -> io::Result<(Why, Chosen)> {
     let why = if info.is_dir() {
         folder(&path, how)?
     } else {
-        report::why_file(&path, &info)
+        report::why_file(&path, &info, &Busy::now())
     };
     let chosen = Chosen {
         path,
