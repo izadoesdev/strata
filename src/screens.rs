@@ -969,15 +969,19 @@ fn what_is_inside_something_chosen_goes_with_it() {
     };
     let total = |s: &Strata| (s.picked.count, s.picked.bytes, s.picked.back);
     let whole = (1, disk[tree].bytes, Some(disk[tree].bytes));
-    press(&mut s, packages);
-    press(&mut s, tree);
-    assert_eq!(s.read(total), whole);
     // It can't stay by itself, and the window doesn't look as if it could.
+    press(&mut s, tree);
     press(&mut s, packages);
     s.read(|s| {
         assert_eq!((total(s), s.goes_with(packages)), (whole, Some(tree)));
         assert!(s.goes(packages) && !s.goes(s.disk[tree].parent));
+        assert_eq!(s.picked.ids.len(), 1);
     });
+    press(&mut s, tree);
+    press(&mut s, packages);
+    press(&mut s, tree);
+    press(&mut s, packages);
+    assert_eq!(s.read(total), whole);
     s.keys("cmd-backspace");
     s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 1));
     // Without the worktree, it is as it was before.

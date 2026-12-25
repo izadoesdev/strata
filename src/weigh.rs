@@ -35,6 +35,12 @@ pub struct Weights {
     together: Vec<(Box<[u32]>, u64)>,
     /// The closest one around each, which takes it along.
     around: Vec<Option<u32>>,
+    /// What each took at first, without the ones inside it.
+    #[serde(skip)]
+    first: Vec<u64>,
+    /// How much of that is gone since.
+    #[serde(skip)]
+    lost: Vec<u64>,
 }
 
 impl Weights {
@@ -45,6 +51,27 @@ impl Weights {
             && self.around.len() == items
             && self.around.iter().flatten().all(known)
             && self.together.iter().flat_map(|(items, _)| items).all(known)
+    }
+
+    /// Compares what each of these takes now with the first time, so that nothing promises what is
+    /// gone since. More `sizes` than these are for what wasn't weighed.
+    pub fn follow(&mut self, sizes: &[u64]) {
+        let mut now = sizes[..self.own.len()].to_vec();
+        for (around, inner) in self.around.iter().zip(sizes) {
+            if let Some(around) = *around {
+                let around = &mut now[around as usize];
+                *around = around.saturating_sub(*inner);
+            }
+        }
+        if self.first.is_empty() {
+            // Some of it may be gone since it was weighed.
+            let first = now.iter().zip(&self.own);
+            self.first = first.map(|(&now, &own)| now.max(own)).collect();
+        }
+        let lost = self.first.iter().zip(&now);
+        self.lost = lost
+            .map(|(first, &now)| first.saturating_sub(now))
+            .collect();
     }
 
     /// What this one gives back by itself, if it was weighed.
@@ -66,10 +93,17 @@ impl Weights {
         let around = |item: &u32| self.around[*item as usize];
         let goes = |item| std::iter::successors(Some(item), around).any(|i| chosen(i as usize));
         let goes: Vec<bool> = (0..self.own.len() as u32).map(goes).collect();
-        let own = self.own.iter().zip(&goes).filter(|&(_, &goes)| goes);
+        // What is gone counts as its own first. Nobody knows which of the sets had the rest, so
+        // each of them loses it.
+        let lost = |item: usize| self.lost.get(item).map_or(0, |&lost| lost);
+        let rest = |&item: &u32| lost(item as usize).saturating_sub(self.own[item as usize]);
+        let own = self.own.iter().enumerate().filter(|&(item, _)| goes[item]);
+        let own = own.map(|(item, back)| back.saturating_sub(lost(item)));
         let together = self.together.iter();
         let together = together.filter(|(items, _)| items.iter().all(|&item| goes[item as usize]));
-        own.map(|(back, _)| back).sum::<u64>() + together.map(|(_, back)| back).sum::<u64>()
+        let together =
+            together.map(|(items, back)| back.saturating_sub(items.iter().map(rest).sum()));
+        own.sum::<u64>() + together.sum::<u64>()
     }
 }
 
@@ -222,7 +256,7 @@ impl Scale {
         Weights {
             own,
             together,
-            around: vec![],
+            ..Weights::default()
         }
     }
 }
@@ -410,6 +444,34 @@ mod tests {
         assert_eq!(weights(&[project.join("shared")]).alone(0), Some(0));
         assert_eq!(weigh(&items, &AtomicU64::default(), &|| true), None);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_is_gone_does_not_come_back_again() {
+        // The second one is inside the first, which shares something with the third.
+        let weighed = Weights {
+            own: vec![50, 20, 30],
+            together: vec![([0, 2].into(), 10)],
+            around: vec![None, Some(0), None],
+            ..Default::default()
+        };
+        let back = |sizes: &[[u64; 3]]| {
+            let mut weights = weighed.clone();
+            sizes.iter().for_each(|sizes| weights.follow(sizes));
+            let alone = [0, 1, 2].map(|item| weights.alone(item).unwrap());
+            (alone, weights.back(|_| true))
+        };
+        let before = [80, 20, 30];
+        assert_eq!(back(&[before]), ([70, 20, 30], 110));
+        // What the inner one loses isn't missing twice.
+        assert_eq!(back(&[before, [65, 5, 30]]), ([55, 5, 30], 95));
+        assert_eq!(back(&[before, [60, 0, 30]]), ([50, 0, 30], 90));
+        // More than its own is gone, so that is from what they share.
+        assert_eq!(back(&[before, [25, 20, 30]]), ([20, 20, 30], 55));
+        // A build empties a folder and fills it again.
+        assert_eq!(back(&[before, [20, 20, 0], [95, 20, 30]]), back(&[before]));
+        // It got smaller after it was weighed, and before anyone heard of the result.
+        assert_eq!(back(&[[40, 20, 30]]), ([40, 20, 30], 80));
     }
 
     #[test]

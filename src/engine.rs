@@ -94,9 +94,16 @@ pub struct Judged {
 }
 
 impl Judged {
-    fn follow(&mut self, moved: &[u32]) {
-        for advice in self.advice.iter_mut().filter(|advice| advice.id != GONE) {
+    /// The same for this index, and where everything is in it. That is empty when ids are the same.
+    fn follow(&mut self, index: &Index, moved: &[u32]) {
+        let known = self.advice.iter_mut().filter(|advice| advice.id != GONE);
+        for advice in known.filter(|_| !moved.is_empty()) {
             advice.id = moved[advice.id as usize];
+        }
+        if let Some(weights) = &mut self.weights {
+            let left = |id| if id == GONE { 0 } else { index[id].bytes };
+            let sizes = self.advice.iter().map(|advice| left(advice.id));
+            weights.follow(&sizes.collect::<Vec<_>>());
         }
     }
 }
@@ -585,7 +592,7 @@ impl Worker {
             search.matches = search.matches.follow(&self.index, &index, &moved);
             further(&mut search.moved, &moved);
         }
-        Arc::make_mut(&mut self.judged).follow(&moved);
+        Arc::make_mut(&mut self.judged).follow(&index, &moved);
         if let Some((_, before)) = &mut self.judging {
             further(before, &moved);
         }
@@ -705,9 +712,7 @@ impl Worker {
         let Some((_, moved)) = current.filter(|(current, _)| Arc::ptr_eq(current, run)) else {
             return;
         };
-        if !moved.is_empty() {
-            judged.follow(moved);
-        }
+        judged.follow(&self.index, moved);
         // What was known before is better than less.
         if !done && self.judged.weights.is_some() {
             return;
@@ -1014,15 +1019,37 @@ mod tests {
             .order(Order::Refresh(vec![change(&caches), change(&two)]));
         screen.until(|s| !s.has(&two));
         assert_eq!(paths(&screen), [&one, &shared].map(Clone::clone));
-        let (advice, weights) = (&screen.judged.advice, screen.judged.weights.as_ref());
-        let left = weights.unwrap().back(|i| advice[i].id != GONE);
-        assert!((2_000_000..2_010_000).contains(&left), "{left}");
+        let left = |screen: &Screen, size: u64| {
+            let (advice, weights) = (&screen.judged.advice, screen.judged.weights.as_ref());
+            let left = weights.unwrap().back(|i| advice[i].id != GONE);
+            assert!((size..size + 10_000).contains(&left), "{left} of {size}");
+        };
+        left(&screen, 2_000_000);
 
+        // Something else empties it, and fills it again.
+        let write = |screen: &Screen, size: u64| {
+            fs::write(one.join("data"), vec![1; size as usize]).unwrap();
+            screen.engine.order(Order::Refresh(vec![change(&one)]));
+        };
+        let holds = |s: &Screen, size| {
+            let bytes = s.index[testing::find(&s.index, &one)].bytes;
+            (size..size + 10_000).contains(&bytes)
+        };
+        for size in [500_000, 2_000_000] {
+            write(&screen, size);
+            screen.until(|s| holds(s, size));
+            left(&screen, size);
+        }
+
+        // It changes again while Strata looks at it.
         screen.engine.order(Order::Judge);
+        write(&screen, 1_000_000);
         screen.until(|s| s.status.judging);
         screen.until(|s| !s.status.judging);
         assert_eq!(screen.judged.advice.len(), 2);
+        assert!(holds(&screen, 1_000_000));
         assert!(known(&screen, 1).is_some_and(|back| back >= 4_000_000));
+        left(&screen, 5_000_000);
         fs::remove_dir_all(root).unwrap();
     }
 

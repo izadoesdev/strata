@@ -65,6 +65,8 @@ only copy, you confirm that with `Shift+M`.
 
 - **What a project built or installed** is safe once nothing in the project changed for 14 days and
   no program runs in it. Packages also need a lockfile that says which versions to install again.
+  When it holds a checkout of its own, such as a Swift package, Strata looks for your work there
+  too.
 - **A Git worktree** is safe once it hasn't changed for 7 days, everything is committed, a branch
   keeps its last commit, no program or terminal is in it, and it has no ignored file, such as
   `.env`, that the main checkout doesn't have too. Build output doesn't count, unless there is a
