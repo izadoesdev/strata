@@ -48,6 +48,17 @@ pub enum Verdict {
     Unknown,
 }
 
+impl Verdict {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Safe => "Safe",
+            Self::Check => "Check first",
+            Self::OnlyCopy => "Only copy",
+            Self::Unknown => "Up to you",
+        }
+    }
+}
+
 /// What Strata thinks of something that takes space.
 #[derive(Clone, Debug, Serialize)]
 pub struct Advice {

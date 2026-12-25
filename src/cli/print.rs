@@ -4,6 +4,7 @@ use super::report::{
     Why,
 };
 use crate::{
+    advice::Verdict,
     journal::Trashed,
     text::{bytes, count, place, when},
 };
@@ -120,9 +121,9 @@ pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
         }
         more(&group.more, out)
     };
-    group("Safe", &answer.safe)?;
-    group("Check first", &answer.check)?;
-    group("The only copy", &answer.only_copy)?;
+    group(Verdict::Safe.name(), &answer.safe)?;
+    group(Verdict::Check.name(), &answer.check)?;
+    group(Verdict::OnlyCopy.name(), &answer.only_copy)?;
     writeln!(
         out,
         "{} come back when everything safe goes",
@@ -132,7 +133,8 @@ pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
 
 pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
     item(&answer.item, out)?;
-    writeln!(out, "{:?}: {}", answer.advice.verdict, answer.advice.why)?;
+    let verdict = answer.advice.verdict.name();
+    writeln!(out, "{verdict}: {}", answer.advice.why)?;
     if let Some(frees) = answer.frees {
         writeln!(out, "Gives back {}", bytes(frees))?;
     }
