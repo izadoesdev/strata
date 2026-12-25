@@ -4,7 +4,8 @@ use crate::{
     advice::{Advice, Verdict},
     journal::Trashed,
     report::{
-        Acted, Changes, Clean, Duplicates, Item, List, Overview, Projects, Rest, Scan, Usage, Why,
+        Acted, Changes, Clean, Duplicates, Item, List, Overview, Projects, Rest, Scan, Suggestions,
+        Usage, Why,
     },
     text::{age, bytes, count, when},
 };
@@ -387,8 +388,18 @@ fn instructions(page: &mut Page, advice: &Advice) {
 
 pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
     let mut page = Page::stdout();
+    let groups = [
+        (Verdict::Safe, &answer.safe),
+        (Verdict::Check, &answer.check),
+        (Verdict::OnlyCopy, &answer.only_copy),
+    ];
+    let count = |group: &Suggestions| group.items.len() + group.more.count;
+    if groups.iter().all(|(_, group)| count(group) == 0) {
+        page.row().text("Nothing to clean up.");
+        return page.write(out);
+    }
     page.title("Plan").text("   Nothing moved");
-    if answer.safe.items.is_empty() && answer.safe.more.count == 0 {
+    if count(&answer.safe) == 0 {
         page.row().text("No safe items selected.");
     }
     page.row()
@@ -402,12 +413,8 @@ pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
             row.add(Caution, format!("   {} short", bytes(short)));
         }
     }
-    for (verdict, group) in [
-        (Verdict::Safe, &answer.safe),
-        (Verdict::Check, &answer.check),
-        (Verdict::OnlyCopy, &answer.only_copy),
-    ] {
-        let n = group.items.len() + group.more.count;
+    for (verdict, group) in groups {
+        let n = count(group);
         if n == 0 {
             continue;
         }

@@ -781,18 +781,29 @@ fn output(path: &Path) -> bool {
     ) || matches!(extension, "log" | "pyc" | "tsbuildinfo" | "egg-info")
 }
 
-/// Which of the safe ones to delete to get this much back: those that nobody would miss first.
+/// Which of the safe ones to delete to get this much back: those that nobody would miss first, and
+/// no more than it takes.
 pub fn enough(advice: &[Advice], weights: &Weights, wanted: u64) -> Vec<usize> {
     let mut safe: Vec<_> = (0..safe(advice).len()).collect();
     // A few large ones are easier to agree with than many small ones.
     safe.sort_by_cached_key(|&i| (advice[i].back.is_some(), Reverse(weights.alone(i))));
+    let mut goes = vec![false; advice.len()];
     let mut chosen = vec![];
     for i in safe {
-        if weights.back(|i| chosen.contains(&i)) >= wanted {
+        if weights.back(|i| goes[i]) >= wanted {
             break;
         }
+        goes[i] = true;
         chosen.push(i);
     }
+    // The last one can be so large that small ones may stay after all.
+    let mut small = chosen.clone();
+    small.sort_by_cached_key(|&i| weights.alone(i));
+    for i in small {
+        goes[i] = false;
+        goes[i] = weights.back(|i| goes[i]) < wanted;
+    }
+    chosen.retain(|&i| goes[i]);
     chosen
 }
 
@@ -1184,6 +1195,7 @@ mod tests {
         };
         assert_eq!(names(2_000_000), ["two"]);
         assert_eq!(names(3_000_000), ["two", "one"]);
+        assert_eq!(names(5_000_000), ["two", "node_modules"]);
         assert_eq!(names(9_000_000), ["two", "one", "node_modules"]);
         fs::remove_dir_all(root).unwrap();
     }

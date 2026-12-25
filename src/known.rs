@@ -491,6 +491,13 @@ static KNOWN: &[Known] = &[
     )
     .note("It also has the local history of your files."),
     known("Library/Caches/com.apple.*", "Cache of macOS", Caches, Keep),
+    known(
+        "Library/Caches/dev.izadoes.strata",
+        "Strata’s own cache",
+        Caches,
+        Keep,
+    )
+    .note("Strata remembers here what it read, so that it can answer faster."),
     known("Library/Caches/*", APP_CACHE, Caches, Itself),
     known(".cache", "Caches of tools", Caches, Each),
     known(".cache/*", "Cache of a tool", Caches, Itself),
