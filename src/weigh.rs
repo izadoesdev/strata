@@ -52,6 +52,12 @@ impl Weights {
         (item < self.own.len()).then(|| self.back(|chosen| chosen == item))
     }
 
+    /// The same for several together, if all of them were weighed.
+    pub fn together(&self, items: &[usize]) -> Option<u64> {
+        let known = items.iter().all(|&item| item < self.own.len());
+        known.then(|| self.back(|chosen| items.contains(&chosen)))
+    }
+
     /// What these give back together.
     pub fn back(&self, chosen: impl Fn(usize) -> bool) -> u64 {
         let around = |item: &u32| self.around[*item as usize];

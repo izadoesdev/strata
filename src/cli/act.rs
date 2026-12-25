@@ -2,7 +2,7 @@
 //! they moved there.
 use super::{Filter, How, look, pick, print, show, why::examine};
 use crate::{
-    advice::{Judge, Verdict, enough, safe},
+    advice::{Judge, Verdict, can_go, enough, safe},
     engine::Matches,
     journal::{Journal, Outcome, Trashed},
     mac,
@@ -35,21 +35,23 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
     let mut advice = judge.all();
     let fits = filter.fits(&listing);
     advice.retain(|advice| fits(advice.id));
+    // In a list to choose from, the others are weighed in the background.
+    let plan = !yes && !someone(how);
+    let first = if plan { can_go(&advice) } else { safe(&advice) };
     let seen = AtomicU64::default();
-    let safe = safe(&advice);
-    let weights = print::waiting("Weighing", &seen, || judge.weigh(safe, &seen, &|| false));
+    let weights = print::waiting("Weighing", &seen, || judge.weigh(first, &seen, &|| false));
     let mut weights = weights.unwrap_or_default();
     let mut chosen = match wanted {
         Some(wanted) => enough(&advice, &weights, wanted),
-        None => (0..safe.len()).collect(),
+        None => (0..safe(&advice).len()).collect(),
     };
+    if plan {
+        let limit = filter.limit;
+        let plan = report::clean(&listing, &advice, &weights, &chosen, wanted, limit);
+        show(how, &plan, print::clean)?;
+        return Ok(true);
+    }
     if !yes {
-        if !someone(how) {
-            let limit = filter.limit;
-            let plan = report::clean(&listing, &advice, &weights, &chosen, wanted, limit);
-            show(how, &plan, print::clean)?;
-            return Ok(true);
-        }
         let Some(picked) = pick::choose(&listing, &judge, &advice, weights, chosen)? else {
             return Ok(true);
         };

@@ -29,8 +29,12 @@ use std::{
 const RESTING: u32 = 14;
 /// The same for a worktree. Git makes it again in seconds.
 const TREE_RESTING: u32 = 7;
+/// The same for one that has nothing the main branch doesn't have.
+const TREE_FINISHED: u32 = 2;
 /// The same for a repository that is on a server too.
 const FORGOTTEN: u32 = 180;
+/// How many of the newest in a series aren't old, such as the last builds of an app.
+const NEWEST: usize = 3;
 
 /// Where answers that take a while are kept.
 const MEMORY: &str = "judged";
@@ -81,6 +85,9 @@ pub struct Advice {
     /// The command to clean it with, when that is better than moving it to the Trash.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool: Option<&'static str>,
+    /// What newer ones next to it are called too, such as `builds/App-*`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series: Option<String>,
 }
 
 impl Advice {
@@ -91,13 +98,23 @@ impl Advice {
             why: why.into(),
             back: None,
             tool: None,
+            series: None,
         }
     }
 }
 
 /// The ones that are safe, which always come first.
 pub fn safe(advice: &[Advice]) -> &[Advice] {
-    let count = advice.partition_point(|advice| advice.verdict == Verdict::Safe);
+    up_to(Verdict::Safe, advice)
+}
+
+/// The ones that someone could choose from a list. Nobody should lose an only copy that way.
+pub fn can_go(advice: &[Advice]) -> &[Advice] {
+    up_to(Verdict::Check, advice)
+}
+
+fn up_to(worst: Verdict, advice: &[Advice]) -> &[Advice] {
+    let count = advice.partition_point(|advice| advice.verdict <= worst);
     &advice[..count]
 }
 
@@ -175,7 +192,8 @@ impl<'index> Judge<'index> {
         };
         let mut advice: Vec<_> = checkouts.filter(offered).collect();
 
-        // What is in a worktree goes with it, or needs a better reason than the worktree.
+        // What is in a worktree goes with it, or by itself when the worktree has to stay. In
+        // between, it needs a better reason than the worktree.
         let trees = advice.iter().map(|tree| (tree.id, tree.verdict));
         let trees: HashMap<u32, Verdict> = trees.collect();
         let tree = |mut id: u32| loop {
@@ -196,12 +214,14 @@ impl<'index> Judge<'index> {
         };
         let made: Vec<_> = ids.iter().copied().filter(comes_back).collect();
         let kept = self.kept(&made);
-        let rest = ids.par_iter().filter(|id| !kept.contains(id));
-        let rest: Vec<_> = rest
-            .map(|&id| self.made(id))
-            .filter(|advice| advice.verdict == Verdict::Safe || tree(advice.id).is_none())
-            .collect();
-        advice.extend(rest);
+        let made = ids.par_iter().filter(|id| !kept.contains(id));
+        let made: Vec<_> = made.map(|&id| self.made(id)).collect();
+        let rest = made.into_iter().chain(self.outgrown());
+        let rest = rest.filter(|advice| match tree(advice.id) {
+            None | Some(Verdict::OnlyCopy) => true,
+            Some(_) => advice.verdict == Verdict::Safe,
+        });
+        advice.extend(rest.collect::<Vec<_>>());
         advice.extend(self.installers());
         advice.sort_unstable_by_key(|advice| (advice.verdict, index[advice.id].rank()));
         advice
@@ -313,10 +333,15 @@ impl<'index> Judge<'index> {
         if node.what.checkout() {
             return self.checkout(id);
         }
-        if node.plain()
-            && let Some(advice) = self.inside(id)
-        {
-            return advice;
+        if node.plain() {
+            if let Some(advice) = self.inside(id) {
+                return advice;
+            }
+            let older = self.older(node.parent).into_iter();
+            let older = older.filter(|older| older.id == id).collect();
+            if let Some(older) = self.left_alone(older).pop() {
+                return older;
+            }
         }
         let why = match node.what.known() {
             Some(known) if known.back == Back::Each => {
@@ -412,7 +437,10 @@ impl<'index> Judge<'index> {
             return inside;
         }
         let project = &self.index.projects[&id];
-        let (usual, kept) = if project.worktree {
+        let merged = project.worktree.then(|| self.merged(&path)).flatten();
+        let (usual, kept) = if let Some(main) = merged {
+            (TREE_FINISHED, format!("Everything in it is in “{main}”."))
+        } else if project.worktree {
             let kept = match &checked.branch {
                 Some(branch) => format!("“{branch}” stays in the repository"),
                 None => "other branches have its last commit".into(),
@@ -440,6 +468,12 @@ impl<'index> Judge<'index> {
             back: checked.back,
             ..Advice::new(id, verdict, &format!("{since} {kept}"))
         }
+    }
+
+    /// The main branch, if it has all the work in this checkout. From then on it always does.
+    fn merged(&self, path: &Path) -> Option<String> {
+        let question = format!("merged {} {:?}", path.display(), git::stamp(path));
+        self.memory.ask(question, || git::merged(path))
     }
 
     fn checked(&self, id: u32, path: &Path) -> Checked {
@@ -542,7 +576,8 @@ impl<'index> Judge<'index> {
             .collect()
     }
 
-    /// Whether tools made this, going by its name and what is in it. Git ignores it too.
+    /// Whether tools made this, going by its name and what is in it. Git ignores it too. Nobody
+    /// misses an empty folder.
     fn output(&self, checkout: u32, file: &Path) -> bool {
         let mut folder = checkout;
         for part in file {
@@ -557,7 +592,8 @@ impl<'index> Judge<'index> {
                 return true;
             }
         }
-        output(file) && !self.someones(folder)
+        let empty = self.index[folder].files() == 0 && !self.index[folder].incomplete();
+        empty || output(file) && !self.someones(folder)
     }
 
     /// Whether there is something large in a folder that people make, and tools rarely do.
@@ -687,6 +723,85 @@ impl<'index> Judge<'index> {
         };
     }
 
+    /// Older ones of what something makes again and again, such as builds of every version of an
+    /// app. Their names and dates say so, but only a person knows whether they are done with them.
+    fn outgrown(&self) -> Vec<Advice> {
+        let index = self.index;
+        let roots = index.roots.iter();
+        let roots = roots.map(|root| (*root, self.outside.contains_key(root)));
+        let mut pending: Vec<_> = roots.collect();
+        let mut found = vec![];
+        while let Some((folder, inside)) = pending.pop() {
+            let inside = inside || index[folder].what.checkout();
+            let older = if inside { self.older(folder) } else { vec![] };
+            let large = |&id: &u32| index[id].plain() && index[id].bytes >= LARGE;
+            let more = index[folder].children().filter(large);
+            let more = more.filter(|&id| !older.iter().any(|older| older.id == id));
+            pending.extend(more.map(|id| (id, inside)));
+            found.extend(older);
+        }
+        self.left_alone(found)
+    }
+
+    /// Folders in this one that only differ in their numbers from newer ones.
+    fn older(&self, folder: u32) -> Vec<Advice> {
+        let index = self.index;
+        let mut all: HashMap<String, Vec<u32>> = HashMap::new();
+        for id in index[folder].children() {
+            let node = &index[id];
+            let plain = node.plain() && !node.what.checkout() && !node.incomplete();
+            if plain && node.bytes >= LISTED {
+                let name = index.name(id).to_string_lossy();
+                all.entry(series(&name)).or_default().push(id);
+            }
+        }
+        let mut older = vec![];
+        for (name, mut ids) in all {
+            ids.sort_unstable_by_key(|&id| (Reverse(index[id].changed), id));
+            let [newest, oldest] = [0, ids.len() - 1].map(|i| index[ids[i]].changed);
+            // The parts of one thing are made together.
+            if !name.contains('*') || newest - oldest < 86_400 {
+                continue;
+            }
+            let name = format!("{}/{name}", index.name(folder).display());
+            let rested = |&(_, &id): &(usize, &u32)| self.rested(index[id].changed, 1);
+            let rest = ids.iter().enumerate().skip(NEWEST).filter(rested);
+            older.extend(rest.map(|(newer, &id)| Advice {
+                series: Some(name.clone()),
+                ..Advice::new(
+                    id,
+                    Verdict::Unknown,
+                    &format!("There are {newer} newer ones next to it."),
+                )
+            }));
+        }
+        older
+    }
+
+    /// The ones of these that nobody put in Git, and that nothing in them speaks for.
+    fn left_alone(&self, found: Vec<Advice>) -> Vec<Advice> {
+        let mut checkouts: HashMap<PathBuf, HashMap<PathBuf, Advice>> = HashMap::new();
+        for advice in found {
+            if let Some((checkout, _)) = self.around(advice.id) {
+                let path = self.index.path(advice.id);
+                checkouts.entry(checkout).or_default().insert(path, advice);
+            }
+        }
+        let checkouts = checkouts.into_par_iter();
+        let found = checkouts.flat_map_iter(|(checkout, mut found)| {
+            let paths: Vec<_> = found.keys().cloned().collect();
+            let paths = git::ignored(&checkout, &paths);
+            let kept = git::tracked(&checkout, &paths);
+            let paths = paths.into_iter();
+            let paths = paths.filter(|path| kept.as_ref().is_some_and(|kept| !kept.contains(path)));
+            let found: Vec<_> = paths.filter_map(|path| found.remove(&path)).collect();
+            found
+                .into_iter()
+                .filter(|advice| self.inside(advice.id).is_none())
+        });
+        found.collect()
+    }
+
     fn installers(&self) -> impl Iterator<Item = Advice> {
         let found = self.index.large.iter().copied();
         found.filter_map(|id| installer(id, &self.index.path(id)))
@@ -711,9 +826,46 @@ pub fn installs(path: &Path) -> bool {
 
 /// What there is to say about something that was downloaded to install something, if it was.
 fn installer(id: u32, path: &Path) -> Option<Advice> {
-    let downloaded = installs(path).then(|| mac::added(path).unwrap_or(0))?;
-    let why = format!("You downloaded it {}.", when(downloaded));
-    Some(Advice::new(id, Verdict::Check, &why))
+    installs(path).then(|| {
+        let why = match mac::added(path) {
+            Some(downloaded) if downloaded != 0 => {
+                format!("You downloaded it {}.", when(downloaded))
+            }
+            _ => "Nothing needs it after it has installed something.".into(),
+        };
+        Advice::new(id, Verdict::Check, &why)
+    })
+}
+
+/// A name with `*` for its numbers, dates and hashes, which is the same for all of a series.
+fn series(name: &str) -> String {
+    let mut series = String::new();
+    let mut rest = name;
+    while let Some(first) = rest.chars().next() {
+        let word = rest.find(|c: char| !c.is_ascii_alphanumeric());
+        let (word, after) = rest.split_at(word.unwrap_or(rest.len()).max(first.len_utf8()));
+        rest = after;
+        let digit = |c: char| c.is_ascii_digit();
+        let hash = word.len() >= 7 && word.chars().all(|c| c.is_ascii_hexdigit());
+        if hash && word.contains(digit) {
+            series.push('*');
+            continue;
+        }
+        for c in word.chars() {
+            if !digit(c) {
+                series.push(c);
+            } else if !series.ends_with('*') {
+                series.push('*');
+            }
+        }
+    }
+    // One number or date can have several parts.
+    for between in ["*.*", "*-*", "*_*", "* *"] {
+        while series.contains(between) {
+            series = series.replace(between, "*");
+        }
+    }
+    series
 }
 
 /// What there is to say about something that nothing makes again.
@@ -752,6 +904,7 @@ fn copied(here: &Path, there: Option<&Path>) -> bool {
 /// Whether tools use this name for what they make, when Git ignores it too.
 fn output(path: &Path) -> bool {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+    let name = &*name.to_ascii_lowercase();
     let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
     matches!(
         name,
@@ -771,7 +924,7 @@ fn output(path: &Path) -> bool {
             | ".astro"
             | ".cache"
             | ".coverage"
-            | ".DS_Store"
+            | ".ds_store"
             | ".eslintcache"
             | ".nyc_output"
             | ".output"
@@ -946,17 +1099,26 @@ mod tests {
         write(main.join("vendor/bundle/kept.rb"), LARGE);
         fs::write(main.join(".env"), "KEY=1").unwrap();
         fs::write(main.join(".env.local"), "KEY=3").unwrap();
-        fs::write(main.join(".gitignore"), ".env*\nnode_modules\nout\ntmp\n").unwrap();
+        fs::write(
+            main.join(".gitignore"),
+            ".env*\nnode_modules\nout\ntmp\nLogs\nscratch\n",
+        )
+        .unwrap();
         git(&main, &["add", "."]);
         git(&main, &["commit", "-m", "Art"]);
         let trees = [
             "clean", "same", "secret", "closed", "film", "nested", "changed", "built", "recent",
-            "open",
+            "open", "ahead", "merged", "working",
         ];
         for name in trees {
             let tree = root.join(name);
             git(&main, &["worktree", "add", tree.to_str().unwrap()]);
         }
+        for name in ["clean", "ahead", "merged"] {
+            let commit = ["commit", "--allow-empty", "-m", name];
+            git(&root.join(name), &commit);
+        }
+        git(&main, &["merge", "merged"]);
         let alone = root.join("it's alone");
         let alone = alone.to_str().unwrap();
         git(&main, &["worktree", "add", "--detach", alone]);
@@ -964,6 +1126,8 @@ mod tests {
         fs::write(root.join("secret/.env"), "KEY=2").unwrap();
         fs::write(root.join("closed/.env.local"), "KEY=4").unwrap();
         write(root.join("same/out/app.js"), LARGE);
+        write(root.join("same/Logs/one.txt"), LARGE);
+        fs::create_dir(root.join("same/scratch")).unwrap();
         write(root.join("film/out/cut.mov"), 12_000_000);
         repository(&root.join("nested/tmp/try"));
         fs::write(root.join("nested/tmp/try/main.js"), "22").unwrap();
@@ -975,8 +1139,14 @@ mod tests {
             LARGE,
         );
         write(root.join("changed/package-lock.json"), 10);
+        for name in ["working", "recent"] {
+            write(root.join(name).join("node_modules/package/index.js"), LARGE);
+        }
         testing::rest(&root, 30);
+        testing::rest(&root.join("ahead"), 3);
+        testing::rest(&root.join("merged"), 3);
         fs::write(root.join("recent/main.js"), "1").unwrap();
+        fs::write(root.join("working/main.js"), "22").unwrap();
         for tree in ["closed", "main"] {
             let secret = root.join(tree).join(".env.local");
             fs::set_permissions(secret, fs::Permissions::from_mode(0o000)).unwrap();
@@ -987,14 +1157,25 @@ mod tests {
         let found = judge(&root, busy);
         for (name, verdict, why) in [
             ("clean", Safe, "Everything is committed, and “clean” stays"),
-            ("same", Safe, "Everything is committed"),
-            ("built", Safe, "Everything is committed"),
-            ("it's alone", Safe, "other branches have its last commit"),
+            ("same", Safe, "Everything in it is in “main”."),
+            ("built", Safe, "Everything in it is in “main”."),
+            ("it's alone", Safe, "Everything in it is in “main”."),
+            (
+                "merged",
+                Safe,
+                "Unchanged for 3 days. Everything in it is in “main”.",
+            ),
+            (
+                "ahead",
+                Check,
+                "You changed it 3 days ago. Everything is committed",
+            ),
             ("secret", OnlyCopy, ".env is only here"),
             ("closed", OnlyCopy, ".env.local is only here"),
             ("film", OnlyCopy, "out is only here"),
             ("nested", OnlyCopy, "tmp/try: 1 change isn’t committed."),
             ("changed", OnlyCopy, "2 changes aren’t committed"),
+            ("working", OnlyCopy, "1 change isn’t committed"),
             ("recent", Check, "You changed it today"),
             ("open", Check, "A terminal is open in it"),
         ] {
@@ -1008,14 +1189,89 @@ mod tests {
             comes_back(&root.join(name), &found[name]);
         }
         assert_eq!(git::branch(&root.join("clean")).as_deref(), Some("clean"));
-        // This goes with its worktree. The other one is worth it by itself.
+        // These go with their worktrees. The others are worth it by themselves.
         assert!(!found.contains_key("built/node_modules"));
+        assert!(!found.contains_key("recent/node_modules"));
         assert_eq!(found["changed/app/node_modules"].verdict, Safe);
+        assert_eq!(found["working/node_modules"].verdict, Check);
         // Someone put these in Git.
         assert!(found.keys().all(|path| !path.contains("vendor")));
         // Others need this one, and not all of it is on the server.
         assert!(!found.contains_key("main"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offers_older_ones_of_what_a_project_makes_again_and_again() {
+        let root = testing::folder("advice-series");
+        repository(&root);
+        fs::write(root.join(".gitignore"), "/[ab]*\n").unwrap();
+        for number in 1..=8 {
+            for (name, file) in [
+                ("builds/App-#-Dev", "app"),
+                ("builds/#", "app"),
+                ("again/part-#", "part"),
+                ("kept/App-#", "app"),
+            ] {
+                let folder = root.join(name.replace('#', &format!("1.{number}")));
+                write(folder.join(file), 2 * LARGE);
+                // The parts of one thing are made together.
+                let age = if name.starts_with("again") {
+                    9
+                } else {
+                    10 - number
+                };
+                testing::rest(&folder, age);
+            }
+        }
+        write(
+            root.join("builds/App-1.3-Dev/.codex/sessions/one.jsonl"),
+            10,
+        );
+        testing::rest(&root.join("builds/App-1.3-Dev"), 7);
+        write(root.join("builds/App-1.2-Dev/notes"), 10);
+        testing::rest(&root.join("builds/App-1.2-Dev"), 8);
+        git(&root, &["add", "-f", "builds/App-1.2-Dev/notes"]);
+        let mut busy = Busy::default();
+        busy.note("/usr/bin/tail", &root.join("builds/App-1.4-Dev/app"));
+
+        let found = judge(&root, busy);
+        let mut names: Vec<_> = found.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        let apps = ["builds/App-1.1-Dev", "builds/App-1.5-Dev"];
+        let rest = ["1.1", "1.2", "1.3", "1.4", "1.5"].map(|name| format!("builds/{name}"));
+        assert_eq!(
+            names,
+            [&rest.each_ref().map(|name| &**name)[..], &apps].concat()
+        );
+        let app = &found["builds/App-1.5-Dev"];
+        assert_eq!(app.verdict, Unknown);
+        assert_eq!(app.why, "There are 3 newer ones next to it.");
+        assert_eq!(app.series.as_deref(), Some("builds/App-*-Dev"));
+        assert_eq!(found["builds/1.1"].series.as_deref(), Some("builds/*"));
+
+        // Asking about one of them says the same.
+        let listing = look(&root);
+        let judge = Judge::again(&listing, None);
+        let one = judge.one(testing::find(&listing, &root.join("builds/App-1.5-Dev")));
+        assert_eq!((one.verdict, &one.why), (app.verdict, &app.why));
+        assert!(judge.doubts(&[&one]).is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_series_has_one_name() {
+        for (name, expected) in [
+            ("Works-104-Dev", "Works-*-Dev"),
+            ("v1.2.3", "v*"),
+            ("2026-12-01", "*"),
+            ("backup 2026_12_01 (2)", "backup * (*)"),
+            ("build-3f2a91c", "build-*"),
+            ("日本12", "日本*"),
+            ("facade", "facade"),
+        ] {
+            assert_eq!(series(name), expected);
+        }
     }
 
     #[test]

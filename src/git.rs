@@ -19,6 +19,8 @@ const NO_ATTRIBUTES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const CAREFUL: Version = (2, 45);
 /// Git makes this for a worktree that should stay.
 const LOCKED: &str = "locked";
+/// Branches where people bring their work together, the usual one first.
+const MAIN: [&str; 6] = ["main", "master", "develop", "dev", "staging", "trunk"];
 
 type Version = (u32, u32);
 
@@ -111,6 +113,24 @@ pub fn unpushed(folder: &Path) -> Option<u64> {
     count(folder, &["--branches", "--tags", "--not", "--remotes"])
 }
 
+/// The branch where people bring their work together, if it has everything that is committed here.
+pub fn merged(folder: &Path) -> Option<String> {
+    // Every branch has what is on it.
+    let own = branch(folder);
+    let here = MAIN.iter().filter(|name| own.as_deref() != Some(name));
+    let here = here.map(|name| format!("refs/heads/{name}"));
+    let server = MAIN.iter().chain(&["HEAD"]);
+    let server = server.map(|name| format!("refs/remotes/origin/{name}"));
+    // The server says which one is its own HEAD.
+    let name = "%(if)%(symref)%(then)%(symref:lstrip=3)%(else)%(refname:lstrip=-1)%(end)";
+    let ask = ["for-each-ref", "--contains=HEAD", "--format", name].map(String::from);
+    let ask: Vec<_> = ask.into_iter().chain(server).chain(here).collect();
+    let found = String::from_utf8(run(folder, &ask)?).ok()?;
+    let usual = |name: &&str| found.lines().any(|found| found == *name);
+    let main = MAIN.into_iter().find(usual);
+    main.or_else(|| found.lines().next()).map(Into::into)
+}
+
 /// Whether worktrees somewhere else need this repository.
 pub fn has_worktrees(folder: &Path) -> bool {
     let worktrees = folder.join(".git/worktrees").read_dir();
@@ -196,6 +216,23 @@ pub fn tracked(folder: &Path, inside: &[PathBuf]) -> Option<Vec<PathBuf>> {
         .into_iter()
         .filter(|path| files.iter().any(|file| file.starts_with(path)));
     Some(kept.map(|path| folder.join(path)).collect())
+}
+
+/// Which of these Git was told to leave alone. A name with a line break in it isn't one of them,
+/// because Git answers with something else.
+pub fn ignored(folder: &Path, inside: &[PathBuf]) -> Vec<PathBuf> {
+    let inside = inside.iter().map(|path| path.as_os_str());
+    let ask: Vec<_> = ["check-ignore", "--"]
+        .map(OsStr::new)
+        .into_iter()
+        .chain(inside)
+        .collect();
+    // It fails when there are none.
+    let found = run(folder, &ask).unwrap_or_default();
+    let found = found
+        .split(|&byte| byte == b'\n')
+        .filter(|path| !path.is_empty());
+    found.map(|path| OsStr::from_bytes(path).into()).collect()
 }
 
 /// The folder that all checkouts of a repository share.
@@ -369,6 +406,7 @@ pub(crate) mod tests {
         let before = stamp(&tree);
         let counts = |state: &State| (state.changed, state.untracked);
         assert_eq!((counts(&clean), unpushed(&main)), ((0, 0), Some(0)));
+        assert_eq!(merged(&tree).as_deref(), Some("main"));
 
         fs::write(tree.join("main.js"), "22").unwrap();
         fs::write(tree.join("new.js"), "3").unwrap();
@@ -382,7 +420,11 @@ pub(crate) mod tests {
         let ahead = state(&tree).unwrap();
         assert!(before.is_some() && stamp(&tree) != before);
         assert_eq!((counts(&ahead), unpushed(&main)), ((0, 0), Some(1)));
-        assert!(ahead.kept);
+        assert!(ahead.kept && merged(&tree).is_none());
+        git(&main, &["merge", "tree"]);
+        assert_eq!(merged(&tree).as_deref(), Some("main"));
+        // The server doesn't have it, and of course it has itself.
+        assert_eq!(merged(&main), None);
 
         // Without a branch, nothing keeps the last commit.
         git(&tree, &["checkout", "--detach"]);

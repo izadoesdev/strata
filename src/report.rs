@@ -162,8 +162,11 @@ pub struct Chances {
     pub safe: Rest,
     /// What comes back when all of that goes, if that was quick to find out.
     pub frees: Option<u64>,
+    pub unknown: Rest,
     pub check: Rest,
     pub only_copy: Rest,
+    /// The same by what it is.
+    pub groups: Vec<Group>,
 }
 
 pub fn kinds(index: &Index) -> Vec<Usage> {
@@ -182,7 +185,7 @@ pub fn kinds(index: &Index) -> Vec<Usage> {
 pub fn overview(
     listing: &Listing,
     advice: &[Advice],
-    frees: Option<u64>,
+    weights: Option<&Weights>,
     before: Option<&Index>,
     trashed: &[Trashed],
     limit: usize,
@@ -201,9 +204,16 @@ pub fn overview(
         largest: first(listing, listing.highlights.clone(), limit).0,
         clean: Chances {
             safe: count(Verdict::Safe),
-            frees,
+            frees: weights.map(|weights| weights.back(|i| advice[i].verdict == Verdict::Safe)),
+            unknown: count(Verdict::Unknown),
             check: count(Verdict::Check),
             only_copy: count(Verdict::OnlyCopy),
+            groups: groups(
+                listing,
+                advice,
+                weights.unwrap_or(&Weights::default()),
+                |_| true,
+            ),
         },
         changes: before.map(|before| Since::day(listing, before)),
         trash: Rest {
@@ -335,6 +345,127 @@ pub fn projects(
     }
 }
 
+/// Suggestions about the same sort of thing that are judged the same, so that nobody has to read a
+/// hundred of them.
+#[derive(Clone, Debug, Serialize)]
+pub struct Group {
+    pub verdict: Verdict,
+    /// What they are.
+    pub name: String,
+    #[serde(skip)]
+    pub sort: Sort,
+    /// Why they can go, or why not. This is true for every one of them.
+    pub why: String,
+    pub count: usize,
+    pub bytes: u64,
+    /// What comes back when all of them go. This is only known once they are weighed.
+    pub frees: Option<u64>,
+    /// Where each one is in the advice.
+    #[serde(skip)]
+    pub members: Vec<usize>,
+}
+
+/// What puts things in the same group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sort {
+    Worktrees,
+    Repositories,
+    Installers,
+    /// They have a command of their own to clean them with.
+    Tools,
+    /// Older ones of what is made again and again.
+    Series(String),
+    Kind(Kind),
+}
+
+impl Sort {
+    fn of(listing: &Listing, advice: &Advice) -> Self {
+        let node = &listing[advice.id];
+        match node.what {
+            _ if advice.tool.is_some() => Self::Tools,
+            _ if let Some(series) = &advice.series => Self::Series(series.clone()),
+            What::WORKTREE => Self::Worktrees,
+            What::REPOSITORY => Self::Repositories,
+            _ if !node.dir() => Self::Installers,
+            _ => Self::Kind(node.kind),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Worktrees => "Git worktrees".into(),
+            Self::Repositories => "Git repositories".into(),
+            Self::Installers => "Installers".into(),
+            Self::Tools => "With their own command".into(),
+            Self::Series(name) => format!("Older {name}"),
+            Self::Kind(kind) => kind.name().into(),
+        }
+    }
+
+    fn why(&self, verdict: Verdict) -> &'static str {
+        match (self, verdict) {
+            (Self::Series(_), _) => "The newest ones stay.",
+            (Self::Tools, _) => "Their own commands clean them without breaking anything.",
+            (_, Verdict::OnlyCopy) => "Something in each of them is nowhere else.",
+            (Self::Worktrees, Verdict::Safe) => {
+                "Everything in them is committed, and nobody used them lately."
+            }
+            (Self::Worktrees, _) => "Everything in them is committed, but they are still in use.",
+            (Self::Repositories, _) => "Everything in them is pushed, and nobody used them lately.",
+            (Self::Installers, _) => "Nothing needs them after they have installed something.",
+            (_, Verdict::Safe) => "Nothing needs them now, and they can be made again.",
+            _ => "They can be made again, but something may still need them.",
+        }
+    }
+}
+
+/// Puts everything that `fits` in groups: what is safe first, and what gives back the most first
+/// of each.
+pub fn groups(
+    listing: &Listing,
+    advice: &[Advice],
+    weights: &Weights,
+    fits: impl Fn(usize) -> bool,
+) -> Vec<Group> {
+    let mut groups: Vec<Group> = vec![];
+    for (i, one) in advice.iter().enumerate().filter(|&(i, _)| fits(i)) {
+        let sort = Sort::of(listing, one);
+        let same = |group: &&mut Group| (group.verdict, &group.sort) == (one.verdict, &sort);
+        let group = match groups.iter_mut().find(same) {
+            Some(group) => group,
+            None => groups.push_mut(Group {
+                verdict: one.verdict,
+                name: sort.name(),
+                why: one.why.clone(),
+                sort,
+                count: 0,
+                bytes: 0,
+                frees: None,
+                members: vec![],
+            }),
+        };
+        if group.why != one.why {
+            group.why = group.sort.why(group.verdict).into();
+        }
+        group.count += 1;
+        group.bytes += listing[one.id].bytes;
+        group.members.push(i);
+    }
+    for group in &mut groups {
+        group.frees = weights.together(&group.members);
+        if let ([one], true) = (&group.members[..], !matches!(group.sort, Sort::Series(_)))
+            && let Some(what) = Item::new(listing, advice[*one].id).what
+        {
+            group.name = what.into();
+        }
+    }
+    groups.sort_by_key(|group| {
+        let space = group.frees.unwrap_or(group.bytes);
+        (group.verdict, std::cmp::Reverse(space))
+    });
+    groups
+}
+
 /// `strata clean`: everything that could go.
 #[derive(Debug, Serialize)]
 pub struct Clean {
@@ -343,7 +474,10 @@ pub struct Clean {
     /// How much someone asked for. Then `safe` only has what that takes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wanted: Option<u64>,
+    /// Everything below, by what it is.
+    pub groups: Vec<Group>,
     pub safe: Suggestions,
+    pub unknown: Suggestions,
     pub check: Suggestions,
     pub only_copy: Suggestions,
     pub scan: Scan,
@@ -361,8 +495,7 @@ pub struct Suggestion {
     pub item: Item,
     #[serde(flatten)]
     pub advice: Advice,
-    /// What comes back when only this goes. It shares the rest with something else. This is only
-    /// known for what is safe.
+    /// What comes back when only this goes. It shares the rest with something else.
     pub frees: Option<u64>,
 }
 
@@ -394,10 +527,13 @@ pub fn clean(
         let all = 0..advice.len();
         suggestions(all.filter(|&i| advice[i].verdict == verdict).collect())
     };
+    let goes = |i: usize| advice[i].verdict != Verdict::Safe || chosen.contains(&i);
     Clean {
         frees: weights.back(|i| chosen.contains(&i)),
         wanted,
+        groups: groups(listing, advice, weights, goes),
         safe: suggestions(chosen.to_vec()),
+        unknown: those(Verdict::Unknown),
         check: those(Verdict::Check),
         only_copy: those(Verdict::OnlyCopy),
         scan: Scan::new(listing),

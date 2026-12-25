@@ -688,7 +688,7 @@ fn a_whole_disk_fits_in_narrow_and_wide_terminals() {
     use unicode_width::UnicodeWidthStr;
 
     let listing = Listing::new(demo::disk().0);
-    let mut answer = report::overview(&listing, &[], Some(0), None, &[], 10);
+    let mut answer = report::overview(&listing, &[], None, None, &[], 10);
     answer.largest[0].path = format!("/Users/sam/{}/out.zip", "日本語".repeat(100)).into();
     for width in [60, 64, 76, 80, 90, 100, 120, 200] {
         let mut page = Page::plain(width);

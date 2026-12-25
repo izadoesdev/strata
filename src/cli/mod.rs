@@ -403,11 +403,17 @@ fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
     let weights = print::waiting("Weighing", &seen, || {
         judge.weigh(safe(&advice), &seen, &late)
     });
-    let frees = weights.map(|weights| weights.back(|_| true));
     let before = history::before(days_ago(BEFORE), &listing);
     let trashed = Journal::open().map(|journal| journal.all());
     let trashed = trashed.unwrap_or_default();
-    let overview = report::overview(&listing, &advice, frees, before.as_ref(), &trashed, 10);
+    let overview = report::overview(
+        &listing,
+        &advice,
+        weights.as_ref(),
+        before.as_ref(),
+        &trashed,
+        10,
+    );
     show(how, &overview, print::overview)
 }
 

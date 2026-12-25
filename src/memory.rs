@@ -8,11 +8,19 @@ use std::{collections::HashMap, fs, path::PathBuf, sync::Mutex};
 const WEEK: u64 = 7 * 86_400;
 /// More than anyone has repositories.
 const ROOM: usize = 5000;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Default)]
 pub struct Memory {
     file: Option<PathBuf>,
     answers: Mutex<HashMap<String, Answer>>,
+}
+
+/// Another version may answer differently.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    version: String,
+    answers: HashMap<String, Answer>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,8 +40,9 @@ impl Memory {
     pub fn open(name: &str) -> Self {
         let file = file(name);
         let data = file.as_ref().and_then(|file| fs::read(file).ok());
-        let answers = data.and_then(|data| serde_json::from_slice(&data).ok());
-        let mut answers: HashMap<String, Answer> = answers.unwrap_or_default();
+        let saved = data.and_then(|data| serde_json::from_slice::<Saved>(&data).ok());
+        let saved = saved.filter(|saved| saved.version == VERSION);
+        let mut answers = saved.unwrap_or_default().answers;
         let oldest = unix_now().saturating_sub(WEEK);
         answers.retain(|_, answer| answer.time > oldest);
         Self {
@@ -93,7 +102,11 @@ impl Drop for Memory {
             let oldest = times[times.len() - ROOM];
             answers.retain(|_, answer| answer.time > oldest);
         }
-        if let Ok(data) = serde_json::to_vec(&answers) {
+        let saved = Saved {
+            version: VERSION.into(),
+            answers: std::mem::take(answers),
+        };
+        if let Ok(data) = serde_json::to_vec(&saved) {
             saved::replace(file, &data).ok();
         }
     }
@@ -112,7 +125,7 @@ mod tests {
         assert_eq!(ask("changed today", 1), 1);
         assert_eq!(ask("changed today", 2), 1);
         assert_eq!(ask("changed again", 2), 2);
-        // What was saved by another version may not make sense any more.
+        // An answer can be of another kind than what someone asks for now.
         let memory = Memory::open("test-memory");
         let text = memory.ask("changed today".into(), || Some("text".to_owned()));
         assert_eq!(text.as_deref(), Some("text"));
@@ -120,7 +133,12 @@ mod tests {
         assert_eq!(memory.ask::<u32>("new".into(), || None), None);
         assert_eq!(memory.ask("new".into(), || Some(3)), Some(3));
         drop(memory);
-        Memory::forget("test-memory");
+        // What another version found out doesn't count.
+        let file = file("test-memory").unwrap();
+        let saved = fs::read_to_string(&file).unwrap();
+        fs::write(&file, saved.replace(VERSION, "0.0.1")).unwrap();
         assert_eq!(ask("changed again", 4), 4);
+        Memory::forget("test-memory");
+        assert_eq!(ask("changed again", 5), 5);
     }
 }
