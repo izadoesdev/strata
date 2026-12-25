@@ -1,6 +1,6 @@
 //! A row is measured in terminal cells, before adding colour. Never let a file name
 //! move the cursor, change the title or start another row.
-use crate::{advice::Verdict, kind::Kind, text::place};
+use crate::{advice::Verdict, kind::Kind, report::Standing, text::place};
 use crossterm::{
     cursor::{Hide, MoveTo},
     event::{self, EnableBracketedPaste, Event, KeyCode, KeyCode::*, KeyEventKind, KeyModifiers},
@@ -43,6 +43,12 @@ impl From<Verdict> for Ink {
             Verdict::OnlyCopy => Ink::Danger,
             Verdict::Unknown => Ink::Bold,
         }
+    }
+}
+
+impl From<Standing> for Ink {
+    fn from(standing: Standing) -> Self {
+        standing.verdict().map_or(Ink::Plain, Ink::from)
     }
 }
 

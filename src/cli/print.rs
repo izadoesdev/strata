@@ -1,14 +1,11 @@
 //! Terminal answers. Keep the path last so pipes can read the same columns at any width.
-use super::terminal::{
-    Ink::{self, *},
-    Page, dumb,
-};
+use super::terminal::{Ink::*, Page, dumb};
 use crate::{
     advice::{Advice, Verdict},
     journal::Trashed,
     report::{
         Acted, Chances, Changes, Clean, Duplicates, Group, Item, List, Overview, Projects, Rest,
-        Scan, Sort, Suggestions, Usage, Why,
+        Scan, Standing, Suggestions, Usage, Why,
     },
     text::{age, bytes, count, when},
 };
@@ -179,13 +176,6 @@ pub(super) fn back(frees: Option<u64>, size: u64) -> String {
     }
 }
 
-/// What people read above things that were judged alike. Strata leaves those with a command of
-/// their own to that command.
-pub(super) fn standing(verdict: Verdict, tool: bool) -> (Ink, &'static str) {
-    let standing = crate::report::Standing::new(verdict, tool);
-    (standing.0.map_or(Plain, Into::into), standing.name())
-}
-
 /// One line for each verdict, with as many of its groups as there is room for.
 fn chances(page: &mut Page, clean: &Chances) {
     page.row()
@@ -201,9 +191,8 @@ fn chances(page: &mut Page, clean: &Chances) {
         if chance.count == 0 {
             continue;
         }
-        let (ink, name) = standing(verdict, tool);
-        // Neither of these goes, so there is only what they take.
-        let stays = crate::report::Standing::new(verdict, tool).stays();
+        let standing = Standing::new(verdict, tool);
+        let stays = standing.stays();
         let amount = |frees, size| {
             if stays {
                 bytes(size)
@@ -220,13 +209,13 @@ fn chances(page: &mut Page, clean: &Chances) {
         let mut left = if page.pipe { usize::MAX } else { page.width };
         left = left.saturating_sub(13 + total.width() + about.width());
         let mut row = page.row();
-        row.cell(ink, name, 13)
+        row.cell(standing.into(), standing.name(), 13)
             .add(if stays { Quiet } else { Bold }, &total)
             .add(Quiet, about);
         let groups: Vec<_> = clean
             .groups
             .iter()
-            .filter(|group| (group.verdict, group.sort == Sort::Tools) == (verdict, tool))
+            .filter(|group| group.standing() == standing)
             .map(|group| (&group.name, amount(group.frees, group.bytes)))
             .collect();
         for (i, (name, amount)) in groups.iter().enumerate() {
@@ -260,18 +249,17 @@ fn groups(page: &mut Page, groups: &[Group]) {
     } else {
         name.min(page.width / 3)
     } + 2;
-    let mut before = "";
+    let mut before = None;
     for group in groups {
-        let tool = group.sort == Sort::Tools;
-        let (ink, verdict) = standing(group.verdict, tool);
-        let stays = group.standing().stays();
+        let standing = group.standing();
+        let stays = standing.stays();
         let amount = match stays {
             true => bytes(group.bytes),
             false => back(group.frees, group.bytes),
         };
-        let new = page.pipe || std::mem::replace(&mut before, verdict) != verdict;
+        let new = before.replace(standing) != Some(standing) || page.pipe;
         page.row()
-            .cell(ink, if new { verdict } else { "" }, 13)
+            .cell(standing.into(), if new { standing.name() } else { "" }, 13)
             .add(if stays { Quiet } else { Bold }, format!("{amount:>9}"))
             .add(Quiet, format!("{:>5}  ", group.count))
             .cell(Plain, &group.name, name)

@@ -53,8 +53,7 @@ fn parts(judge: &Judge, folder: &Path) -> Vec<Advice> {
     let mut all = judged(judge);
     all.retain(|one| {
         let path = judge.index.path(one.id);
-        let goes = one.verdict <= Verdict::Check && one.tool.is_none();
-        goes && path != folder && path.starts_with(folder)
+        !one.standing().stays() && path != folder && path.starts_with(folder)
     });
     all
 }

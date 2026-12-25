@@ -62,7 +62,7 @@ pub const GOLD: u32 = 0xffbc64;
 pub const RED: u32 = 0xff8d82;
 impl Standing {
     pub fn color(self) -> u32 {
-        self.0.map_or(SUB, Verdict::color)
+        self.verdict().map_or(SUB, Verdict::color)
     }
 
     pub fn amount(self, size: u64, back: Option<u64>) -> String {

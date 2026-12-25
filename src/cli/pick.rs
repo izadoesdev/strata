@@ -7,7 +7,7 @@ use super::{
 use crate::{
     advice::{Advice, Judge, Verdict, safe, up_to},
     index::Listing,
-    report::{self, Group, Item, Sort},
+    report::{self, Group, Item, Sort, Standing},
     text::{bytes, count, place},
     weigh::Weights,
 };
@@ -87,7 +87,7 @@ impl Choice {
         // A locked item must not go along with an enclosing folder, even through a filter.
         let mut locked = vec![false; items.len()];
         for (i, entry) in advice.iter().enumerate() {
-            if entry.tool.is_some() || entry.verdict == Verdict::OnlyCopy {
+            if entry.standing().stays() {
                 for index in std::iter::successors(Some(i), |&j| parent[j]) {
                     locked[index] = true;
                 }
@@ -150,13 +150,12 @@ impl Choice {
         }
     }
 
-    /// What this row is listed under: a verdict, or that it has a command of its own.
-    fn section(&self, row: Row) -> (Verdict, bool) {
-        let i = match row {
-            Row::Item(i) => i,
-            Row::Group(group) => self.groups[group].members[0],
-        };
-        (self.advice[i].verdict, self.advice[i].tool.is_some())
+    /// What this row is listed under.
+    fn section(&self, row: Row) -> Standing {
+        match row {
+            Row::Item(i) => self.advice[i].standing(),
+            Row::Group(group) => self.groups[group].standing(),
+        }
     }
 
     fn is_open(&self, group: &Group) -> bool {
@@ -540,15 +539,14 @@ impl Choice {
         let (grouped, wide) = (self.grouped(), page.width >= WIDE);
         for pos in start..self.rows.len() {
             let row = self.rows[pos];
-            let (verdict, tool) = section(pos);
-            let stays = tool || verdict == Verdict::OnlyCopy;
-            if pos == start || section(pos - 1) != (verdict, tool) {
+            let standing = section(pos);
+            let stays = standing.stays();
+            if pos == start || section(pos - 1) != standing {
                 if page.lines.len() + 2 > end {
                     break;
                 }
-                let (ink, name) = print::standing(verdict, tool);
                 page.row()
-                    .cell(ink, name, 12)
+                    .cell(standing.into(), standing.name(), 12)
                     .add(Quiet, if stays { "Size" } else { "Back" });
             }
             if page.lines.len() >= end {

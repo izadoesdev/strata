@@ -359,21 +359,30 @@ pub fn projects(
     }
 }
 
-/// A command can clean a store without giving back the whole size of the store.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Standing(pub Option<Verdict>);
+/// What people read above things that were judged alike, in the order they come in.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Standing {
+    verdict: Verdict,
+    tool: bool,
+}
 
 impl Standing {
     pub fn new(verdict: Verdict, tool: bool) -> Self {
-        Self((!tool).then_some(verdict))
+        Self { verdict, tool }
     }
 
     pub fn name(self) -> &'static str {
-        self.0.map_or("Own command", Verdict::name)
+        self.verdict().map_or("Own command", Verdict::name)
     }
 
+    /// Nothing when Strata leaves it to a command of its own.
+    pub fn verdict(self) -> Option<Verdict> {
+        (!self.tool).then_some(self.verdict)
+    }
+
+    /// Whether this isn't for Strata to clean up, so that nothing can be said about what comes back.
     pub fn stays(self) -> bool {
-        matches!(self.0, None | Some(Verdict::OnlyCopy))
+        self.tool || self.verdict == Verdict::OnlyCopy
     }
 }
 
@@ -518,8 +527,7 @@ pub fn groups(
     }
     groups.sort_by_key(|group| {
         let space = group.frees.unwrap_or(group.bytes);
-        let tools = group.sort == Sort::Tools;
-        (group.verdict, tools, std::cmp::Reverse(space))
+        (group.standing(), std::cmp::Reverse(space))
     });
     groups
 }
