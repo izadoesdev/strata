@@ -37,7 +37,7 @@ Add a folder to look only there, as in `strata ~/Dev`. The [command guide](CLI.m
 
 Strata looks at what each thing is, when its project last changed, which programs have it open and what Git says about it. Then it gives one of four answers and the reason.
 
-| | |
+| Answer | What it means |
 | --- | --- |
 | **Safe** | Nothing needs it, and nothing is lost. |
 | **Check first** | Nothing is lost, but you or a program may still need it. |
