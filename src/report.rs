@@ -1,6 +1,6 @@
 //! What every command answers. People and programs get the same facts, and so does the window.
 use crate::{
-    advice::{self, Advice, Judge, Verdict, installs, irreplaceable},
+    advice::{self, Advice, Judge, Verdict, installs, irreplaceable, up_to},
     busy::Busy,
     git,
     history::{Difference, differences},
@@ -14,6 +14,7 @@ use crate::{
 };
 use serde::{Serialize, Serializer};
 use std::{
+    collections::HashMap,
     fs::Metadata,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -466,6 +467,38 @@ pub fn groups(
     groups
 }
 
+/// What comes back from each folder when everything in it goes that nothing worse than this was
+/// said about, if all of that was weighed. Files that several things share only come back with the
+/// last one, so a folder can give back more than the folders in it do.
+pub fn inside(
+    listing: &Listing,
+    advice: &[Advice],
+    weights: &Weights,
+    worst: Verdict,
+) -> HashMap<u32, u64> {
+    let mut inside = HashMap::<u32, Vec<usize>>::new();
+    for (i, one) in up_to(worst, advice).iter().enumerate() {
+        let mut id = one.id;
+        loop {
+            inside.entry(id).or_default().push(i);
+            let around = listing[id].parent;
+            if around == id {
+                break;
+            }
+            id = around;
+        }
+    }
+    // The first volume stands for the whole startup disk.
+    if let [disk, data] = listing.volumes(listing.roots[0])[..]
+        && let Some(more) = inside.get(&data).cloned()
+    {
+        inside.entry(disk).or_default().extend(more);
+    }
+    let folders = inside.into_iter();
+    let back = |(id, items)| Some((id, weights.together(items)?));
+    folders.filter_map(back).collect()
+}
+
 /// `strata clean`: everything that could go.
 #[derive(Debug, Serialize)]
 pub struct Clean {
@@ -781,5 +814,28 @@ fn time<S: Serializer>(time: &u32, to: S) -> Result<S::Ok, S::Error> {
     match jiff::Timestamp::from_second((*time).into()) {
         Ok(at) if *time != 0 => to.collect_str(&at),
         _ => to.serialize_none(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo;
+
+    #[test]
+    fn the_startup_disk_is_one_folder() {
+        let index = demo::disk().0;
+        let judged = demo::judged(&index);
+        let listing = Listing::new(index);
+        let disk = listing.roots[0];
+        let top = contents(&listing, disk, |_| true);
+        for on_either in ["System", "Users"] {
+            assert!(top.iter().any(|&id| listing.name(id) == on_either));
+        }
+        let weights = judged.weights.as_ref().unwrap();
+        let safe = inside(&listing, &judged.advice, weights, Verdict::Safe);
+        let all = advice::safe(&judged.advice).len();
+        assert_eq!(safe.get(&disk).copied(), weights.together(0..all));
+        assert!(safe[&disk] > 0);
     }
 }

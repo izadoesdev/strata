@@ -4,13 +4,13 @@ mod draw;
 mod selection;
 
 use super::{
-    How, act, look,
+    How, act, look, open,
     terminal::{dumb, interact, navigate},
 };
 use crate::{
-    advice::{Judge, safe},
+    advice::{Judge, Verdict, safe},
     busy::Busy,
-    index::{Index, Listing, Type},
+    index::{Index, Listing},
     journal::Outcome,
     report::{self, Why},
     scan,
@@ -66,32 +66,12 @@ fn finished<T>(job: &mut Option<JoinHandle<T>>) -> Option<T> {
     None
 }
 
-/// Weigh the safe items together. Two folders may share files that only
-/// come back when both go, so adding their individual totals would be wrong.
+/// What comes back from each folder when everything safe in it goes.
 fn savings(listing: &Listing) -> HashMap<u32, u64> {
     let judge = Judge::new(listing, None);
-    let all = judge.all();
-    let safe = safe(&all);
-    let weights = judge.weigh(safe, &AtomicU64::default(), &|| false).unwrap();
-    let mut inside = HashMap::<u32, Vec<usize>>::new();
-    for (i, item) in safe.iter().enumerate() {
-        let mut id = item.id;
-        loop {
-            inside.entry(id).or_default().push(i);
-            let parent = listing[id].parent;
-            if parent == id {
-                break;
-            }
-            id = parent;
-        }
-    }
-    if listing.roots.len() > 1 {
-        inside.insert(listing.roots[0], (0..safe.len()).collect());
-    }
-    inside
-        .into_iter()
-        .map(|(id, items)| (id, weights.back(|i| items.binary_search(&i).is_ok())))
-        .collect()
+    let advice = judge.all();
+    let weights = judge.weigh(safe(&advice), &AtomicU64::default(), &|| false);
+    report::inside(listing, &advice, &weights.unwrap(), Verdict::Safe)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -122,45 +102,11 @@ struct Rows {
 impl Rows {
     fn read(index: Arc<Index>, folder: u32, order: Order) -> io::Result<Self> {
         let mut listing = Listing::new(index);
-        let mut ids = vec![];
-        // macOS presents System and Data together under /.
-        let roots = if listing.roots[0] == folder {
-            &listing.roots[..]
-        } else {
-            std::slice::from_ref(&folder)
-        };
-        let mut small = crate::index::Small {
-            folder,
-            ..Default::default()
-        };
-        for &id in roots {
-            if listing.outdated(id) {
-                let extra = scan::small_files(&listing, id)?;
-                let offset = small.names.len() as u32;
-                small.names.extend(extra.names);
-                small.nodes.extend(extra.nodes.into_iter().map(|mut file| {
-                    file.name += offset;
-                    file
-                }));
-            }
-            if id != folder {
-                ids.extend(
-                    listing[id]
-                        .children()
-                        .filter(|&child| listing[child].ty != Type::Small),
-                );
-            }
-        }
-        let _ = listing.show(small);
-        ids.extend(
-            listing
-                .contents(folder)
-                .into_iter()
-                .filter(|&child| listing[child].ty != Type::Small),
-        );
-        let largest = ids.iter().map(|&id| listing[id].bytes).max().unwrap_or(0);
+        open(&mut listing, folder)?;
+        let mut ids = report::contents(&listing, folder, |_| true);
+        let largest = ids.first().map_or(0, |&id| listing[id].bytes);
         match order {
-            Order::Size => ids.sort_unstable_by_key(|&id| listing[id].rank()),
+            Order::Size => {}
             Order::Newest => ids.sort_by_cached_key(|&id| std::cmp::Reverse(changed(&listing, id))),
             Order::Oldest => ids.sort_by_cached_key(|&id| {
                 let time = changed(&listing, id);

@@ -393,6 +393,15 @@ fn look(paths: &[PathBuf], how: &How, shortest: Option<u64>) -> io::Result<Listi
     Ok(Listing::new(Arc::new(index)))
 }
 
+/// Lists the small files in a folder too, which the index only counts.
+fn open(listing: &mut Listing, folder: u32) -> io::Result<()> {
+    if listing.outdated(folder) {
+        let small = small_files(listing, folder)?;
+        let _ = listing.show(small);
+    }
+    Ok(())
+}
+
 fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
     let listing = look(paths, how, None)?;
     let judge = Judge::new(&listing, None);
@@ -425,10 +434,7 @@ fn ls(path: PathBuf, filter: &Filter, how: &How) -> io::Result<()> {
     }
     let mut listing = look(&[path], how, None)?;
     let folder = listing.roots[0];
-    if listing.outdated(folder) {
-        let small = small_files(&listing, folder)?;
-        let _ = listing.show(small);
-    }
+    open(&mut listing, folder)?;
     let ids = report::contents(&listing, folder, filter.fits(&listing));
     show(how, &report::list(&listing, ids, filter.limit), print::list)
 }

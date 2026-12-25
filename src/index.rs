@@ -265,6 +265,24 @@ impl Index {
             })
     }
 
+    /// Both volumes of the startup disk, when this is about all of it.
+    fn startup(&self) -> Option<[u32; 2]> {
+        match self.roots[..] {
+            [system, data] if self.name(system) == "/" && self.name(data) == DATA => {
+                Some([system, data])
+            }
+            _ => None,
+        }
+    }
+
+    /// What people know as this folder. macOS shows both volumes of the startup disk as one.
+    pub fn volumes(&self, folder: u32) -> Vec<u32> {
+        match self.startup() {
+            Some(both) if both[0] == folder => both.into(),
+            _ => vec![folder],
+        }
+    }
+
     /// Used space on the startup disk. A folder can't be compared with the drive it is on.
     pub fn startup_used(&self) -> Option<u64> {
         let (capacity, free) = self.capacity?;
@@ -657,9 +675,7 @@ impl Index {
             return;
         }
         self.capacity = mac::capacity(Path::new(self.name(first)));
-        if let [system, data] = self.roots[..]
-            && self.name(system) == "/"
-            && self.name(data) == DATA
+        if self.startup().is_some()
             && let Some(used) = self.startup_used()
         {
             self.system_and_data = mac::volume_used(Path::new("/"))
@@ -740,7 +756,7 @@ impl Listing {
             Some(folder) => {
                 self.small.folder = folder;
                 for file in &mut self.small.nodes {
-                    file.parent = folder;
+                    file.parent = find(file.parent).unwrap_or(folder);
                 }
             }
             None => self.small = Small::default(),
@@ -759,7 +775,7 @@ impl Listing {
     /// they may have changed.
     pub fn outdated(&self, folder: u32) -> bool {
         let here = self.small.folder == folder;
-        let mut children = self.index[folder].children();
+        let mut children = self.children(folder);
         let counted = children.any(|id| self.index[id].ty == Type::Small);
         (counted || here && !self.small.nodes.is_empty()) && !(here && self.current)
     }
@@ -784,9 +800,14 @@ impl Listing {
         }
     }
 
+    fn children(&self, folder: u32) -> impl Iterator<Item = u32> + '_ {
+        let volumes = self.index.volumes(folder).into_iter();
+        volumes.flat_map(|id| self.index[id].children())
+    }
+
     /// What is in a folder, in no particular order.
     pub fn contents(&self, folder: u32) -> Vec<u32> {
-        let children = self.index[folder].children();
+        let children = self.children(folder);
         if self.small.folder != folder || self.small.nodes.is_empty() {
             return children.collect();
         }

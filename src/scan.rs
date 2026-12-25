@@ -245,31 +245,33 @@ fn read_again(
 
 /// Lists the files that the index only counts in one folder.
 pub fn small_files(index: &Index, folder: u32) -> io::Result<Small> {
-    let mut batch = Batch::default();
-    let items = AtomicU64::default();
-    let job = index.job(folder, index.path(folder));
-    batch.read(&mut Reader::default(), &job, 0, &items)?;
-    let (device, owner) = (index.device(folder), index[folder].inode);
-    batch.count_once(|inode| {
-        index
-            .links
-            .get(&(device, inode))
-            .is_none_or(|&o| o == owner)
-    });
     let mut small = Small {
         folder,
         ..Default::default()
     };
-    for (i, node) in batch.nodes.iter().enumerate() {
-        let listed = node.length() >= index.keep || node.bytes >= index.keep;
-        if !node.dir() && node.ty != Type::Offline && !listed {
-            small.nodes.push(Node {
-                parent: folder,
-                name: small.names.len() as u32,
-                ..*node
-            });
-            let name = name(&batch.nodes, &batch.names, i);
-            small.names.extend_from_slice(name.as_bytes());
+    for folder in index.volumes(folder) {
+        let mut batch = Batch::default();
+        let items = AtomicU64::default();
+        let job = index.job(folder, index.path(folder));
+        batch.read(&mut Reader::default(), &job, 0, &items)?;
+        let (device, owner) = (index.device(folder), index[folder].inode);
+        batch.count_once(|inode| {
+            index
+                .links
+                .get(&(device, inode))
+                .is_none_or(|&o| o == owner)
+        });
+        for (i, node) in batch.nodes.iter().enumerate() {
+            let listed = node.length() >= index.keep || node.bytes >= index.keep;
+            if !node.dir() && node.ty != Type::Offline && !listed {
+                small.nodes.push(Node {
+                    parent: folder,
+                    name: small.names.len() as u32,
+                    ..*node
+                });
+                let name = name(&batch.nodes, &batch.names, i);
+                small.names.extend_from_slice(name.as_bytes());
+            }
         }
     }
     Ok(small)
