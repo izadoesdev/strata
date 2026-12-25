@@ -161,7 +161,8 @@ that it takes more than `bytes` says.
   what has one.
 - `groups` says in a few lines what could go: `verdict`, `name`, `why`, `count`, `bytes` and `frees`
   of things that are alike. In `why` it is about what could go while the rest of the folder stays.
-- `frees` is null while nobody has weighed it. The overview only waits a second for that.
+- `frees` is null when something isn't weighed yet, which the overview only waits a second for, and
+  for things that have a command of their own.
 - `more` counts what the limit left out. Use `-n` to see it.
 - `scan` has `places`, `bytes`, `files`, `complete` and `skipped` (`path`, `reason`). When
   `complete` is false, the real numbers are higher.

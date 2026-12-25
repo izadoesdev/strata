@@ -222,7 +222,10 @@ pub fn overview(
             safe,
             unknown: by(Verdict::Unknown),
             check: by(Verdict::Check),
-            tools: chance(&|one| one.tool.is_some()),
+            tools: Chance {
+                frees: None,
+                ..chance(&|one| one.tool.is_some())
+            },
             only_copy: by(Verdict::OnlyCopy),
             groups: groups(listing, advice, weights, |_| true),
         },
@@ -461,9 +464,12 @@ pub fn groups(
         group.members.push(i);
     }
     for group in &mut groups {
-        group.frees = weights.together(group.members.iter().copied());
+        let tools = group.sort == Sort::Tools;
+        // Nobody knows how much of it those commands take.
+        let frees = weights.together(group.members.iter().copied());
+        group.frees = frees.filter(|_| !tools);
         // What a few things are says more than what they have in common.
-        if group.sort == Sort::Tools || group.count == 1 && !matches!(group.sort, Sort::Series(_)) {
+        if tools || group.count == 1 && !matches!(group.sort, Sort::Series(_)) {
             let mut names = vec![];
             for &one in &group.members {
                 let what = Item::new(listing, advice[one].id).what;
@@ -552,7 +558,8 @@ pub struct Suggestion {
     pub item: Item,
     #[serde(flatten)]
     pub advice: Advice,
-    /// What comes back when only this goes. It shares the rest with something else.
+    /// What comes back when only this goes. It shares the rest with something else. Nobody knows it
+    /// for what has a command of its own.
     pub frees: Option<u64>,
 }
 
@@ -570,7 +577,7 @@ pub fn clean(
         let suggestion = |&i: &usize| Suggestion {
             item: Item::new(listing, advice[i].id),
             advice: advice[i].clone(),
-            frees: weights.alone(i),
+            frees: weights.alone(i).filter(|_| advice[i].tool.is_none()),
         };
         Suggestions {
             items: shown.iter().map(suggestion).collect(),
