@@ -1,5 +1,6 @@
 //! The macOS calls that have no safe wrapper.
 pub mod bulk;
+pub mod running;
 pub mod watch;
 
 use libc::{attribute_set_t, attrlist};

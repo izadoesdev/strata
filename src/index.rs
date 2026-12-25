@@ -458,7 +458,8 @@ impl Index {
             .collect();
     }
 
-    fn project(&self, root: u32) -> Project {
+    /// What takes the space in a folder, and when someone last worked on it.
+    pub fn project(&self, root: u32) -> Project {
         let mut project = Project {
             worktree: self[root].what == What::WORKTREE,
             ..Default::default()

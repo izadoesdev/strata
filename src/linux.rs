@@ -141,6 +141,28 @@ pub mod bulk {
     }
 }
 
+pub mod running {
+    use std::{fs, path::Path};
+
+    pub fn each(mut visit: impl FnMut(i32, &Path)) {
+        let programs = fs::read_dir("/proc").into_iter().flatten().flatten();
+        for program in programs {
+            let Some(id) = program
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            for place in ["exe", "cwd"] {
+                if let Ok(path) = fs::read_link(program.path().join(place)) {
+                    visit(id, &path);
+                }
+            }
+        }
+    }
+}
+
 pub mod watch {
     use crate::engine::News;
     use std::path::PathBuf;

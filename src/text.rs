@@ -47,7 +47,28 @@ pub fn age(time: u32) -> String {
     }
 }
 
-/// Unix seconds this many days ago, to compare with `Node::last`.
+/// How long it has been since then, in words: "3 days", "2 months".
+pub fn span(time: u32) -> String {
+    let days = unix_now().saturating_sub(time.into()) / 86_400;
+    let (count, unit) = match days {
+        0..60 => (days, "day"),
+        60..730 => (days / 30, "month"),
+        _ => (days / 365, "year"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural}")
+}
+
+/// The same as part of a sentence: "today", "3 days ago".
+pub fn when(time: u32) -> String {
+    match unix_now().saturating_sub(time.into()) / 86_400 {
+        0 => "today".into(),
+        1 => "yesterday".into(),
+        _ => format!("{} ago", span(time)),
+    }
+}
+
+/// Unix seconds this many days ago, to compare with `Node::changed`.
 pub fn days_ago(days: u32) -> u32 {
     let time = unix_now().saturating_sub(u64::from(days) * 86400);
     time.min(u32::MAX.into()) as u32

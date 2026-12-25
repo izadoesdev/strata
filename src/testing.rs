@@ -1,9 +1,10 @@
 //! Helpers for tests that work on real files.
 use crate::index::Index;
 use std::{
-    fs,
+    fs::{self, File},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 /// A new, empty folder. Tests remove it when they pass.
@@ -13,6 +14,19 @@ pub fn folder(name: &str) -> PathBuf {
     fs::remove_dir_all(&path).ok();
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
     path
+}
+
+/// Makes everything in a folder look like nobody touched it for this many days.
+pub fn rest(folder: &Path, days: u64) {
+    let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+    for item in fs::read_dir(folder).unwrap().flatten() {
+        if item.file_type().unwrap().is_dir() {
+            rest(&item.path(), days);
+        } else {
+            let file = File::open(item.path()).unwrap();
+            file.set_modified(time).unwrap();
+        }
+    }
 }
 
 /// The id of whatever is at this path.

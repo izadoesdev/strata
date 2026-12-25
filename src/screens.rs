@@ -349,9 +349,9 @@ fn select_and_filter() {
     assert_eq!(s.read(|s| s.query.page), Worktrees);
     s.keys("cmd-a cmd-shift-g");
     assert_eq!(s.read(|s| s.query.page), Generated);
-    assert!(s.read(
-        |s| !s.rows.is_empty() && s.rows.iter().all(|id| s.disk.suggestions.contains(id))
-    ));
+    assert!(
+        s.read(|s| !s.rows.is_empty() && s.rows.iter().all(|id| s.disk.suggestions.contains(id)))
+    );
 }
 
 #[test]

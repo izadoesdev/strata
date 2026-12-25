@@ -237,7 +237,11 @@ fn build(roots: [(&str, Item); 2]) -> Index {
             name: index.names.len() as u32,
             changed,
             created: changed,
-            copied: if copied { (item.bytes / BLOCK) as u32 } else { 0 },
+            copied: if copied {
+                (item.bytes / BLOCK) as u32
+            } else {
+                0
+            },
             children: (first, next),
             kind,
             ty: item.ty,

@@ -14,6 +14,8 @@ pub struct Known {
     pub name: &'static str,
     pub kind: Kind,
     pub back: Back,
+    /// What to know about it that isn't true of others like it.
+    pub note: &'static str,
     /// Part of something someone works on. Installed tools have some of these too, and need them.
     pub project: bool,
     /// Only next to these.
@@ -69,6 +71,7 @@ const fn known(place: &'static str, name: &'static str, kind: Kind, back: Back) 
         name,
         kind,
         back,
+        note: "",
         project: false,
         beside: 0,
         holding: 0,
@@ -90,6 +93,11 @@ impl Known {
 
     const fn holding(mut self, sign: u32) -> Self {
         self.holding = sign;
+        self
+    }
+
+    const fn note(mut self, note: &'static str) -> Self {
+        self.note = note;
         self
     }
 
@@ -123,8 +131,20 @@ static KNOWN: &[Known] = &[
     // What building a project makes.
     project("target", "Rust build output", Builds, Run("cargo build")).beside(CARGO),
     project("target", "Java build output", Builds, Run("mvn package")).beside(MAVEN),
-    project("build", "Gradle build output", Builds, Run("./gradlew build")).beside(GRADLE),
-    project("build", "Flutter build output", Builds, Run("flutter build")).beside(DART),
+    project(
+        "build",
+        "Gradle build output",
+        Builds,
+        Run("./gradlew build"),
+    )
+    .beside(GRADLE),
+    project(
+        "build",
+        "Flutter build output",
+        Builds,
+        Run("flutter build"),
+    )
+    .beside(DART),
     project(
         ".dart_tool",
         "Dart build files",
@@ -213,7 +233,12 @@ static KNOWN: &[Known] = &[
         Packages,
         Tool("go clean -modcache"),
     ),
-    known(".cache/uv", "uv’s package cache", Caches, Tool("uv cache clean")),
+    known(
+        ".cache/uv",
+        "uv’s package cache",
+        Caches,
+        Tool("uv cache clean"),
+    ),
     known("Library/Caches/pypoetry", "Poetry’s cache", Caches, Each),
     known(
         "Library/Caches/pypoetry/virtualenvs",
@@ -226,7 +251,8 @@ static KNOWN: &[Known] = &[
         "Python environment",
         Packages,
         Never,
-    ),
+    )
+    .note("Run “poetry install” in its project to make it again."),
     known(
         "Library/Caches/pypoetry/*",
         "Poetry’s package cache",
@@ -298,8 +324,10 @@ static KNOWN: &[Known] = &[
         "Conversations with Claude Code",
         Logs,
         Never,
-    ),
-    known(".codex/sessions", "Conversations with Codex", Logs, Never),
+    )
+    .note("Deleted conversations can’t be opened again."),
+    known(".codex/sessions", "Conversations with Codex", Logs, Never)
+        .note("Deleted conversations can’t be opened again."),
     // Xcode and simulators.
     known(
         "Library/Developer/Xcode/DerivedData",
@@ -314,13 +342,17 @@ static KNOWN: &[Known] = &[
         Itself,
     ),
     known("Xcode/iOS DeviceSupport", SYMBOLS, Caches, Each),
-    known("Xcode/iOS DeviceSupport/*", SYMBOLS, Caches, Itself),
+    known("Xcode/iOS DeviceSupport/*", SYMBOLS, Caches, Itself)
+        .note("Xcode copies them again when that device connects."),
     known("Xcode/watchOS DeviceSupport", SYMBOLS, Caches, Each),
-    known("Xcode/watchOS DeviceSupport/*", SYMBOLS, Caches, Itself),
+    known("Xcode/watchOS DeviceSupport/*", SYMBOLS, Caches, Itself)
+        .note("Xcode copies them again when that device connects."),
     known("Xcode/tvOS DeviceSupport", SYMBOLS, Caches, Each),
-    known("Xcode/tvOS DeviceSupport/*", SYMBOLS, Caches, Itself),
+    known("Xcode/tvOS DeviceSupport/*", SYMBOLS, Caches, Itself)
+        .note("Xcode copies them again when that device connects."),
     known("Xcode/visionOS DeviceSupport", SYMBOLS, Caches, Each),
-    known("Xcode/visionOS DeviceSupport/*", SYMBOLS, Caches, Itself),
+    known("Xcode/visionOS DeviceSupport/*", SYMBOLS, Caches, Itself)
+        .note("Xcode copies them again when that device connects."),
     known(
         "Library/Developer/Xcode/UserData/Previews",
         "SwiftUI previews",
@@ -332,8 +364,15 @@ static KNOWN: &[Known] = &[
         "App versions archived in Xcode",
         Archives,
         Never,
-    ),
-    known("*.xcarchive", "App version archived in Xcode", Archives, Never),
+    )
+    .note("Crash reports from these versions can’t be read without them."),
+    known(
+        "*.xcarchive",
+        "App version archived in Xcode",
+        Archives,
+        Never,
+    )
+    .note("Crash reports from this version can’t be read without it."),
     known(
         "Library/Developer/CoreSimulator/Caches",
         "Simulator caches",
@@ -345,7 +384,8 @@ static KNOWN: &[Known] = &[
         "Simulators",
         Disks,
         Tool("xcrun simctl delete unavailable"),
-    ),
+    )
+    .note("That removes the ones that no installed version of iOS can open."),
     known(
         "Library/Android/sdk/system-images",
         "Android emulator systems",
@@ -392,11 +432,22 @@ static KNOWN: &[Known] = &[
         "iPhone or iPad backup",
         Archives,
         Never,
-    ),
+    )
+    .note("You can’t restore a device from it any more."),
     known("Application Support/*/Cache", APP_CACHE, Caches, Itself),
-    known("Application Support/*/Code Cache", APP_CACHE, Caches, Itself),
+    known(
+        "Application Support/*/Code Cache",
+        APP_CACHE,
+        Caches,
+        Itself,
+    ),
     known("Application Support/*/GPUCache", APP_CACHE, Caches, Itself),
-    known("Application Support/*/CachedData", APP_CACHE, Caches, Itself),
+    known(
+        "Application Support/*/CachedData",
+        APP_CACHE,
+        Caches,
+        Itself,
+    ),
     known(
         "Application Support/*/CachedExtensionVSIXs",
         "Downloaded extensions",
@@ -410,13 +461,15 @@ static KNOWN: &[Known] = &[
         "JetBrains cache and local history",
         Caches,
         Never,
-    ),
+    )
+    .note("It also has the local history of your files."),
     known("Library/Caches/com.apple.*", "Cache of macOS", Caches, Keep),
     known("Library/Caches/*", APP_CACHE, Caches, Itself),
     known(".cache", "Caches of tools", Caches, Each),
     known(".cache/*", "Cache of a tool", Caches, Itself),
     known("Library/Logs", "Logs of apps", Logs, Each),
-    known("Library/Logs/*", "Logs of an app", Logs, Itself),
+    known("Library/Logs/*", "Logs of an app", Logs, Itself)
+        .note("Nothing needs old logs, unless you are looking into a problem."),
     known(".Trash", "Trash", Trash, Never),
     known(".Trashes", "Trash", Trash, Never),
     known("*", "Cache of a tool", Caches, Itself).holding(TAGGED),
@@ -614,7 +667,10 @@ mod tests {
     fn at(path: &str, beside: &[&str]) -> Option<&'static Known> {
         let mut signs = Signs::default();
         for name in beside {
-            signs.note(name.as_bytes(), matches!(*name, "Assets" | "ProjectSettings"));
+            signs.note(
+                name.as_bytes(),
+                matches!(*name, "Assets" | "ProjectSettings"),
+            );
         }
         What::at(Path::new(path), signs).known()
     }
@@ -625,7 +681,12 @@ mod tests {
             ("app/node_modules", &[][..], "JavaScript packages", Packages),
             ("app/target", &["Cargo.toml"], "Rust build output", Builds),
             ("app/target", &["pom.xml"], "Java build output", Builds),
-            ("app/build", &["build.gradle.kts"], "Gradle build output", Builds),
+            (
+                "app/build",
+                &["build.gradle.kts"],
+                "Gradle build output",
+                Builds,
+            ),
             ("app/obj", &["App.csproj"], ".NET build output", Builds),
             (
                 "game/Library",
@@ -634,7 +695,12 @@ mod tests {
                 Builds,
             ),
             ("a/Library/Caches/com.example.app", &[], APP_CACHE, Caches),
-            ("a/Library/Caches/ms-playwright", &[], "Browsers for Playwright", Caches),
+            (
+                "a/Library/Caches/ms-playwright",
+                &[],
+                "Browsers for Playwright",
+                Caches,
+            ),
             ("a/.cache/huggingface", &[], "Hugging Face models", Models),
             ("a/.cache/something", &[], "Cache of a tool", Caches),
             (
@@ -701,9 +767,15 @@ mod tests {
     fn every_rule_can_be_found_and_saved() {
         assert!(KNOWN.len() < 250);
         for (known, number) in KNOWN.iter().zip(3..) {
-            assert_eq!(What::from_number(number).unwrap().known().unwrap().name, known.name);
+            assert_eq!(
+                What::from_number(number).unwrap().known().unwrap().name,
+                known.name
+            );
             if known.holding != 0 {
-                assert_eq!(What::holding(Signs(known.holding)).known().unwrap().name, known.name);
+                assert_eq!(
+                    What::holding(Signs(known.holding)).known().unwrap().name,
+                    known.name
+                );
                 continue;
             }
             // Something this rule is for isn't caught by one before it.

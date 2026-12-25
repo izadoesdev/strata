@@ -577,7 +577,11 @@ pub fn start_of(path: &Path, length: usize) -> Option<Vec<u8>> {
         .ok()?;
     let mut data = Vec::new();
     let read = |file: fs::File| file.take(length as u64).read_to_end(&mut data).ok();
-    file.metadata().ok()?.is_file().then_some(file).and_then(read)?;
+    file.metadata()
+        .ok()?
+        .is_file()
+        .then_some(file)
+        .and_then(read)?;
     Some(data)
 }
 

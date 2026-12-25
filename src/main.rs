@@ -1,4 +1,6 @@
+mod advice;
 mod app;
+mod busy;
 mod cli;
 mod commands;
 #[cfg(test)]
@@ -6,6 +8,7 @@ mod demo;
 mod duplicates;
 mod engine;
 mod field;
+mod git;
 mod hashes;
 mod index;
 mod kind;
@@ -25,6 +28,7 @@ mod text;
 mod trash;
 mod ui;
 mod views;
+mod weigh;
 
 fn main() {
     if let Err(error) = mac::prepare() {

@@ -314,7 +314,11 @@ mod tests {
         assert_eq!(failed, 0);
         assert_eq!(names.len(), 28);
         assert!(!names.contains(OsStr::new("alias")));
-        assert!(reader.read(&root.join("alias"), true, |_| panic!()).is_err());
+        assert!(
+            reader
+                .read(&root.join("alias"), true, |_| panic!())
+                .is_err()
+        );
         assert_eq!(reader.read(&root.join("d"), true, |_| panic!())?, 0);
         let failed = fallback(&root, &File::open(&root)?, |entry| {
             assert!(names.remove(entry.name))
