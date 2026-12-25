@@ -27,11 +27,20 @@ pub fn each(mut visit: impl FnMut(i32, &Path)) {
     let mut files: Vec<libc::proc_fdinfo> = Vec::with_capacity(4096);
     let mut path = [0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     for id in ids {
+        let (buffer, room) = (path.as_mut_ptr().cast(), path.len() as u32);
         // SAFETY: The buffer is as long as it says.
-        let length = unsafe { libc::proc_pidpath(id, path.as_mut_ptr().cast(), path.len() as u32) };
-        if length > 0 {
-            visit(id, Path::new(OsStr::from_bytes(&path[..length as usize])));
+        let length = unsafe {
+            match libc::proc_pidpath(id, buffer, room) {
+                // An update can replace the file that it runs from. It still has a name then.
+                0 => libc::proc_name(id, buffer, room),
+                length => length,
+            }
+        };
+        // It has ended.
+        if length <= 0 {
+            continue;
         }
+        visit(id, Path::new(OsStr::from_bytes(&path[..length as usize])));
         if let Some(folders) = ask::<libc::proc_vnodepathinfo>(|buffer, size| {
             // SAFETY: `ask` passes a buffer of this size.
             unsafe { libc::proc_pidinfo(id, libc::PROC_PIDVNODEPATHINFO, 0, buffer, size) }

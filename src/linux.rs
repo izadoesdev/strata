@@ -173,10 +173,14 @@ pub mod running {
             else {
                 continue;
             };
-            for place in ["exe", "cwd"] {
-                if let Ok(path) = fs::read_link(program.path().join(place)) {
-                    visit(id, &path);
-                }
+            let place = |of: &str| fs::read_link(program.path().join(of));
+            // One that is about to end doesn't run from anywhere any more.
+            let Ok(file) = place("exe") else {
+                continue;
+            };
+            visit(id, &file);
+            if let Ok(folder) = place("cwd") {
+                visit(id, &folder);
             }
         }
     }

@@ -30,14 +30,20 @@ impl Busy {
     pub fn now() -> Self {
         let mut busy = Self::default();
         let mut program: Option<Program> = None;
+        let mut looks = false;
         let me = std::process::id() as i32;
         running::each(|id, place| {
-            // The first place is where it runs from.
-            if program.as_ref().is_none_or(|program| program.id != id) {
-                program = Some(named(id, place));
+            if id == me {
+                return;
             }
-            if id != me
-                && let Some(program) = &program
+            // The first place is where it runs from.
+            let first = program.as_ref().is_none_or(|program| program.id != id);
+            if first {
+                program = Some(named(id, place));
+                looks = only_looks(place);
+            }
+            if let Some(program) = &program
+                && (first || !looks)
             {
                 busy.add(program, place);
             }
@@ -71,6 +77,13 @@ impl Busy {
     }
 }
 
+/// Whether a program can be in a folder that nobody works in. Editors, agents and Strata itself ask
+/// Git about all of their folders again and again.
+fn only_looks(path: &Path) -> bool {
+    let name = path.file_name().and_then(OsStr::to_str);
+    matches!(name, Some("git" | "strata" | "Strata"))
+}
+
 fn named(id: i32, path: &Path) -> Program {
     // Apps have programs of their own inside, and people know the outermost.
     let app = path
@@ -91,20 +104,24 @@ fn named(id: i32, path: &Path) -> Program {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing;
-    use std::{fs, process::Command};
+    use crate::{git::tests::repository, testing};
+    use std::{
+        fs,
+        io::{Read, Write},
+        process::{Command, Stdio},
+    };
 
     #[test]
     fn knows_who_is_in_a_folder() {
         let root = testing::folder("busy");
         let (work, idle) = (root.join("work/inner"), root.join("idle"));
         fs::create_dir_all(&work).unwrap();
-        fs::create_dir(&idle).unwrap();
+        repository(&idle);
         let tail = Command::new("/usr/bin/tail")
             .args(["-f", "/dev/null"])
             .current_dir(&work)
             .spawn();
-        let mut tail = tail.unwrap();
+        let tail = tail.unwrap();
         // It takes a moment until it is the program it was started as.
         let mut found = None;
         for _ in 0..100 {
@@ -119,10 +136,23 @@ mod tests {
             id: tail.id() as i32,
             shell: false,
         };
-        assert_eq!(found, Some(expected));
-        assert_eq!(Busy::now().who(&idle), None);
-        tail.kill().unwrap();
-        tail.wait().unwrap();
+        // Git only answers someone who doesn't have to work there.
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&idle)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn();
+        let mut git = git.unwrap();
+        writeln!(git.stdin.as_ref().unwrap(), "HEAD").unwrap();
+        git.stdout.as_mut().unwrap().read_exact(&mut [0]).unwrap();
+        let nobody = Busy::now().who(&idle).cloned();
+        for mut program in [tail, git] {
+            program.kill().unwrap();
+            program.wait().unwrap();
+        }
+        assert_eq!((found, nobody), (Some(expected), None));
         fs::remove_dir_all(root).unwrap();
     }
 
