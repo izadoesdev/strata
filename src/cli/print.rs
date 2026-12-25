@@ -18,6 +18,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
 
 /// The sender also goes away if the work panics. Quick commands never touch stderr.
 pub fn waiting<T>(doing: &str, done: &AtomicU64, work: impl FnOnce() -> T) -> T {
@@ -67,9 +68,7 @@ pub fn failed(error: &io::Error, json: bool) {
 
 pub fn skipped(n: usize) {
     let mut page = Page::new(io::stderr().is_terminal());
-    let message = format!(
-        "Skipped {n}. Totals may be low. Give your terminal Full Disk Access in System Settings > Privacy & Security."
-    );
+    let message = format!("Skipped {n}. Totals may be low.");
     page.note("", &message, Caution);
     let _ = page.write(&mut io::stderr().lock());
 }
@@ -102,10 +101,24 @@ fn more(page: &mut Page, rest: &Rest) {
     }
 }
 
-fn bar(size: u64, largest: u64, width: usize) -> String {
+pub(super) fn bar(size: u64, largest: u64, width: usize) -> String {
     let ratio = size as f64 / largest.max(1) as f64;
     let cells = (ratio * width as f64).round() as usize;
     "▰".repeat(cells.max(usize::from(size > 0)).min(width))
+}
+
+pub(super) fn label(
+    kind: crate::kind::Kind,
+    what: Option<&'static str>,
+    folder: bool,
+    room: usize,
+) -> &'static str {
+    let fallback = if folder && kind == crate::kind::Kind::Other {
+        "Folder"
+    } else {
+        kind.name()
+    };
+    what.filter(|name| name.width() <= room).unwrap_or(fallback)
 }
 
 fn items(page: &mut Page, heading: &str, items: &[Item], folder: Option<&Path>) {
@@ -117,7 +130,16 @@ fn items(page: &mut Page, heading: &str, items: &[Item], folder: Option<&Path>) 
     } else {
         (page.width / 9).min(16)
     };
-    let kind = if page.width >= 88 { 22 } else { 16 };
+    let available = page.width.saturating_sub(22 + bars + 16).max(14);
+    let room = if page.pipe { usize::MAX } else { available };
+    let label = |item: &Item| label(item.kind, item.what, item.folder, room);
+    let kind = items
+        .iter()
+        .map(|item| label(item).width())
+        .max()
+        .unwrap_or(0)
+        .max(4)
+        + 2;
     let largest = items[0].bytes;
     page.row()
         .cell(Bold, heading, 11 + bars)
@@ -140,13 +162,7 @@ fn items(page: &mut Page, heading: &str, items: &[Item], folder: Option<&Path>) 
             row.cell(Kind(item.kind), &bar(item.bytes, largest, bars - 2), bars);
         }
         row.cell(Quiet, &age(item.changed), 11)
-            .cell(
-                Plain,
-                item.what
-                    .filter(|name| name.len() + 2 <= kind)
-                    .unwrap_or(item.kind.name()),
-                kind,
-            )
+            .cell(Plain, label(item), kind)
             .text(path);
     }
 }
@@ -158,6 +174,19 @@ fn delta(by: i64) -> String {
         _ => "",
     };
     format!("{sign}{}", bytes(by.unsigned_abs()))
+}
+
+fn period(start: u32) -> String {
+    let ago = if start > crate::text::days_ago(1) {
+        age(start).to_lowercase()
+    } else {
+        when(start)
+    };
+    match ago.strip_suffix(" ago") {
+        Some(span) => format!("in the last {span}"),
+        None if ago == "yesterday" => "since yesterday".into(),
+        None => ago,
+    }
 }
 
 fn overview_page(page: &mut Page, answer: &Overview) {
@@ -172,16 +201,28 @@ fn overview_page(page: &mut Page, answer: &Overview) {
             .add(Accent, format!("{} free", bytes(disk.free)));
         if !page.pipe && disk.capacity > 0 {
             let width = page.width.min(120);
-            let filled = (width as f64 * used as f64 / disk.capacity as f64).round() as usize;
-            page.row()
-                .add(Accent, "━".repeat(filled))
+            // Round boundaries, so tiny layers never borrow space from the next one.
+            let cells = |n| (width as f64 * n as f64 / disk.capacity as f64).round() as usize;
+            let filled = cells(used);
+            let mut row = page.row();
+            // Shared blocks can make files add up to more than the disk uses.
+            let scale = used as f64 / answer.scan.bytes.max(used).max(1) as f64;
+            let boundary = |n| cells((n as f64 * scale) as u64).min(filled);
+            let mut counted = 0;
+            for usage in &answer.kinds {
+                let start = boundary(counted);
+                counted += usage.bytes;
+                let end = boundary(counted);
+                row.add(Kind(usage.kind), "━".repeat(end - start));
+            }
+            row.add(Quiet, "━".repeat(filled - boundary(counted)))
                 .add(Quiet, "─".repeat(width - filled));
         }
     }
     scope(page, &answer.scan);
     if let Some(since) = &answer.changes {
         page.title(&delta(since.by))
-            .text(format!(" since {}", when(since.since)))
+            .text(format!(" {}", period(since.since)))
             .add(Quiet, "   strata changes");
     } else {
         page.row().add(
@@ -236,14 +277,16 @@ fn overview_page(page: &mut Page, answer: &Overview) {
             .text(format!("  {} from Strata   ", bytes(answer.trash.bytes)))
             .add(Accent, "strata undo");
     }
+    page.row()
+        .add(Accent, "strata browse")
+        .text("  Explore folder by folder");
     if clean.safe.count + clean.check.count > 0 {
         page.row()
             .add(Accent, "strata clean")
             .text("   Choose what goes to the Trash");
-    } else {
-        page.row()
-            .add(Accent, "strata find")
-            .text("   See the largest files");
+    }
+    if !answer.scan.skipped.is_empty() {
+        page.note("", "To read more folders, give your terminal Full Disk Access in System Settings > Privacy & Security.", Caution);
     }
 }
 
@@ -295,26 +338,37 @@ pub fn projects(answer: &Projects, out: &mut dyn Write) -> io::Result<()> {
     let total = answer.items.len() + answer.more.count;
     page.title(&format!("{total} Git checkouts"))
         .add(Quiet, "   Built includes dependencies");
-    let wide = page.width >= 84;
-    for project in &answer.items {
-        let item = &project.item;
-        let path = page.path(&item.path);
-        let kind = if project.worktree { "tree" } else { "repo" };
-        let branch = project.branch.as_deref().unwrap_or("unknown");
-        let mut row = page.row();
-        row.add(Bold, format!("{:>9}  ", bytes(item.bytes)))
-            .text(format!("{:>8} built  ", bytes(project.made_bytes)))
-            .add(Quiet, format!("{kind}  "));
-        if wide {
-            row.cell(Quiet, &age(item.changed), 11)
-                .cell(Accent, branch, 16)
+    if !answer.items.is_empty() {
+        let branch = answer
+            .items
+            .iter()
+            .filter_map(|p| p.branch.as_deref())
+            .map(unicode_width::UnicodeWidthStr::width)
+            .max()
+            .unwrap_or(0)
+            .clamp(7, (page.width / 5).max(7));
+        let mut header = page.row();
+        header
+            .add(Quiet, "     Size     Built  Changed    ")
+            .cell(Quiet, "Branch", branch + 2)
+            .add(Quiet, "Path");
+        for project in &answer.items {
+            let item = &project.item;
+            let path = page.path(&item.path);
+            let mut row = page.row();
+            row.add(Bold, format!("{:>9}  ", bytes(item.bytes)))
+                .text(format!("{:>8}  ", bytes(project.made_bytes)))
+                .cell(Quiet, &age(item.changed), 11)
+                .cell(
+                    Accent,
+                    project.branch.as_deref().unwrap_or("unknown"),
+                    branch,
+                )
                 .text("  ");
-        }
-        row.text(path);
-        if !wide {
-            page.row()
-                .add(Quiet, format!("           {}   ", age(item.changed)))
-                .add(Accent, branch);
+            if project.worktree {
+                row.add(Quiet, "worktree  ");
+            }
+            row.text(path);
         }
     }
     more(&mut page, &answer.more);
@@ -394,7 +448,7 @@ pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
     let item = &answer.item;
     let path = page.path(&item.path);
     page.title(&path);
-    let label = item.what.unwrap_or(item.kind.name());
+    let label = label(item.kind, item.what, item.folder, usize::MAX);
     let amount = if item.incomplete { "at least " } else { "" };
     page.row()
         .add(Accent, format!("{amount}{}", bytes(item.bytes)))
@@ -447,23 +501,25 @@ pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
 pub fn changes(answer: &Changes, out: &mut dyn Write) -> io::Result<()> {
     let mut page = Page::stdout();
     let since = &answer.since;
-    let label = if since.remembered {
-        "since"
-    } else {
-        "added since"
-    };
-    let start = if since.since > crate::text::days_ago(1) {
-        age(since.since).to_lowercase()
-    } else {
-        when(since.since)
-    };
+    let label = if since.remembered { "" } else { " added" };
     page.title(&delta(since.by))
-        .text(format!(" {label} {start}"));
+        .text(format!("{label} {}", period(since.since)));
     if !since.remembered {
         page.row()
             .add(Quiet, "No earlier scan. Only new files are counted.");
     }
-    let wide = page.width >= 85;
+    let kind = |item: &crate::report::Changed| {
+        item.what
+            .or_else(|| (item.kind != crate::kind::Kind::Other).then(|| item.kind.name()))
+    };
+    let width = answer
+        .items
+        .iter()
+        .filter_map(kind)
+        .map(UnicodeWidthStr::width)
+        .max()
+        .unwrap_or(0);
+    let wide = width > 0 && (page.pipe || page.width >= 54 + width);
     if !answer.items.is_empty() {
         let mut row = page.row();
         row.add(Quiet, "    Change  ");
@@ -471,7 +527,7 @@ pub fn changes(answer: &Changes, out: &mut dyn Write) -> io::Result<()> {
             row.add(Quiet, "  Before       Now  ");
         }
         if wide {
-            row.cell(Quiet, "Kind", 20);
+            row.cell(Quiet, "Kind", width + 2);
         }
         row.add(Quiet, "Path");
     }
@@ -488,8 +544,7 @@ pub fn changes(answer: &Changes, out: &mut dyn Write) -> io::Result<()> {
             ));
         }
         if wide {
-            row.cell(Quiet, found.what.unwrap_or(found.kind.name()), 18)
-                .text("  ");
+            row.cell(Quiet, kind(found).unwrap_or(""), width).text("  ");
         }
         row.text(path);
     }
@@ -548,12 +603,15 @@ pub fn undone(answer: &Acted, out: &mut dyn Write) -> io::Result<()> {
     acted("Put back", answer).write(out)
 }
 
-pub fn emptied(answer: &Acted, out: &mut dyn Write) -> io::Result<()> {
+pub fn emptied(answer: &Acted, expected: u64, out: &mut dyn Write) -> io::Result<()> {
     let mut page = acted("Deleted for good", answer);
     if let Some(frees) = answer.frees
         && !answer.done.is_empty()
     {
         page.row().add(Good, format!("{} back", bytes(frees)));
+        if expected.saturating_sub(frees) > (expected / 10).max(1_000_000) {
+            page.note("", "Other files may share the rest, or macOS may keep it in a snapshot for up to a day.", Quiet);
+        }
     }
     page.write(out)
 }
@@ -565,10 +623,19 @@ fn acted(what: &str, answer: &Acted) -> Page {
         let path = page.path(path);
         page.row().text("  ").text(path);
     }
+    let mut failures = std::collections::BTreeMap::new();
     for failed in &answer.failed {
-        let path = page.path(&failed.path);
-        page.row().add(Danger, "Failed   ").text(path);
-        page.note("  ", &failed.reason, Plain);
+        failures
+            .entry(&failed.reason)
+            .or_insert_with(Vec::new)
+            .push(&failed.path);
+    }
+    for (reason, paths) in failures {
+        page.note("Failed   ", reason, Danger);
+        for path in paths {
+            let path = page.path(path);
+            page.row().text("  ").text(path);
+        }
     }
     page
 }

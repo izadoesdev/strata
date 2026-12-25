@@ -253,10 +253,24 @@ fn pipes_keep_complete_paths_and_never_send_terminal_controls() {
         assert!(!result.contains('\x1b'));
         assert!(result.contains(file.to_str().unwrap()), "{result}");
     }
+    for folder in [
+        "Assets",
+        "ProjectSettings",
+        "Library",
+        "node_modules",
+        ".next",
+    ] {
+        home.write(&format!("work/{folder}/file"), 2000);
+    }
     let output = home.run(&["ls", "work"]);
     let result = text(&output.stdout);
     assert!(!result.contains('\x1b') && !result.contains("\nname.zip"));
     assert!(result.contains("untrusted") && result.contains("name.zip"));
+    for item in home.json(&["ls", "work"])["items"].as_array().unwrap() {
+        if let Some(what) = item["what"].as_str() {
+            assert!(result.contains(what), "{result}");
+        }
+    }
     assert!(home.run(&["--help"]).stdout.iter().all(|&byte| byte != 27));
 }
 

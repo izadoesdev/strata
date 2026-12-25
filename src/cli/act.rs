@@ -142,7 +142,10 @@ pub fn empty(yes: bool, how: &How) -> io::Result<bool> {
     let folders = all.clone();
     let outcome = print::waiting("Deleting", &seen, || journal.empty(all));
     let frees = free(&folders).saturating_sub(before);
-    finish(outcome, Some(frees), how, print::emptied)
+    let expected = outcome.done.iter().map(|item| item.frees).sum();
+    finish(outcome, Some(frees), how, |answer, out| {
+        print::emptied(answer, expected, out)
+    })
 }
 
 /// Free space on every drive with some of these.
