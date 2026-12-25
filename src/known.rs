@@ -252,9 +252,9 @@ static KNOWN: &[Known] = &[
         "Library/Caches/pypoetry/virtualenvs/*",
         "Python environment",
         Packages,
-        Never,
+        Run("poetry install"),
     )
-    .note("Run “poetry install” in its project to make it again."),
+    .note("Its project stops working until you install its packages again."),
     known(
         "Library/Caches/pypoetry/*",
         "Poetry’s package cache",
@@ -263,9 +263,26 @@ static KNOWN: &[Known] = &[
     ),
     known(".gradle/caches", "Gradle’s package cache", Caches, Download),
     known(".gradle/wrapper/dists", "Gradle versions", Caches, Download),
-    known(".m2/repository", "Maven’s packages", Packages, Download),
+    known(
+        ".m2/repository",
+        "Maven’s packages",
+        Packages,
+        Run("mvn install"),
+    )
+    .note("Maven downloads packages again, but not the ones that your own projects installed."),
     known(".nuget/packages", ".NET packages", Packages, Download),
-    known(".pub-cache", "Dart packages", Packages, Download),
+    known(
+        ".pub-cache/hosted",
+        "Dart packages",
+        Packages,
+        Run("dart pub get"),
+    ),
+    known(
+        ".pub-cache/git",
+        "Dart packages from Git",
+        Packages,
+        Run("dart pub get"),
+    ),
     known(
         ".cocoapods/repos",
         "CocoaPods’ package list",
@@ -327,7 +344,8 @@ static KNOWN: &[Known] = &[
     known(".cache/torch", "PyTorch downloads", Models, Download),
     known(".ollama/models", "Ollama models", Models, Tool("ollama rm")),
     known(".lmstudio/models", "LM Studio models", Models, Each),
-    known(".lmstudio/models/*", "AI models", Models, Download),
+    known(".lmstudio/models/*", "AI models", Models, Run("lms get"))
+        .note("LM Studio can download its models again, but not ones that you made or imported."),
     known(
         ".claude/projects",
         "Conversations with Claude Code",
