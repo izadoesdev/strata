@@ -849,3 +849,60 @@ fn changes_open_surviving_paths_and_skip_missing_ones() {
     s.keys("enter");
     assert_eq!(s.read(|s| s.query.page), Folder(id));
 }
+
+#[test]
+fn choosing_cleanup_groups_from_the_keyboard() {
+    use crate::advice::Verdict;
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let mut s = Screen::open(380., 348.);
+    s.show(disk, copies);
+    let mut checking = (*judged).clone();
+    checking.weights = None;
+    s.update(|s, cx| s.events([Event::Judged(Arc::new(checking))], cx));
+    s.keys("cmd-3 down");
+    let collapsed = s.read(|s| s.item_count());
+    let group = s.read(|s| s.cleanup.groups[s.focused_group().unwrap()].clone());
+    assert!(group.count > 1 && group.verdict == Verdict::Safe);
+    s.keys("space right");
+    assert!(s.read(|s| s.picked.back.is_none() && s.picked.ids.len() == group.count));
+    s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
+    let weighed = s.read(|s| s.cleanup.groups[s.focused_group().unwrap()].clone());
+    assert_eq!(group.members, weighed.members);
+    assert!(weighed.frees.is_some());
+    s.read(|s| {
+        assert_eq!(s.item_count(), collapsed + group.count);
+        assert_eq!(s.picked.back, weighed.frees);
+        assert_eq!(s.picked.ids.len(), group.count);
+        assert!(
+            group
+                .members
+                .iter()
+                .all(|&i| s.picked.ids.contains(&judged.advice[i].id))
+        );
+    });
+    s.keys("down space left");
+    assert!(s.read(|s| s.item_count() == collapsed && s.picked.ids.len() == group.count - 1));
+    s.keys("space cmd-backspace");
+    s.until(|s| matches!(&s.panel,Some(Panel::Confirm(plan)) if plan.items.len() == group.count && Some(plan.back) == weighed.frees));
+    s.keys("escape cmd-shift-a down");
+    for _ in 0..collapsed {
+        if s.read(|s| s.focused_group().is_some()) {
+            s.keys("space");
+        }
+        s.keys("down");
+    }
+    s.read(|s| {
+        assert!(
+            s.picked
+                .ids
+                .iter()
+                .any(|&id| s.advice(id).unwrap().verdict != Verdict::Safe)
+        );
+        for a in &judged.advice {
+            if a.tool.is_some() || a.verdict == Verdict::OnlyCopy {
+                assert!(!s.picked.ids.contains(&a.id));
+            }
+        }
+    });
+}

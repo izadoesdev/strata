@@ -359,6 +359,36 @@ pub fn projects(
     }
 }
 
+/// A command can clean a store without giving back the whole size of the store.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Standing(pub Option<Verdict>);
+
+impl Standing {
+    pub fn new(verdict: Verdict, tool: bool) -> Self {
+        Self((!tool).then_some(verdict))
+    }
+
+    pub fn name(self) -> &'static str {
+        self.0.map_or("Own command", Verdict::name)
+    }
+
+    pub fn stays(self) -> bool {
+        matches!(self.0, None | Some(Verdict::OnlyCopy))
+    }
+}
+
+impl Advice {
+    pub fn standing(&self) -> Standing {
+        Standing::new(self.verdict, self.tool.is_some())
+    }
+}
+
+impl Group {
+    pub fn standing(&self) -> Standing {
+        Standing::new(self.verdict, self.sort == Sort::Tools)
+    }
+}
+
 /// Suggestions about the same sort of thing that are judged the same, so that nobody has to read a
 /// hundred of them.
 #[derive(Clone, Debug, Serialize)]
@@ -506,7 +536,7 @@ pub fn inside(
 ) -> HashMap<u32, u64> {
     let mut inside = HashMap::<u32, Vec<usize>>::new();
     let known = up_to(worst, advice).iter().enumerate();
-    for (i, one) in known.filter(|(_, one)| one.id != GONE && one.tool.is_none()) {
+    for (i, one) in known.filter(|(_, one)| one.id != GONE && !one.standing().stays()) {
         let mut id = one.id;
         loop {
             inside.entry(id).or_default().push(i);

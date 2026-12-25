@@ -15,6 +15,13 @@ use crate::{
 use gpui::{prelude::*, *};
 use std::{cmp::Reverse, path::Path, sync::atomic::Ordering::Relaxed};
 
+fn recovery(size: u64, back: Option<u64>) -> String {
+    back.map_or_else(
+        || format!("{} on disk", bytes(size)),
+        |n| format!("{} back", bytes(n)),
+    )
+}
+
 fn drag() -> Div {
     row()
         .h(px(50.))
@@ -84,7 +91,7 @@ impl Strata {
                     format!(
                         "{} {}",
                         bytes(total),
-                        if p == Cleanup { "back" } else { "in copies" }
+                        if p == Cleanup { "safe" } else { "in copies" }
                     )
                 } else if self.status.partial {
                     "Scanning…".into()
@@ -391,12 +398,14 @@ impl Strata {
                             .child(Safe.info().0),
                     );
                 }
-                if self.status.judging && !self.rows.is_empty() {
+                if self.status.judging && self.review.is_none() && !self.rows.is_empty() {
                     "Checking what comes back…".into()
                 } else if self.available(Safe) {
                     self.review
                         .filter(|_| !self.query.filtered())
-                        .map_or_else(String::new, |n| format!("{} comes back", bytes(n)))
+                        .map_or_else(String::new, |n| {
+                            format!("{} back after emptying the Trash", bytes(n))
+                        })
                 } else if !self.rows.is_empty() {
                     "Nothing marked safe".into()
                 } else {
@@ -464,6 +473,213 @@ impl Strata {
         bar
     }
 
+    fn suggestion(&self, i: usize, width: f32, cx: &Context<Self>) -> Div {
+        let lines = &self.cleanup.visible;
+        let item = lines[i];
+        let group = &self.cleanup.groups[item.group];
+        let verdict = group.verdict;
+        let first = i == 0 || self.cleanup.groups[lines[i - 1].group].verdict != verdict;
+        let child = item.id.is_some() && group.count > 1 && verdict != Verdict::OnlyCopy;
+        let open = self.expanded(group);
+        let cursor = self.picked.cursor == Some(i);
+        let (name, path, why, size, back, tool, choice) = if let Some(id) = item.id {
+            let Some(a) = self.advice(id) else {
+                return div();
+            };
+            let node = &self.disk[id];
+            let path = self.disk.path(id);
+            let name = node
+                .what
+                .name()
+                .or_else(|| installs(&path).then_some("Installer"));
+            let name = if child || node.what.checkout() {
+                title(&self.disk, id)
+            } else {
+                name.map_or_else(|| title(&self.disk, id), str::to_owned)
+            };
+            (
+                name,
+                place(&path),
+                &a.why,
+                node.bytes,
+                self.alone(id),
+                a.tool,
+                self.movable(id)
+                    .then(|| self.picked.ids.contains(&id).into()),
+            )
+        } else {
+            (
+                format!("{} · {}", group.name, count(group.count as u64)),
+                String::new(),
+                &group.why,
+                group.bytes,
+                group.frees,
+                None,
+                self.group_choice(group),
+            )
+        };
+        let amount = recovery(size, back);
+        let spoken = format!("{}, {name}, {path}. {why} {amount}", verdict.name());
+        let selected = choice == Some(Toggled::True);
+        let mut entry = row()
+            .id(("suggestion", i))
+            .role(Role::ListBoxOption)
+            .aria_selected(selected)
+            .aria_label(spoken.clone())
+            .aria_position_in_set(i + 1)
+            .aria_size_of_set(lines.len())
+            .border_1()
+            .border_color(rgba(0))
+            .when(cursor, |d| {
+                d.aria_active_descendant().border_color(rgb(0x75767e))
+            })
+            .rounded(px(7.))
+            .gap(px(9.))
+            .py(px(7.))
+            .pr(px(9.))
+            .pl(px(if child { 29. } else { 9. }))
+            .when(selected, |d| d.bg(rgb(0x292a2e)))
+            .hover(|s| s.bg(rgb(if selected { 0x333438 } else { 0x202124 })))
+            .tooltip(tip(spoken))
+            .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
+                s.editing = false;
+                if item.id.is_none() {
+                    s.disclose(i, !open);
+                } else if e.click_count() >= 2 {
+                    s.picked.cursor = Some(i);
+                    s.run(Open, w, cx);
+                } else if choice.is_none() {
+                    s.picked.cursor = Some(i);
+                    s.run(Why, w, cx);
+                } else {
+                    s.select(i, true, e.modifiers().shift);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |s, e: &MouseDownEvent, _, cx| {
+                    if let Some(id) = item.id
+                        && !s.picked.ids.contains(&id)
+                    {
+                        s.select(i, false, false);
+                    }
+                    s.picked.cursor = Some(i);
+                    s.menu(ITEM, e.position, cx);
+                }),
+            );
+        if let Some(state) = choice {
+            let mark = match state {
+                Toggled::True => TICK,
+                Toggled::Mixed => "M5 12H19",
+                _ => "",
+            };
+            entry = entry.child(
+                button(("check", i), format!("Select {name}"))
+                    .role(Role::CheckBox)
+                    .aria_toggled(state)
+                    .size(px(18.))
+                    .px_0()
+                    .child(
+                        row()
+                            .size(px(15.))
+                            .justify_center()
+                            .rounded(px(4.))
+                            .when(mark.is_empty(), |d| d.border_1().border_color(rgb(MUTED)))
+                            .when(!mark.is_empty(), |d| {
+                                d.bg(rgb(GOLD)).child(icon(mark, 14., BG))
+                            }),
+                    )
+                    .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        s.select(i, true, e.modifiers().shift);
+                        cx.notify();
+                    })),
+            );
+        } else {
+            entry = entry.child(icon(CODE, 18., MUTED));
+        }
+        entry = entry.child(
+            col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            line()
+                                .text_ellipsis_middle()
+                                .flex_1()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(name),
+                        )
+                        .child(line().flex_none().text_size(px(12.)).child(amount)),
+                )
+                .when(!path.is_empty(), |d| {
+                    d.child(small().text_ellipsis_middle().child(path))
+                })
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .whitespace_normal()
+                        .text_color(rgb(SUB))
+                        .child(why.clone()),
+                )
+                .when_some(tool, |d, command| {
+                    d.child(
+                        button(("command", i), format!("Copy command {command}"))
+                            .h(px(21.))
+                            .px_0()
+                            .justify_start()
+                            .text_color(rgb(GOLD))
+                            .text_size(px(12.))
+                            .child(icon(COPY, 13., GOLD))
+                            .child(line().child(command))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
+                            })),
+                    )
+                }),
+        );
+        entry = if let Some(id) = item.id {
+            entry.child(
+                button(("explain", i), Why.info().0)
+                    .px_0()
+                    .w(px(18.))
+                    .child(icon(INFO, 15., MUTED))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        cx.stop_propagation();
+                        s.picked.cursor = Some(i);
+                        s.explain(id, cx);
+                        cx.notify();
+                    })),
+            )
+        } else {
+            entry.aria_expanded(open).cursor_pointer().child(icon(
+                if open { DOWN } else { RIGHT },
+                18.,
+                SUB,
+            ))
+        };
+        col()
+            .w(px(width - 18.))
+            .when(first, |d| {
+                d.child(
+                    row()
+                        .mx(px(10.))
+                        .gap(px(12.))
+                        .h(px(if i == 0 { 28. } else { 38. }))
+                        .child(
+                            heading(verdict.name(), verdict.name())
+                                .text_color(rgb(verdict.color())),
+                        )
+                        .child(div().flex_1().h(px(1.)).bg(rgb(SEAM))),
+                )
+            })
+            .child(entry)
+    }
+
     fn item(&self, i: usize, width: f32, cx: &Context<Self>) -> Stateful<Div> {
         let page = self.query.page;
         let id = self.rows[i];
@@ -471,7 +687,6 @@ impl Strata {
         let cursor = self.picked.cursor == Some(i);
         let selected = chosen || (!self.movable(id) && cursor);
         let disk = &self.disk;
-        let cleanup = page == Cleanup;
         let mut entry = row()
             .id(("item", i))
             .group("item")
@@ -480,9 +695,7 @@ impl Strata {
             .aria_position_in_set(i + 1)
             .aria_size_of_set(self.rows.len())
             .w_full()
-            .h(px(if cleanup {
-                if width < 520. { 108. } else { 88. }
-            } else if page == Generated {
+            .h(px(if page == Generated {
                 if width < 520. { 90. } else { 68. }
             } else if matches!(page, Group(_)) {
                 65.
@@ -492,11 +705,12 @@ impl Strata {
             .gap(px(10.))
             .rounded(px(7.))
             .px(px(10.))
-            .when(selected, |d| d.bg(rgb(0x433527)))
+            .when(selected, |d| d.bg(rgb(0x292a2e)))
+            .when(cursor, |d| d.border_1().border_color(rgb(0x75767e)))
             .when(cursor && self.panel.is_none(), |d| {
                 d.aria_active_descendant()
             })
-            .when(!selected, |d| d.hover(|s| s.bg(rgba(0xffffff0c))))
+            .hover(|s| s.bg(rgb(if selected { 0x333438 } else { 0x202124 })))
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
                 s.select(i, e.modifiers().platform, e.modifiers().shift);
                 if e.click_count() >= 2 || !s.selectable() {
@@ -723,90 +937,6 @@ impl Strata {
                     .child(icon(glyph, 17., SUB)),
             );
         }
-        if cleanup {
-            let Some(advice) = self.advice(id) else {
-                return entry.aria_label(spoken);
-            };
-            let verdict = advice.verdict.name();
-            let what = n
-                .what
-                .name()
-                .or_else(|| installs(&path).then_some("Installer"))
-                .unwrap_or(n.kind.name());
-            let amount = self.alone(id).map_or_else(
-                || format!("{size} on disk"),
-                |n| format!("{} back", bytes(n)),
-            );
-            let full = place(&path);
-            let spoken = format!("{what}, {full}, {verdict}. {} {amount}", advice.why);
-            let color = match advice.verdict {
-                Verdict::Safe => GOLD,
-                Verdict::OnlyCopy => RED,
-                _ => SUB,
-            };
-            let text = col()
-                .min_w_0()
-                .flex_1()
-                .child(
-                    row()
-                        .gap(px(8.))
-                        .child(
-                            line()
-                                .text_color(rgb(color))
-                                .flex_none()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(verdict),
-                        )
-                        .child(line().flex_1().font_weight(FontWeight::MEDIUM).child(what))
-                        .child(line().flex_none().text_size(px(12.)).child(amount)),
-                )
-                .child(small().text_ellipsis_middle().child(full))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(SUB))
-                        .whitespace_normal()
-                        .text_ellipsis()
-                        .line_clamp(if advice.tool.is_none() || width < 520. {
-                            2
-                        } else {
-                            1
-                        })
-                        .child(advice.why.clone()),
-                )
-                .when_some(advice.tool, |d, command| {
-                    d.child(
-                        button(("command", i), format!("Copy command {command}"))
-                            .px_0()
-                            .h(px(21.))
-                            .justify_start()
-                            .text_color(rgb(GOLD))
-                            .text_size(px(12.))
-                            .child(icon(COPY, 13., GOLD))
-                            .child(line().child(command))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.stop_propagation();
-                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
-                            })),
-                    )
-                });
-            return entry
-                .aria_label(spoken.clone())
-                .tooltip(tip(spoken))
-                .child(text)
-                .child(
-                    button(("explain", i), Why.info().0)
-                        .px_0()
-                        .w(px(18.))
-                        .child(icon(INFO, 15., MUTED))
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            cx.stop_propagation();
-                            s.explain(id, cx);
-                            cx.notify();
-                        })),
-                );
-        }
         entry = entry.aria_label(spoken.clone()).tooltip(tip(spoken));
         let content = col()
             .flex_1()
@@ -946,10 +1076,7 @@ impl Strata {
             .text_size(px(12.));
         let picked = self.picked.ids.len();
         if picked > 0 {
-            let amount = self.picked.back.map_or_else(
-                || format!("{} on disk", bytes(self.picked.bytes)),
-                |n| format!("{} back", bytes(n)),
-            );
+            let amount = recovery(self.picked.bytes, self.picked.back);
             let summary = format!("{} selected · {amount}", count(picked as u64));
             bar = bar
                 .child(action(Clear, cx).px(px(4.)).child(icon(CROSS, 14., SUB)))
@@ -1138,8 +1265,18 @@ impl Render for Strata {
                 ),
             );
         }
-        if self.rows.is_empty() {
+        if self.item_count() == 0 {
             body = body.child(self.empty(cx).id("notice"));
+        } else if self.query.page == Cleanup {
+            body = body.child(
+                list(
+                    self.scroll.list.clone(),
+                    cx.processor(move |s, i, _, cx| s.suggestion(i, width, cx).into_any_element()),
+                )
+                .flex_1()
+                .min_h_0()
+                .mx(px(9.)),
+            );
         } else {
             let list = uniform_list(
                 "items",
@@ -1148,7 +1285,7 @@ impl Render for Strata {
                     r.map(|i| s.item(i, width, cx)).collect::<Vec<_>>()
                 }),
             )
-            .track_scroll(&self.scroll)
+            .track_scroll(&self.scroll.uniform)
             .min_h_0()
             .flex_1()
             .mx(px(9.));

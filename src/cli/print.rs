@@ -182,10 +182,8 @@ pub(super) fn back(frees: Option<u64>, size: u64) -> String {
 /// What people read above things that were judged alike. Strata leaves those with a command of
 /// their own to that command.
 pub(super) fn standing(verdict: Verdict, tool: bool) -> (Ink, &'static str) {
-    match tool {
-        true => (Plain, "Own command"),
-        false => (verdict.into(), verdict.name()),
-    }
+    let standing = crate::report::Standing::new(verdict, tool);
+    (standing.0.map_or(Plain, Into::into), standing.name())
 }
 
 /// One line for each verdict, with as many of its groups as there is room for.
@@ -205,7 +203,7 @@ fn chances(page: &mut Page, clean: &Chances) {
         }
         let (ink, name) = standing(verdict, tool);
         // Neither of these goes, so there is only what they take.
-        let stays = tool || verdict == Verdict::OnlyCopy;
+        let stays = crate::report::Standing::new(verdict, tool).stays();
         let amount = |frees, size| {
             if stays {
                 bytes(size)
@@ -266,7 +264,7 @@ fn groups(page: &mut Page, groups: &[Group]) {
     for group in groups {
         let tool = group.sort == Sort::Tools;
         let (ink, verdict) = standing(group.verdict, tool);
-        let stays = tool || group.verdict == Verdict::OnlyCopy;
+        let stays = group.standing().stays();
         let amount = match stays {
             true => bytes(group.bytes),
             false => back(group.frees, group.bytes),

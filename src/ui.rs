@@ -60,6 +60,16 @@ pub const TEXT: u32 = 0xf5f5f6;
 pub const SUB: u32 = 0xc5c6cb;
 pub const GOLD: u32 = 0xffbc64;
 pub const RED: u32 = 0xff8d82;
+impl Verdict {
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Safe => 0x81d6a4,
+            Self::Unknown => SUB,
+            Self::Check => 0xefa267,
+            Self::OnlyCopy => RED,
+        }
+    }
+}
 pub const FOLDER: &str = "M2 7V5Q2 4 4 4H9L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18ZM2 10H22";
 pub const FILE: &str = "M5 3Q5 2 6 2H14L20 8V21Q20 22 19 22H6Q5 22 5 21ZM14 2V8H20M9 13H15M9 17H14";
 pub const DRIVE: &str = "M2 14L5 5H19L22 14V19H2ZM2 14H22M17 16.5H18";
@@ -373,7 +383,11 @@ impl Strata {
                                 small()
                                     .flex_none()
                                     .w(px(88.))
-                                    .text_color(rgb(if i == 1 { GOLD } else { MUTED }))
+                                    .text_color(rgb(if i == 1 {
+                                        advice.verdict.color()
+                                    } else {
+                                        MUTED
+                                    }))
                                     .child(name),
                             )
                             .child(div().flex_1().min_w_0().whitespace_normal().child(text))
@@ -528,11 +542,7 @@ impl Strata {
                             };
                             let full = place(&path);
                             let warning = warning.map(|advice| {
-                                let color = if advice.verdict == Verdict::OnlyCopy {
-                                    RED
-                                } else {
-                                    SUB
-                                };
+                                let color = advice.verdict.color();
                                 (format!("{}. {}", advice.verdict.name(), advice.why), color)
                             });
                             let said = warning.as_ref().map_or("", |(said, _)| said);

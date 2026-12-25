@@ -1,12 +1,12 @@
 //! Looking up a path, weighing a selection and changing files all run off the window thread.
 use super::{Page, Panel, Strata};
 use crate::{
-    advice::{Advice, Judge},
+    advice::{Advice, Judge, Verdict},
     busy::Busy,
     engine::{Judged, Order},
     index::Listing,
     journal::{Journal, Outcome, Trashed},
-    report::{self, Why},
+    report::{self, Group, Why},
     text::{bytes, place},
     trash,
     weigh::{Weights, weigh},
@@ -35,16 +35,94 @@ fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result
     Ok(found)
 }
 
+#[derive(Clone, Copy)]
+pub enum PlanRow {
+    Item(usize),
+    Group(usize, bool),
+}
+
 pub struct Plan {
     /// What goes, with what there is to say about it. What speaks against that comes first.
     pub items: Vec<(u32, Advice)>,
     pub back: u64,
+    pub groups: Vec<Group>,
+    pub rows: Vec<PlanRow>,
     // A mixed selection can include things the engine never weighed.
     measured: Option<Weights>,
     judged: Arc<Judged>,
 }
 
 impl Plan {
+    // Never reorder the underlying items. A partial move needs their original weight positions.
+    fn outline(&mut self, disk: &Listing) {
+        if self.items.len() <= 7 {
+            self.rows.extend((0..self.items.len()).map(PlanRow::Item));
+            return;
+        }
+        self.groups = if let Some(weights) = &self.measured {
+            let advice: Vec<_> = self
+                .items
+                .iter()
+                .map(|(id, a)| Advice {
+                    id: *id,
+                    ..a.clone()
+                })
+                .collect();
+            report::groups(disk, &advice, weights, |_| true)
+        } else {
+            let index: HashMap<_, _> = self
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, (id, _))| (*id, i))
+                .collect();
+            let advice = &self.judged.advice;
+            let weights = self.judged.weights.as_ref().unwrap();
+            let mut groups =
+                report::groups(disk, advice, weights, |i| index.contains_key(&advice[i].id));
+            for group in &mut groups {
+                for i in &mut group.members {
+                    *i = index[&advice[*i].id];
+                }
+            }
+            groups
+        };
+        self.groups.sort_by_key(|g| Reverse(g.verdict));
+        for (i, group) in self.groups.iter().enumerate() {
+            if group.count > 1 && group.verdict != Verdict::OnlyCopy {
+                self.rows.push(PlanRow::Group(i, false));
+            } else {
+                self.rows
+                    .extend(group.members.iter().copied().map(PlanRow::Item));
+            }
+        }
+    }
+
+    pub fn disclose(&mut self, row: usize, expand: Option<bool>) {
+        let Some(PlanRow::Group(i, open)) = self.rows.get_mut(row) else {
+            return;
+        };
+        if expand == Some(*open) {
+            return;
+        }
+        *open = !*open;
+        let members = &self.groups[*i].members;
+        let start = row + 1;
+        if *open {
+            self.rows
+                .splice(start..start, members.iter().copied().map(PlanRow::Item));
+        } else {
+            self.rows.drain(start..start + members.len());
+        }
+    }
+
+    pub fn alone(&self, i: usize, s: &Strata) -> Option<u64> {
+        match &self.measured {
+            Some(weights) => weights.alone(i),
+            None => s.alone(self.items[i].0),
+        }
+    }
+
     fn send(self, disk: &Listing, copies: &crate::engine::Matches) -> (Outcome, u64) {
         let advice: Vec<_> = self.items.iter().map(|(_, advice)| advice).collect();
         let doubts = Judge::new(disk, None).doubts(&advice);
@@ -143,13 +221,6 @@ impl Strata {
         self.inspect(
             Panel::Planning,
             move || {
-                if judged
-                    .advice
-                    .iter()
-                    .any(|a| a.tool.is_some() && selected.contains(&a.id))
-                {
-                    return Err("Use the command shown for this item.".into());
-                }
                 let ids: Vec<_> = rows
                     .iter()
                     .copied()
@@ -162,6 +233,12 @@ impl Strata {
                 new.retain(|id| !advice.contains_key(id));
                 let judge = Judge::new(&disk, None);
                 advice.extend(new.iter().copied().zip(judge.each(&new)));
+                // A file picked in Browse can turn out to be part of a managed store.
+                if let Some(command) = selected.iter().find_map(|id| advice.get(id)?.tool) {
+                    return Err(format!(
+                        "An item has its own cleanup command. Use {command} instead."
+                    ));
+                }
                 let about = |id| (id, advice.remove(&id).expect("advice"));
                 let mut items: Vec<_> = ids.into_iter().map(about).collect();
                 items.sort_by_key(|(_, advice)| Reverse(advice.verdict));
@@ -174,12 +251,16 @@ impl Strata {
                         (weights.back(|_| true), Some(weights))
                     }
                 };
-                Ok(Panel::Confirm(Plan {
+                let mut plan = Plan {
                     items,
                     back,
                     measured,
                     judged,
-                }))
+                    groups: vec![],
+                    rows: vec![],
+                };
+                plan.outline(&disk);
+                Ok(Panel::Confirm(Box::new(plan)))
             },
             cx,
         );

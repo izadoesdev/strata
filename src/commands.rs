@@ -264,21 +264,30 @@ impl Strata {
         !matches!(self.query.page, Skipped | Duplicates | Changes)
     }
     pub fn available(&self, cmd: Cmd) -> bool {
-        let one = self
-            .current()
-            .filter(|&id| id != GONE && (!self.movable(id) || self.picked.ids.contains(&id)));
+        let one = self.current().filter(|&id| {
+            id != GONE
+                && (self.query.page == Cleanup
+                    || !self.movable(id)
+                    || self.picked.ids.contains(&id))
+        });
         let any = !self.picked.ids.is_empty();
         let folder = one.is_some_and(|id| self.query.page != Skipped && self.disk[id].dir());
         match cmd {
-            Open | Reveal => one.is_some(),
-            Why => one.is_some() || matches!(self.query.page, Folder(_)),
+            Open => one.is_some() || self.focused_group().is_some(),
+            Reveal => one.is_some(),
+            Why => {
+                one.is_some()
+                    || self.focused_group().is_some()
+                    || matches!(self.query.page, Folder(_))
+            }
             CopyCommand => self.command_text().is_some(),
             Since(_) => self.query.page == Changes,
             Safe => {
                 self.query.page == Cleanup
-                    && self.rows.first().is_some_and(|&id| {
-                        self.advice(id)
-                            .is_some_and(|a| a.verdict == crate::advice::Verdict::Safe)
+                    && self.rows.iter().any(|&id| {
+                        self.advice(id).is_some_and(|a| {
+                            a.verdict == crate::advice::Verdict::Safe && self.movable(id)
+                        })
                     })
             }
             Copy => any || one.is_some(),
@@ -463,7 +472,7 @@ impl Strata {
             }
             if matches!(cmd, Next | Prev) {
                 let count = match &self.panel {
-                    Some(Panel::Confirm(plan)) => plan.items.len(),
+                    Some(Panel::Confirm(plan)) => plan.rows.len(),
                     Some(Panel::Empty(items)) => items.len(),
                     Some(Panel::Failed(outcome)) => outcome.failed.len(),
                     _ => 0,
@@ -474,6 +483,13 @@ impl Strata {
                         .scroll_to_item(self.menu_index, ScrollStrategy::Top);
                     return;
                 }
+            }
+            if let Some(Panel::Confirm(plan)) = &mut self.panel
+                && matches!(cmd, Toggle | Left | Right)
+            {
+                let expand = (cmd != Toggle).then_some(cmd == Right);
+                plan.disclose(self.menu_index, expand);
+                return;
             }
             if matches!(self.panel, Some(Panel::Confirm(..) | Panel::Empty(_))) {
                 if cmd == Accept {
@@ -565,6 +581,7 @@ impl Strata {
             ),
             Go(page) => self.go(page, cx),
             Review => self.go(Generated, cx),
+            Left if self.fold() => {}
             Back | Left => self.back(cx),
             Cancel if !self.picked.ids.is_empty() => self.picked = Default::default(),
             Cancel if self.receipt.is_some() => self.receipt = None,
@@ -576,6 +593,11 @@ impl Strata {
             Since(days) => {
                 self.query.period = days;
                 self.refilter(cx);
+            }
+            Why if self.focused_group().is_some() => {
+                let group = self.focused_group().unwrap();
+                let i = self.cleanup.groups[group].members[0];
+                self.explain(self.judged.advice[i].id, cx);
             }
             Why => match (self.current(), self.query.page) {
                 (Some(id), Skipped) => {
@@ -597,14 +619,23 @@ impl Strata {
             EmptyTrash => self.check_trash(cx),
             Keep => self.select_all(self.newest),
             Clear => self.picked = Default::default(),
-            Next | Prev | ExtendUp | ExtendDown if !self.rows.is_empty() => {
+            Next | Prev | ExtendUp | ExtendDown if self.item_count() > 0 => {
                 let down = matches!(cmd, Next | ExtendDown);
                 let i = self
                     .picked
                     .cursor
-                    .map_or(0, |i| step(i, down, self.rows.len()));
+                    .map_or(0, |i| step(i, down, self.item_count()));
+                if self.query.page == Cleanup {
+                    if matches!(cmd, ExtendUp | ExtendDown) {
+                        self.select(i, false, true);
+                    } else {
+                        self.picked.cursor = Some(i);
+                    }
+                    self.scroll.list.scroll_to_reveal_item(i);
+                    return;
+                }
                 self.select(i, false, matches!(cmd, ExtendUp | ExtendDown));
-                self.scroll.scroll_to_item(
+                self.scroll.uniform.scroll_to_item(
                     i,
                     if down {
                         ScrollStrategy::Bottom
@@ -616,6 +647,24 @@ impl Strata {
             Toggle => {
                 if let Some(i) = self.picked.cursor {
                     self.select(i, true, false);
+                }
+            }
+            Open | Accept | Right if self.query.page == Cleanup && self.item_count() > 0 => {
+                let i = self.picked.cursor.unwrap_or(0);
+                let line = self.cleanup.visible[i];
+                if let Some(id) = line.id {
+                    if self.disk[id].dir() {
+                        self.go(Folder(id), cx);
+                    } else {
+                        cx.reveal_path(&self.path(id));
+                    }
+                } else {
+                    let open = self.expanded(&self.cleanup.groups[line.group]);
+                    if open && cmd == Right {
+                        self.run(Next, w, cx);
+                    } else {
+                        self.disclose(i, !open);
+                    }
                 }
             }
             Open | Accept | Right | Reveal | Focus => {

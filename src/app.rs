@@ -1,4 +1,5 @@
 //! Window state. Only the visible rows are drawn. A pending query leaves the old rows usable.
+mod cleanup;
 mod review;
 use crate::{
     advice::{Advice, Verdict},
@@ -10,12 +11,12 @@ use crate::{
     journal::{Outcome, Trashed},
     kind::Kind,
     mac,
-    report::Why,
+    report::{self, Why},
     scan,
     text::{days_ago, place},
 };
 use gpui::{prelude::*, *};
-pub use review::{Plan, Receipt};
+pub use review::{Plan, PlanRow, Receipt};
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -60,6 +61,7 @@ pub struct Query {
     pub sort: Sort,
     pub reverse: bool,
     pub projects: Arc<Vec<u32>>,
+    pub expanded: Vec<(Verdict, report::Sort)>,
 }
 
 impl Query {
@@ -243,11 +245,25 @@ pub enum Panel {
     Planning,
     Details(Box<Why>),
     Looking(PathBuf),
-    Confirm(Plan),
+    Confirm(Box<Plan>),
     Empty(Vec<Trashed>),
     Moving(&'static str),
     Error(String),
     Failed(Outcome),
+}
+
+#[derive(Clone)]
+pub struct Scroll {
+    pub uniform: UniformListScrollHandle,
+    pub list: ListState,
+}
+impl Default for Scroll {
+    fn default() -> Self {
+        Self {
+            uniform: Default::default(),
+            list: ListState::new(0, ListAlignment::Top, px(0.)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -263,9 +279,10 @@ pub struct Strata {
     pub waiting: bool,
     pub failure: Option<String>,
     pub query: Query,
-    pub history: Vec<(Query, UniformListScrollHandle)>,
+    pub history: Vec<(Query, Scroll)>,
     pub rows: Arc<Vec<u32>>,
-    pub scroll: UniformListScrollHandle,
+    pub scroll: Scroll,
+    pub cleanup: cleanup::Cleanup,
     pub picked: Selection,
     pub panel: Option<Panel>,
     pub menu_index: usize,
@@ -281,6 +298,7 @@ pub struct Strata {
     by_id: HashMap<u32, usize>,
     manual: HashSet<u32>,
     judged_at: Option<Instant>,
+    judge_when_ready: bool,
     pub changes: Vec<Difference>,
     pub compared: Option<u32>,
     pub receipt: Option<Receipt>,
@@ -361,6 +379,7 @@ impl Strata {
                     self.threshold = 0;
                     self.review = None;
                     self.judged_at = None;
+                    self.judge_when_ready = false;
                     self.by_id.clear();
                     self.manual.clear();
                     self.panel = None;
@@ -416,7 +435,7 @@ impl Strata {
                         self.cancel_plan();
                     }
                     self.set_judged(judged);
-                    rebuild |= self.query.page == Page::Cleanup;
+                    rebuild |= matches!(self.query.page, Page::Cleanup | Page::Overview);
                 }
                 Event::Status(status) => {
                     if status.scan.is_some() {
@@ -429,6 +448,9 @@ impl Strata {
                         && self.status.scan.is_none()
                         && self.status.search.is_none();
                     self.status = status;
+                    if self.judge_when_ready && !self.status.judging && !self.status.partial {
+                        self.check_age(self.query.page);
+                    }
                     if started {
                         cx.spawn(async |this, cx| {
                             loop {
@@ -573,11 +595,29 @@ impl Strata {
                 } else {
                     None
                 };
-                (disk, moved, error, rows, changes, compared, sum, newest)
+                let mut groups = vec![];
+                if matches!(q.page, Page::Cleanup | Page::Overview) {
+                    let shown = (q.page == Page::Cleanup && q.filtered())
+                        .then(|| rows.iter().copied().collect::<HashSet<_>>());
+                    groups = report::groups(
+                        &disk,
+                        &judged.advice,
+                        judged.weights.as_ref().unwrap_or(&Default::default()),
+                        |i| {
+                            let id = judged.advice[i].id;
+                            id != GONE && shown.as_ref().is_none_or(|set| set.contains(&id))
+                        },
+                    );
+                    // Keep sections in the same order as their weights arrive.
+                    groups.sort_by_key(|g| (g.verdict, Reverse(g.bytes)));
+                }
+                (
+                    disk, moved, error, rows, changes, compared, sum, newest, groups,
+                )
             })
             .await;
             this.update(cx, |s, cx| {
-                let (disk, moved, error, rows, changes, compared, sum, newest) = result;
+                let (disk, moved, error, rows, changes, compared, sum, newest, groups) = result;
                 if let Some(now) = moved {
                     let before = s.disk.index.clone();
                     s.disk = disk;
@@ -610,6 +650,27 @@ impl Strata {
                     }
                     s.picked = next;
                 }
+                s.cleanup.groups = groups;
+                if s.query.page == Page::Cleanup {
+                    s.outline();
+                    if *s.rows != rows {
+                        s.picked.cursor = cursor.and_then(|id| {
+                            s.cleanup
+                                .visible
+                                .iter()
+                                .position(|line| line.id == Some(id))
+                        });
+                        s.picked.anchor = s.picked.cursor;
+                    }
+                    let list = &s.scroll.list;
+                    if list.item_count() != s.item_count() {
+                        let top = list.logical_scroll_top();
+                        list.reset(s.item_count());
+                        list.scroll_to(top);
+                    } else {
+                        list.remeasure();
+                    }
+                }
                 s.rows = Arc::new(rows);
                 s.changes = changes;
                 s.compared = compared;
@@ -624,12 +685,13 @@ impl Strata {
         cx.notify();
     }
 
-    fn reset(&mut self, q: Query, scroll: UniformListScrollHandle) {
+    fn reset(&mut self, q: Query, scroll: Scroll) {
         self.field = TextField::default();
         self.field.insert(&q.text);
         self.query = q;
         self.picked = Default::default();
         self.rows = Arc::default();
+        self.cleanup = Default::default();
         self.changes.clear();
         self.compared = None;
         self.sum = 0;
@@ -665,11 +727,29 @@ impl Strata {
         }
     }
 
-    fn check_age(&self, page: Page) {
-        if page == Page::Cleanup
-            && self.picked.ids.is_empty()
-            && !self.status.judging
-            && self
+    fn check_age(&mut self, page: Page) {
+        self.judge_when_ready =
+            page == Page::Cleanup && (self.status.judging || self.status.partial);
+        if page != Page::Cleanup || self.judge_when_ready {
+            return;
+        }
+        // An automatic check can be fresh and still stop before Check first.
+        let missing = self
+            .judged
+            .advice
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, a)| a.id != GONE && a.verdict <= Verdict::Check)
+            .is_some_and(|(i, _)| {
+                self.judged
+                    .weights
+                    .as_ref()
+                    .and_then(|w| w.alone(i))
+                    .is_none()
+            });
+        if missing
+            || self
                 .judged_at
                 .is_none_or(|at| at.elapsed() > Duration::from_secs(60))
         {
@@ -679,6 +759,19 @@ impl Strata {
 
     // Weights refer to positions in the original judgement, even after a refresh removes rows.
     fn set_judged(&mut self, judged: Arc<Judged>) {
+        if !self
+            .judged
+            .advice
+            .iter()
+            .map(|a| (a.id, a.verdict, a.tool))
+            .eq(judged.advice.iter().map(|a| (a.id, a.verdict, a.tool)))
+        {
+            self.cleanup = Default::default();
+            if self.query.page == Page::Cleanup {
+                self.picked.cursor = None;
+                self.picked.anchor = None;
+            }
+        }
         self.by_id = judged
             .advice
             .iter()
@@ -698,9 +791,14 @@ impl Strata {
         }
         let safe = |i: usize| {
             let advice = &judged.advice[i];
-            advice.verdict == Verdict::Safe && advice.id != GONE
+            advice.verdict == Verdict::Safe
+                && advice.id != GONE
+                && !self.manual.contains(&advice.id)
         };
-        self.review = judged.weights.as_ref().map(|weights| weights.back(safe));
+        self.review = judged
+            .weights
+            .as_ref()
+            .and_then(|weights| weights.together((0..judged.advice.len()).filter(|&i| safe(i))));
         self.judged = judged;
         self.update_total();
     }
@@ -728,11 +826,19 @@ impl Strata {
     }
 
     pub fn current(&self) -> Option<u32> {
-        self.picked.cursor.and_then(|i| self.rows.get(i).copied())
+        let i = self.picked.cursor?;
+        if self.query.page == Page::Cleanup {
+            self.cleanup.visible.get(i)?.id
+        } else {
+            self.rows.get(i).copied()
+        }
     }
 
     pub fn select(&mut self, i: usize, toggle: bool, range: bool) {
         self.editing = false;
+        if self.query.page == Page::Cleanup {
+            return self.choose(i, toggle, range);
+        }
         if !self.selectable() {
             self.picked.cursor = Some(i);
             return;
@@ -770,6 +876,17 @@ impl Strata {
                 self.picked.set(&self.disk, id, true);
                 self.picked.cursor.get_or_insert(i);
             }
+        }
+        if self.query.page == Page::Cleanup {
+            self.picked.cursor = self.cleanup.visible.iter().position(|line| {
+                line.id.map_or_else(
+                    || {
+                        self.group_choice(&self.cleanup.groups[line.group])
+                            .is_some_and(|on| on == Toggled::True)
+                    },
+                    |id| self.picked.ids.contains(&id),
+                )
+            });
         }
         self.picked.anchor = self.picked.cursor;
         self.update_total();
