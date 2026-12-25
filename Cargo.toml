@@ -9,7 +9,7 @@ publish = false
 anstream = "1"
 clap = { version = "4.6", features = ["derive", "wrap_help"] }
 clap_complete = "4.6"
-crossterm = { version = "0.29", default-features = false, features = ["events"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste"] }
 gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
 jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }

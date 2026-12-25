@@ -3,6 +3,7 @@ mod act;
 mod pick;
 mod print;
 mod report;
+mod terminal;
 mod why;
 
 use crate::{
@@ -35,9 +36,50 @@ const PATIENCE: Duration = Duration::from_secs(1);
 /// What the overview compares with, in days.
 const BEFORE: u32 = 7;
 
+const HELP: &str = "\
+\x1b[1;36mstrata\x1b[0m   See what takes space on your Mac
+         strata [PATH]   or   strata COMMAND [OPTIONS]
+
+\x1b[1mExplore\x1b[0m
+  overview      Disk, largest items and what could go
+  ls            List a folder by size
+  find          Search by name, kind, size or age
+  why           What needs a file and how to get it back
+  changes       See what grew or shrank
+  projects      Compare Git checkouts and build sizes
+  duplicates    Find files with identical contents
+  kinds         Break down space by file type
+  open          Open the Mac app
+
+\x1b[1mMake space\x1b[0m
+  clean         Choose what goes to the Trash
+  trash         Move specific paths to the Trash
+  undo          Put back the last move
+  empty         Delete what Strata moved for good
+
+\x1b[1;36mstrata find --min 1GB\x1b[0m     strata why ./node_modules
+\x1b[1;36mstrata clean 20GB ~/Dev\x1b[0m   strata help clean
+--json  Machine output    --fresh  Read everything again
+-h  Help                  -V  Version";
+
+const CLEAN_HELP: &str = "\
+A size starts you with enough safe items, if available.
+Space comes back after you empty the Trash. Shared files
+count once, when the last copy goes.
+
+Move with arrows or j/k. Space picks, a toggles safe items,
+/ filters, Enter reviews and Esc goes back. Only copies stay.
+
+A pipe or --json shows a plan. With --yes, even in a pipe,
+Strata moves the safe selection. Use strata undo to put it
+back. The display limit never limits what moves.
+
+  strata clean 20GB ~/Dev
+  strata clean --idle 30d --json";
+
 /// See what takes the space on your Mac, and what could go.
 #[derive(Parser)]
-#[command(name = "strata", version, max_term_width = 100)]
+#[command(name = "strata", version, max_term_width = 100, override_help = HELP)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -88,12 +130,13 @@ enum Command {
         #[arg(default_value = ".", value_hint = ValueHint::AnyPath)]
         path: PathBuf,
     },
-    /// Everything that could go, to choose from
+    /// Choose what goes to the Trash
+    #[command(after_help = CLEAN_HELP)]
     Clean {
         /// How much space you need, such as 20GB, or where to look [default: the whole disk]
         #[arg(value_name = "SIZE|PATH", value_hint = ValueHint::DirPath)]
         wanted: Vec<PathBuf>,
-        /// Move everything safe to the Trash without asking
+        /// Move the safe selection to the Trash without asking
         #[arg(short, long)]
         yes: bool,
         #[command(flatten)]
@@ -159,7 +202,7 @@ enum Command {
 
 #[derive(Args, Default)]
 struct Filter {
-    /// Show this many
+    /// Limit the display only
     #[arg(short = 'n', long, value_name = "COUNT", default_value_t = 20)]
     limit: usize,
     /// Only what takes at least this much, such as 500MB
@@ -301,7 +344,7 @@ fn answer(command: Command, how: &How) -> io::Result<bool> {
         Command::Duplicates { paths, filter } => duplicates(&paths, &filter, how),
         Command::Kinds { paths } => {
             let listing = look(&paths, how, None)?;
-            show(how, &report::kinds(&listing), print::kinds)
+            show(how, report::kinds(&listing).as_slice(), print::kinds)
         }
         Command::Completions { shell } => {
             clap_complete::generate(shell, &mut Cli::command(), "strata", &mut io::stdout());
@@ -325,6 +368,9 @@ fn look(paths: &[PathBuf], how: &How, shortest: Option<u64>) -> io::Result<Listi
         let (path, reason) = &index.errors[0];
         return Err(io::Error::other(format!("{}: {reason}", path.display())));
     }
+    if !how.json && !index.errors.is_empty() {
+        print::skipped(index.errors.len());
+    }
     Ok(Listing::new(Arc::new(index)))
 }
 
@@ -334,7 +380,10 @@ fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
     let advice = judge.all();
     let until = Instant::now() + PATIENCE;
     let late = || Instant::now() > until;
-    let weights = judge.weigh(safe(&advice), &AtomicU64::default(), &late);
+    let seen = AtomicU64::default();
+    let weights = print::waiting("Weighing", &seen, || {
+        judge.weigh(safe(&advice), &seen, &late)
+    });
     let frees = weights.map(|weights| weights.back(|_| true));
     let before = history::before(days_ago(BEFORE), &listing);
     let trashed = Journal::open().map(|journal| journal.all());
@@ -415,7 +464,7 @@ fn duplicates(paths: &[PathBuf], filter: &Filter, how: &How) -> io::Result<()> {
     show(how, &answer, print::duplicates)
 }
 
-fn show<T: Serialize>(
+fn show<T: Serialize + ?Sized>(
     how: &How,
     answer: &T,
     print: impl FnOnce(&T, &mut dyn Write) -> io::Result<()>,

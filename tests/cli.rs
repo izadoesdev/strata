@@ -235,3 +235,40 @@ fn overview_is_what_a_place_alone_means() {
     let place = Path::new(short["scan"]["places"][0].as_str().unwrap());
     assert_eq!(place, home.0.join("work"));
 }
+
+#[test]
+fn pipes_keep_complete_paths_and_never_send_terminal_controls() {
+    let home = Home::new("pipes");
+    let name = format!("work/{}/recording.mov", "開発".repeat(32));
+    let file = home.write(&name, SIZE);
+    home.write("work/untrusted\x1b[2J\nname.zip", SIZE);
+    for args in [
+        &["find", "work/"][..],
+        &["why", &name],
+        &["overview", "work"],
+    ] {
+        let output = home.run(args);
+        assert!(output.status.success(), "{args:?}");
+        let result = text(&output.stdout);
+        assert!(!result.contains('\x1b'));
+        assert!(result.contains(file.to_str().unwrap()), "{result}");
+    }
+    let output = home.run(&["ls", "work"]);
+    let result = text(&output.stdout);
+    assert!(!result.contains('\x1b') && !result.contains("\nname.zip"));
+    assert!(result.contains("untrusted") && result.contains("name.zip"));
+    assert!(home.run(&["--help"]).stdout.iter().all(|&byte| byte != 27));
+}
+
+#[test]
+fn piped_clean_is_a_plan_even_with_a_size() {
+    let home = Home::new("plan");
+    home.write("work/app/Cargo.toml", 1);
+    let built = home.write("work/app/target/app", SIZE);
+    home.rest("work", 90);
+    let output = home.run(&["clean", "1MB", "work"]);
+    let plan = text(&output.stdout);
+    assert!(output.status.success() && built.exists());
+    assert!(plan.contains(&home.path("work/app/target")));
+    assert!(!plan.contains('\x1b') && output.stderr.is_empty());
+}
