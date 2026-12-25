@@ -1,9 +1,9 @@
 use crate::{
     advice::{Advice, Verdict},
-    app::{Page, Panel, Strata},
+    app::{Page, Panel, Plan, PlanRow, Strata},
     commands::{Cmd, Cmd::*},
     kind::Kind,
-    report::Why,
+    report::{Standing, Why},
     text::{age, bytes, place, usage_note},
 };
 use gpui::{prelude::*, *};
@@ -60,6 +60,23 @@ pub const TEXT: u32 = 0xf5f5f6;
 pub const SUB: u32 = 0xc5c6cb;
 pub const GOLD: u32 = 0xffbc64;
 pub const RED: u32 = 0xff8d82;
+impl Standing {
+    pub fn color(self) -> u32 {
+        self.0.map_or(SUB, Verdict::color)
+    }
+
+    pub fn amount(self, size: u64, back: Option<u64>) -> String {
+        recovery(size, back.filter(|_| !self.stays()))
+    }
+}
+
+pub fn recovery(size: u64, back: Option<u64>) -> String {
+    match back {
+        Some(n) => format!("{} back", bytes(n)),
+        None => format!("{} on disk", bytes(size)),
+    }
+}
+
 impl Verdict {
     pub fn color(self) -> u32 {
         match self {
@@ -374,12 +391,22 @@ impl Strata {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let (item, advice) = (&found.item, &found.advice);
-        let back = |n| format!("{} after you empty the Trash", bytes(n));
+        let standing = advice.standing();
+        let space = if standing.stays() {
+            ("On disk", Some(bytes(item.bytes)))
+        } else {
+            (
+                "Comes back",
+                found
+                    .frees
+                    .map(|n| format!("{} after you empty the Trash", bytes(n))),
+            )
+        };
         // In the same order as `strata why`.
         let facts = [
             ("Location", Some(place(&item.path))),
-            (advice.verdict.name(), Some(advice.why.clone())),
-            ("Comes back", found.frees.map(back)),
+            (standing.name(), Some(advice.why.clone())),
+            space,
             ("Clean with", advice.tool.map(Into::into)),
             ("Get it back", advice.back.clone()),
             ("In use by", found.used_by.clone()),
@@ -425,11 +452,7 @@ impl Strata {
                                 small()
                                     .flex_none()
                                     .w(px(88.))
-                                    .text_color(rgb(if i == 1 {
-                                        advice.verdict.color()
-                                    } else {
-                                        MUTED
-                                    }))
+                                    .text_color(rgb(if i == 1 { standing.color() } else { MUTED }))
                                     .child(name),
                             )
                             .child(
@@ -460,6 +483,118 @@ impl Strata {
                             .px(px(14.))
                             .child("Done"),
                     ),
+            )
+    }
+
+    fn planned(
+        &self,
+        plan: &Plan,
+        row_index: usize,
+        height: f32,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let (name, detail, amount, standing, open) = match plan.rows[row_index] {
+            PlanRow::Group(i, open) => {
+                let group = &plan.groups[i];
+                (
+                    format!("{} · {}", group.name, group.count),
+                    group.why.clone(),
+                    recovery(group.bytes, group.frees),
+                    group.standing(),
+                    Some(open),
+                )
+            }
+            PlanRow::Item(i) => {
+                let (id, a) = &plan.items[i];
+                (
+                    self.cleanup_name(*id),
+                    place(&self.disk.path(*id)),
+                    recovery(self.disk[*id].bytes, plan.alone(i, self)),
+                    a.standing(),
+                    None,
+                )
+            }
+        };
+        let warning = match plan.rows[row_index] {
+            PlanRow::Item(i) if plan.items[i].1.verdict >= Verdict::Check => {
+                Some(&plan.items[i].1.why)
+            }
+            _ => None,
+        };
+        let label = format!(
+            "{name}, {detail}, {amount}. {}. {}",
+            standing.name(),
+            warning.map_or("", |s| s.as_str())
+        );
+        let focus = self.menu_index == row_index && !plan.groups.is_empty();
+        row()
+            .id(("path", row_index))
+            .w_full()
+            .role(Role::ListItem)
+            .aria_label(label.clone())
+            .tooltip(tip(label))
+            .h(px(height))
+            .gap(px(6.))
+            .px(px(5.))
+            .rounded(px(5.))
+            .when(focus, |d| d.bg(rgb(SEAM)))
+            .when_some(open, |d, open| {
+                d.role(Role::Button)
+                    .aria_expanded(open)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(0x39393d)))
+                    .child(icon(if open { DOWN } else { RIGHT }, 14., SUB))
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        if let Some(Panel::Confirm(plan)) = &mut s.panel {
+                            s.menu_index = row_index;
+                            plan.disclose(row_index, None);
+                            cx.notify();
+                        }
+                    }))
+            })
+            .child(
+                col()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                line()
+                                    .flex_1()
+                                    .text_ellipsis_middle()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(name),
+                            )
+                            .child(small().flex_none().text_color(rgb(TEXT)).child(amount)),
+                    )
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .when(open.is_some(), |d| {
+                                d.child(
+                                    small()
+                                        .flex_none()
+                                        .text_color(rgb(standing.color()))
+                                        .child(standing.name()),
+                                )
+                            })
+                            .child(
+                                small()
+                                    .when(open.is_none(), |d| d.text_ellipsis_middle())
+                                    .when(open.is_some() && height > 48., |d| {
+                                        d.whitespace_normal().line_clamp(2)
+                                    })
+                                    .child(detail),
+                            ),
+                    )
+                    .when_some(warning, |d, why| {
+                        d.child(
+                            small()
+                                .text_color(rgb(standing.color()))
+                                .child(format!("{}. {why}", standing.name())),
+                        )
+                    }),
             )
     }
 
@@ -509,7 +644,11 @@ impl Strata {
                         detail += &format!(" {lost} of them have something that is nowhere else.")
                     }
                 }
-                (format!("Move {what} to the Trash?"), detail, n)
+                (
+                    format!("Move {what} to the Trash?"),
+                    detail,
+                    plan.rows.len(),
+                )
             }
             Panel::Empty(items) => (
                 "Delete for good?".into(),
@@ -536,7 +675,9 @@ impl Strata {
         // What speaks against moving something needs another line.
         let warned = |(_, a): &(u32, Advice)| a.verdict >= Verdict::Check;
         let warned = matches!(state, Panel::Confirm(plan) if plan.items.iter().any(warned));
-        let height = if warned { 66. } else { 48. };
+        let compact_groups = size.width < px(520.)
+            && matches!(state, Panel::Confirm(plan) if !plan.groups.is_empty());
+        let height = if warned || compact_groups { 66. } else { 48. };
         let accept = if matches!(state, Panel::Empty(_)) {
             "Delete for good"
         } else {
@@ -569,32 +710,20 @@ impl Strata {
                 uniform_list(
                     "plan",
                     n,
-                    cx.processor(move |s, r: std::ops::Range<usize>, _, _| {
+                    cx.processor(move |s, r: std::ops::Range<usize>, _, cx| {
                         r.map(|i| {
-                            let mut warning = None;
                             let (path, note) = match &s.panel {
                                 Some(Panel::Empty(items)) => {
                                     (items[i].from.clone(), bytes(items[i].frees))
                                 }
                                 Some(Panel::Confirm(plan)) => {
-                                    let (id, advice) = &plan.items[i];
-                                    warning = (advice.verdict >= Verdict::Check).then_some(advice);
-                                    let amount = s.alone(*id).map_or_else(
-                                        || format!("{} on disk", bytes(s.disk[*id].bytes)),
-                                        |n| format!("{} back", bytes(n)),
-                                    );
-                                    (s.disk.path(*id), amount)
+                                    return s.planned(plan, i, height, cx);
                                 }
                                 Some(Panel::Failed(m)) => m.failed[i].clone(),
                                 _ => unreachable!(),
                             };
                             let full = place(&path);
-                            let warning = warning.map(|advice| {
-                                let color = advice.verdict.color();
-                                (format!("{}. {}", advice.verdict.name(), advice.why), color)
-                            });
-                            let said = warning.as_ref().map_or("", |(said, _)| said);
-                            let spoken = format!("{full}, {note}. {said}");
+                            let spoken = format!("{full}, {note}");
                             let (name, note) = if confirm {
                                 let name = path.file_name().unwrap_or_default();
                                 let folder = place(path.parent().unwrap_or(&path));
@@ -612,9 +741,6 @@ impl Strata {
                                 .tooltip(tip(spoken))
                                 .child(line().text_ellipsis_middle().child(name))
                                 .child(small().text_ellipsis_middle().child(note))
-                                .when_some(warning, |d, (said, color)| {
-                                    d.child(small().text_color(rgb(color)).child(said))
-                                })
                         })
                         .collect::<Vec<_>>()
                     }),

@@ -15,7 +15,72 @@ pub struct Cleanup {
     pub visible: Vec<Suggestion>,
 }
 
+impl Query {
+    pub(super) fn groups(&self, disk: &Listing, judged: &Judged, rows: &[u32]) -> Vec<Group> {
+        let mut groups = vec![];
+        if matches!(self.page, Page::Cleanup | Page::Overview) {
+            let shown = (self.page == Page::Cleanup && self.filtered())
+                .then(|| rows.iter().copied().collect::<HashSet<_>>());
+            groups = report::groups(
+                disk,
+                &judged.advice,
+                judged.weights.as_ref().unwrap_or(&Default::default()),
+                |i| {
+                    let id = judged.advice[i].id;
+                    id != GONE && shown.as_ref().is_none_or(|set| set.contains(&id))
+                },
+            );
+            // Keep sections in the same order as their weights arrive.
+            groups.sort_by_key(|g| (g.verdict, g.sort == Sort::Tools, Reverse(g.bytes)));
+        }
+        groups
+    }
+}
+
 impl Strata {
+    pub(super) fn set_groups(&mut self, groups: Vec<Group>, changed: bool, cursor: Option<u32>) {
+        self.cleanup.groups = groups;
+        if self.query.page == Page::Cleanup {
+            self.outline();
+            if changed {
+                self.picked.cursor = cursor.and_then(|id| {
+                    self.cleanup
+                        .visible
+                        .iter()
+                        .position(|line| line.id == Some(id))
+                });
+                self.picked.anchor = self.picked.cursor;
+            }
+            let list = &self.scroll.list;
+            if list.item_count() != self.item_count() {
+                let top = list.logical_scroll_top();
+                list.reset(self.item_count());
+                list.scroll_to(top);
+            } else {
+                list.remeasure();
+            }
+
+            if std::mem::take(&mut self.review_safe) {
+                self.select_all(None);
+            }
+            if let Some((verdict, sort)) = self.show_group.take()
+                && let Some(i) = self.cleanup.visible.iter().position(|r| {
+                    let g = &self.cleanup.groups[r.group];
+                    g.verdict == verdict && g.sort == sort
+                })
+            {
+                self.picked.cursor = Some(i);
+                if self.cleanup.visible[i].id.is_none() {
+                    self.disclose(i, true);
+                }
+                self.scroll.list.scroll_to(ListOffset {
+                    item_ix: i,
+                    offset_in_item: px(0.),
+                });
+            }
+        }
+    }
+
     pub fn item_count(&self) -> usize {
         if self.query.page == Page::Cleanup {
             self.cleanup.visible.len()

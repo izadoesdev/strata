@@ -1,4 +1,5 @@
 //! A single list, with controls that stay in place when a scan starts or ends.
+mod map;
 use crate::{
     advice::{Verdict, installs},
     app::{
@@ -8,19 +9,12 @@ use crate::{
     commands::{Cmd::*, *},
     field::{Erase, MoveCaret},
     index::{DATA, Type},
-    kind::KINDS,
     text::{age, bytes, count, place, when},
     ui::*,
 };
 use gpui::{prelude::*, *};
-use std::{cmp::Reverse, path::Path, sync::atomic::Ordering::Relaxed};
-
-fn recovery(size: u64, back: Option<u64>) -> String {
-    back.map_or_else(
-        || format!("{} on disk", bytes(size)),
-        |n| format!("{} back", bytes(n)),
-    )
-}
+pub(crate) use map::Map;
+use std::{path::Path, sync::atomic::Ordering::Relaxed};
 
 fn drag() -> Div {
     row()
@@ -56,7 +50,60 @@ fn title(disk: &crate::index::Listing, id: u32) -> String {
     }
 }
 
+fn familiar(disk: &crate::index::Listing, id: u32) -> String {
+    let node = &disk[id];
+    if node.what.checkout() || node.kind == crate::kind::Kind::Apps {
+        return title(disk, id);
+    }
+    node.what
+        .name()
+        .map_or_else(|| title(disk, id), str::to_owned)
+}
+
+fn glyph(kind: crate::kind::Kind, folder: bool) -> &'static str {
+    use crate::kind::Kind::*;
+    match kind {
+        Builds => BUILD,
+        Packages | Git => CODE,
+        Trash => BIN,
+        Disks => DRIVE,
+        Media => "M3 4H21V20H3ZM3 16L9 10L14 15L17 12L21 16M15 8H16",
+        Models => "M12 2L22 7V17L12 22L2 17V7ZM2 7L12 12L22 7M12 12V22",
+        Caches | Databases => {
+            "M3 6A9 4 0 0 1 21 6A9 4 0 0 1 3 6M3 6V18A9 4 0 0 0 21 18V6M3 12A9 4 0 0 0 21 12"
+        }
+        Apps => "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z",
+        _ if folder => FOLDER,
+        _ => FILE,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Offer {
+    pub safe: bool,
+    pub amount: u64,
+}
+
+impl Offer {
+    fn caption(self) -> String {
+        let what = if self.safe { "safe" } else { "could go" };
+        format!("{} {what}", bytes(self.amount))
+    }
+}
+
 impl Strata {
+    pub(crate) fn offer(&self) -> Option<Offer> {
+        if self.status.partial || self.could == 0 {
+            return None;
+        }
+        let safe = self.review?;
+        let lead = safe >= self.could.div_ceil(2);
+        Some(Offer {
+            safe: lead,
+            amount: if lead { safe } else { self.could },
+        })
+    }
+
     fn source(&self) -> String {
         match self.paths.as_slice() {
             [p] if p.to_str() != Some("/") => place(p),
@@ -78,34 +125,43 @@ impl Strata {
             let label = if p == Repos { "Projects" } else { p.title() };
             let on = active == p;
             let color = if on { GOLD } else { SUB };
-            let total = match p {
-                Cleanup => self.review.unwrap_or_default(),
-                Duplicates => self.copies.extra,
-                _ => 0,
-            };
+            let offer = self.offer().filter(|_| p == Cleanup);
             let review = matches!(p, Cleanup | Duplicates);
             let mut text = col().flex_1().gap(px(2.)).child(line().child(label));
             let mut spoken = label.to_owned();
             if review && !self.disk.is_empty() {
-                let amount = if total > 0 {
-                    format!(
-                        "{} {}",
-                        bytes(total),
-                        if p == Cleanup { "safe" } else { "in copies" }
-                    )
+                let amount = if let Some(offer) = offer {
+                    offer.caption()
+                } else if p == Duplicates && self.copies.extra > 0 {
+                    format!("{} in copies", bytes(self.copies.extra))
                 } else if self.status.partial {
                     "Scanning…".into()
                 } else if p == Duplicates && self.status.search.is_some()
                     || p == Cleanup && self.status.judging
                 {
                     "Checking…".into()
+                } else if p == Cleanup
+                    && self
+                        .judged
+                        .advice
+                        .iter()
+                        .any(|a| a.id != crate::index::GONE)
+                {
+                    "Review items".into()
                 } else if p == Duplicates && self.copies.min == 0 {
                     "Not checked".into()
                 } else {
                     "None found".into()
                 };
                 spoken.push_str(&format!(", {amount}"));
-                text = text.child(small().text_size(px(11.5)).child(amount));
+                text = text.child(
+                    small()
+                        .text_size(px(11.5))
+                        .when(offer.is_some_and(|o| o.safe), |d| {
+                            d.text_color(rgb(Verdict::Safe.color()))
+                        })
+                        .child(amount),
+                );
             }
             action(Go(p), cx)
                 .role(Role::Tab)
@@ -223,112 +279,6 @@ impl Strata {
             .child(action(Palette, cx).child(icon(MORE, 19., SUB)))
     }
 
-    fn chart(&self, width: f32, rail: bool, short: bool, cx: &Context<Self>) -> Div {
-        let disk = &self.disk;
-        let total = disk.total();
-        let mut kinds = KINDS;
-        kinds.sort_by_key(|&k| Reverse(disk.totals[k as usize]));
-        let all = kinds.map(|k| Go(Category(k)));
-        let mut chart = row()
-            .w_full()
-            .h(px(if short { 20. } else { 30. }))
-            .overflow_hidden();
-        let mut legend = row().w_full().gap(px(10.));
-        let mut room = width - 140.;
-        for k in kinds {
-            let n = disk.totals[k as usize];
-            if n == 0 {
-                continue;
-            }
-            let label = format!("{}  {}", k.name(), bytes(n));
-            let part = button(("bar", k as usize), label.clone())
-                .on_click(cx.listener(move |s, _, w, cx| s.run(Go(Category(k)), w, cx)))
-                .tooltip(tip(label))
-                .h_full()
-                .px_0()
-                .flex_shrink(1.)
-                .w(relative(n as f32 / total as f32))
-                .pr(px(2.))
-                .overflow_hidden()
-                .rounded_none()
-                .child(spectrum(k.color(), true));
-            chart = chart.child(part);
-            room -= k.name().len() as f32 * 6.3 + if width > 475. { 75. } else { 30. };
-            if room > 0. {
-                legend = legend.child(
-                    action(Go(Category(k)), cx)
-                        .px_0()
-                        .text_size(px(12.))
-                        .text_color(rgb(SUB))
-                        .child(dot(k))
-                        .child(k.name())
-                        .when(width > 475., |d| d.child(small().child(bytes(n)))),
-                );
-            }
-        }
-        legend = legend.child(div().flex_1()).child(
-            menu("All categories", all, cx)
-                .px_0()
-                .text_size(px(12.))
-                .text_color(rgb(SUB))
-                .child("Categories")
-                .child(icon(DOWN, 12., MUTED)),
-        );
-        let amount = format!("{} in files", bytes(total));
-        let mut summary = row()
-            .gap(px(6.))
-            .h(px(37.))
-            .child(
-                heading("total", bytes(total))
-                    .aria_label(amount)
-                    .text_size(px(if short { 21. } else { 27. })),
-            )
-            .child(small().pt(px(6.)).child("in files"))
-            .child(div().flex_1());
-        if let Some((capacity, free)) = disk.capacity {
-            let note = format!("{} free of {}", bytes(free), bytes(capacity));
-            summary = summary.child(
-                small()
-                    .id("free")
-                    .role(Role::Label)
-                    .aria_value(note.clone())
-                    .child(note),
-            );
-        }
-        if disk.startup_used().is_some() {
-            summary = summary.child(action(Usage, cx).px_0().child(icon(INFO, 15., MUTED)));
-        }
-        col()
-            .flex_none()
-            .px(px(18.))
-            .gap(px(if short { 3. } else { 7. }))
-            .pt(px(if short { 0. } else { 5. }))
-            .pb(px(9.))
-            .child(summary)
-            .child(chart)
-            .child(legend)
-            .when(!rail, |d| {
-                d.child(
-                    row()
-                        .gap(px(12.))
-                        .child(
-                            action(Go(Cleanup), cx)
-                                .px_0()
-                                .text_color(rgb(GOLD))
-                                .child(icon(Cleanup.icon(), 15., GOLD))
-                                .child("Cleanup")
-                                .when_some(self.review, |d, n| d.child(bytes(n))),
-                        )
-                        .child(
-                            action(Go(Duplicates), cx)
-                                .px_0()
-                                .child(icon(COPY, 14., SUB))
-                                .child("Duplicates"),
-                        ),
-                )
-            })
-    }
-
     fn tools(&self, width: f32, cx: &Context<Self>) -> Div {
         let page = self.query.page;
         let mut bar = row().flex_none().px(px(13.)).gap(px(4.)).h(px(38.));
@@ -390,26 +340,29 @@ impl Strata {
                 place(&self.disk.path(id))
             }
             Cleanup => {
+                let offer = self.offer().filter(|_| !self.query.filtered());
                 if self.available(Safe) {
-                    bar = bar.child(
-                        action(Safe, cx)
-                            .text_color(rgb(GOLD))
-                            .bg(rgb(0x433527))
-                            .child(Safe.info().0),
-                    );
+                    let select = action(Safe, cx).child(Safe.info().0);
+                    bar = bar.child(select.when(offer.is_none_or(|o| o.safe), |d| {
+                        d.text_color(rgb(GOLD)).bg(rgb(0x433527))
+                    }));
                 }
-                if self.status.judging && self.review.is_none() && !self.rows.is_empty() {
-                    "Checking what comes back…".into()
-                } else if self.available(Safe) {
-                    self.review
-                        .filter(|_| !self.query.filtered())
-                        .map_or_else(String::new, |n| {
-                            format!("{} back after emptying the Trash", bytes(n))
-                        })
-                } else if !self.rows.is_empty() {
-                    "Nothing marked safe".into()
-                } else {
-                    String::new()
+                match offer {
+                    Some(o) if o.safe => {
+                        format!("{} back after emptying the Trash", bytes(o.amount))
+                    }
+                    Some(o) => {
+                        let safe = self.review.unwrap_or_default();
+                        if safe > 0 {
+                            format!("{} · {} safe", o.caption(), bytes(safe))
+                        } else {
+                            o.caption()
+                        }
+                    }
+                    None if self.status.judging && !self.rows.is_empty() => {
+                        "Checking what comes back…".into()
+                    }
+                    _ => String::new(),
                 }
             }
             Changes => {
@@ -473,12 +426,28 @@ impl Strata {
         bar
     }
 
+    pub(crate) fn cleanup_name(&self, id: u32) -> String {
+        let node = &self.disk[id];
+        let name = || title(&self.disk, id);
+        if node.what.checkout() {
+            return name();
+        }
+        if !node.dir() && installs(&self.disk.path(id)) {
+            return format!("{} · Installer", name());
+        }
+        if self.disk[node.parent].what.each() && node.kind == crate::kind::Kind::Caches {
+            return format!("{} cache", name());
+        }
+        node.what.name().map_or_else(name, str::to_owned)
+    }
+
     fn suggestion(&self, i: usize, width: f32, cx: &Context<Self>) -> Div {
         let lines = &self.cleanup.visible;
         let item = lines[i];
         let group = &self.cleanup.groups[item.group];
         let verdict = group.verdict;
-        let first = i == 0 || self.cleanup.groups[lines[i - 1].group].verdict != verdict;
+        let standing = group.standing();
+        let first = i == 0 || self.cleanup.groups[lines[i - 1].group].standing() != standing;
         let child = item.id.is_some() && group.count > 1 && verdict != Verdict::OnlyCopy;
         let open = self.expanded(group);
         let cursor = self.picked.cursor == Some(i);
@@ -488,17 +457,8 @@ impl Strata {
             };
             let node = &self.disk[id];
             let path = self.disk.path(id);
-            let name = node
-                .what
-                .name()
-                .or_else(|| installs(&path).then_some("Installer"));
-            let name = if child || node.what.checkout() {
-                title(&self.disk, id)
-            } else {
-                name.map_or_else(|| title(&self.disk, id), str::to_owned)
-            };
             (
-                name,
+                self.cleanup_name(id),
                 place(&path),
                 &a.why,
                 node.bytes,
@@ -518,8 +478,8 @@ impl Strata {
                 self.group_choice(group),
             )
         };
-        let amount = recovery(size, back);
-        let spoken = format!("{}, {name}, {path}. {why} {amount}", verdict.name());
+        let amount = standing.amount(size, back);
+        let spoken = format!("{}, {name}, {path}. {why} {amount}", standing.name());
         let selected = choice == Some(Toggled::True);
         let mut entry = row()
             .id(("suggestion", i))
@@ -530,15 +490,16 @@ impl Strata {
             .aria_size_of_set(lines.len())
             .border_1()
             .border_color(rgba(0))
-            .when(cursor, |d| {
-                d.aria_active_descendant().border_color(rgb(0x75767e))
+            .when(cursor, |d| d.border_color(rgb(0x75767e)))
+            .when(cursor && self.panel.is_none(), |d| {
+                d.aria_active_descendant()
             })
             .rounded(px(7.))
             .gap(px(9.))
             .py(px(7.))
             .pr(px(9.))
             .pl(px(if child { 29. } else { 9. }))
-            .when(selected, |d| d.bg(rgb(0x292a2e)))
+            .when(selected, |d| d.bg(rgb(0x26272b)))
             .hover(|s| s.bg(rgb(if selected { 0x333438 } else { 0x202124 })))
             .tooltip(tip(spoken))
             .on_click(cx.listener(move |s, e: &ClickEvent, w, cx| {
@@ -671,8 +632,8 @@ impl Strata {
                         .gap(px(12.))
                         .h(px(if i == 0 { 28. } else { 38. }))
                         .child(
-                            heading(verdict.name(), verdict.name())
-                                .text_color(rgb(verdict.color())),
+                            heading(standing.name(), standing.name())
+                                .text_color(rgb(standing.color())),
                         )
                         .child(div().flex_1().h(px(1.)).bg(rgb(SEAM))),
                 )
@@ -705,8 +666,10 @@ impl Strata {
             .gap(px(10.))
             .rounded(px(7.))
             .px(px(10.))
-            .when(selected, |d| d.bg(rgb(0x292a2e)))
-            .when(cursor, |d| d.border_1().border_color(rgb(0x75767e)))
+            .when(selected, |d| d.bg(rgb(0x26272b)))
+            .border_1()
+            .border_color(rgba(0))
+            .when(cursor, |d| d.border_color(rgb(0x75767e)))
             .when(cursor && self.panel.is_none(), |d| {
                 d.aria_active_descendant()
             })
@@ -805,7 +768,12 @@ impl Strata {
         let n = &disk[id];
         let path = disk.path(id);
         let parent = place(path.parent().unwrap_or(&path));
-        let name = title(disk, id);
+        let browse = matches!(page, Browse | Folder(_));
+        let name = if page.mapped() {
+            familiar(disk, id)
+        } else {
+            title(disk, id)
+        };
         let last = age(n.changed);
         let shared = n.copied();
         let mut note = if n.incomplete() && self.status.partial {
@@ -842,7 +810,9 @@ impl Strata {
         }
         let mut subtitle = if page == Duplicates {
             String::new()
-        } else if matches!(page, Folder(_) | Browse) {
+        } else if page.mapped() && n.what.name().is_some() && !n.what.checkout() {
+            place(&path)
+        } else if browse {
             if n.dir() {
                 if n.files() == 1 {
                     "1 file".into()
@@ -857,30 +827,72 @@ impl Strata {
         };
         let compare = matches!(page, Group(_));
         if !compare && !note.is_empty() {
-            if !subtitle.is_empty() {
-                note.push_str(" · ")
-            }
-            subtitle = note.clone() + &subtitle;
+            subtitle = if subtitle.is_empty() {
+                note.clone()
+            } else {
+                format!("{note} · {subtitle}")
+            };
         }
         let reason = if page == Generated {
             n.what.known().map(|known| known.name)
         } else {
             None
         };
+        let project = self
+            .advice(id)
+            .filter(|_| matches!(page, Repos | Worktrees));
+        let safe = self.map.safe.get(&id).copied().unwrap_or_default();
+        let could = self.map.could.get(&id).copied().unwrap_or_default();
+        let more =
+            (safe > 0 && could > safe).then(|| format!("{} more could go", bytes(could - safe)));
+        let amount = if let Some(a) = project {
+            Some(a.standing().amount(n.bytes, self.alone(id)))
+        } else if safe > 0 {
+            Some(format!("{} safe", bytes(safe)))
+        } else if could > 0 {
+            Some(format!("{} could go", bytes(could)))
+        } else {
+            None
+        };
+        let share = n.bytes as f32 / self.sum.max(1) as f32;
+        let percent = if n.bytes > 0 && share < 0.01 {
+            "<1%".to_string()
+        } else {
+            format!("{:.0}%", share * 100.)
+        };
         let spoken = format!(
-            "{}, {size}, {subtitle}, changed {last}. {}",
+            "{}, {size}, {subtitle}, changed {last}. {} {} {} {} {}",
             place(&path),
-            reason.unwrap_or("")
+            reason.unwrap_or(""),
+            if browse { &percent } else { "" },
+            project.map_or("", |a| a.standing().name()),
+            amount.as_deref().unwrap_or(""),
+            more.as_deref().unwrap_or("")
         );
-
+        if let Some(more) = more {
+            subtitle = if width < 600. {
+                more
+            } else {
+                format!("{more} · {subtitle}")
+            };
+        } else if (browse || matches!(page, Repos | Worktrees)) && width < 500. && !note.is_empty()
+        {
+            subtitle = note.clone();
+        }
+        if browse && width < 600. {
+            subtitle = format!("{percent} · {subtitle}");
+        }
         let glyph = if page == Duplicates {
             COPY
         } else if n.what.checkout() {
             CODE
-        } else if n.dir() {
-            FOLDER
         } else {
-            FILE
+            glyph(n.kind, n.dir())
+        };
+        let tint = if page.mapped() && n.kind != crate::kind::Kind::Other {
+            n.kind.color()
+        } else {
+            SUB
         };
         if self.movable(id) {
             let check = button(("check", i), format!("Select {name}"))
@@ -906,7 +918,7 @@ impl Strata {
                     .child(
                         div()
                             .group_hover("item", |d| d.opacity(0.))
-                            .child(icon(glyph, 17., SUB)),
+                            .child(icon(glyph, 17., tint)),
                     )
                     .child(
                         div()
@@ -934,7 +946,7 @@ impl Strata {
                     .size(px(20.))
                     .flex_none()
                     .justify_center()
-                    .child(icon(glyph, 17., SUB)),
+                    .child(icon(glyph, 17., tint)),
             );
         }
         entry = entry.aria_label(spoken.clone()).tooltip(tip(spoken));
@@ -947,7 +959,20 @@ impl Strata {
                     .font_weight(FontWeight::MEDIUM)
                     .child(name),
             )
-            .child(small().text_ellipsis_middle().child(subtitle))
+            .child(
+                row()
+                    .gap(px(6.))
+                    .when_some(project, |d, a| {
+                        let standing = a.standing();
+                        d.child(
+                            small()
+                                .flex_none()
+                                .text_color(rgb(standing.color()))
+                                .child(standing.name()),
+                        )
+                    })
+                    .child(small().text_ellipsis_middle().child(subtitle)),
+            )
             .when(compare, |d| {
                 d.child(
                     small()
@@ -967,18 +992,33 @@ impl Strata {
             });
         entry
             .child(content)
+            .when(browse && width >= 600., |d| {
+                d.child(small().w(px(44.)).text_right().child(percent))
+            })
             .when(
                 (width >= 650. || self.query.sort == Sort::Last)
                     && !matches!(page, Group(_) | Duplicates),
                 |d| d.child(small().child(last)),
             )
             .child(
-                line()
+                col()
                     .flex_none()
-                    .w(px(75.))
-                    .text_right()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(size),
+                    .items_end()
+                    .when(width >= 500., |d| {
+                        d.w(px(if page.mapped() || project.is_some() {
+                            111.
+                        } else {
+                            75.
+                        }))
+                    })
+                    .child(line().font_weight(FontWeight::MEDIUM).child(size))
+                    .when_some(amount, |d, amount| {
+                        d.child(
+                            small()
+                                .when(safe > 0, |d| d.text_color(rgb(Verdict::Safe.color())))
+                                .child(amount),
+                        )
+                    }),
             )
             .when(n.dir() || page == Duplicates, |d| {
                 d.child(
@@ -1227,10 +1267,8 @@ impl Render for Strata {
             .min_w_0()
             .h_full()
             .child(div().id("toolbar").child(self.header(rail, width, cx)));
-        if self.query.page == Overview && !self.disk.is_empty() {
-            body = body.child(self.chart(width, rail, short, cx));
-        }
-        if !self.disk.is_empty() || self.query.page == Skipped {
+        let mapped = self.query.page.mapped() && !self.disk.is_empty() && !self.query.filtered();
+        if !mapped && (!self.disk.is_empty() || self.query.page == Skipped) {
             body = body.child(self.tools(width, cx).id("tools"));
         }
         if self.query.page == Changes && self.compared.is_none() && self.work.is_none() {
@@ -1266,7 +1304,57 @@ impl Render for Strata {
                 ),
             );
         }
-        if self.item_count() == 0 {
+        if mapped
+            && self.rows.is_empty()
+            && self.work.is_some()
+            && self.scroll.list.item_count() > 1
+        {
+            body = body.child(self.empty(cx));
+        } else if mapped {
+            let list_state = &self.scroll.list;
+            let count = self.rows.len() + 1;
+            if list_state.item_count() != count {
+                let top = list_state.logical_scroll_top();
+                list_state.reset_with_uniform_height(count, px(47.));
+                list_state.scroll_to(top);
+            }
+            body = body.child(
+                list(
+                    list_state.clone(),
+                    cx.processor(move |s, i: usize, w, cx| {
+                        if i > 0 {
+                            return div()
+                                .mx(px(9.))
+                                .child(s.item(i - 1, width, cx))
+                                .into_any_element();
+                        }
+                        let height = (f32::from(size.height) * 0.33).clamp(118., 340.);
+                        if s.query.page == Overview {
+                            return s
+                                .overview(width, height, rail, short, w, cx)
+                                .into_any_element();
+                        }
+                        col()
+                            .w(px(width))
+                            .child(s.tools(width, cx).id("tools"))
+                            .when(!s.rows.is_empty(), |d| {
+                                d.child(div().mx(px(18.)).mb(px(8.)).child(s.map(
+                                    width - 36.,
+                                    height,
+                                    w,
+                                    cx,
+                                )))
+                            })
+                            .when(s.rows.is_empty(), |d| {
+                                d.child(div().h(px(120.)).child(s.empty(cx)))
+                            })
+                            .into_any_element()
+                    }),
+                )
+                .flex_1()
+                .min_h_0(),
+            );
+        } else if self.item_count() == 0 {
             body = body.child(self.empty(cx).id("notice"));
         } else if self.query.page == Cleanup {
             body = body.child(

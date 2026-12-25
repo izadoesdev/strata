@@ -62,7 +62,7 @@ const PLACES: &str = "
 815 2 436 ~/Dev/ember/builds/ember-0.5.2/
 4900 2 61000 ~/Dev/ember/target/
 7300 2 18 ~/Dev/ember/target/debug/incremental/
-6100 38 22000 ~/Dev/ember/target/release/
+3100 38 22000 ~/Dev/ember/target/release/
 310 6 2400 repo:~/Dev/pocket-synth/
 1160 6 5400 ~/Dev/pocket-synth/.git/
 88 71 640 repo:~/Dev/notebooks/
@@ -361,6 +361,69 @@ pub fn judged(index: &Arc<Index>) -> Arc<Judged> {
             )
         });
     }
+    weighed(index, advice)
+}
+
+/// A busy disk with local changes in many worktrees and few safe suggestions.
+#[cfg(test)]
+pub fn busy() -> (Arc<Index>, Arc<Matches>, Arc<Judged>) {
+    use std::fmt::Write;
+    let mut places = PLACES.to_owned();
+    for i in 1..=60 {
+        let tree = format!("~/Dev/atlas.worktrees/editor-layout-{i:02}");
+        writeln!(places, "5280 1 1000 tree:{tree}/").unwrap();
+        writeln!(places, "820 1 20000 {tree}/node_modules/").unwrap();
+    }
+    for i in 1..=77 {
+        writeln!(places, "1300 31 860 ~/Dev/ember/releases/preview-{i:02}/").unwrap();
+    }
+    places.push_str("200 37 340 ~/Library/Caches/Orbit/");
+    let (mut disk, copies) = sample(&places);
+    let index = Arc::make_mut(&mut disk);
+    index.capacity = Some((994_660 * MB, 26_000 * MB));
+    index.system_and_data = Some(955_000 * MB);
+    let mut advice = judged(&disk).advice.clone();
+    advice.retain(|a| a.verdict != Verdict::Safe);
+    let id = |path: &str| find(&disk, &Path::new("/Users/sam").join(path));
+    advice.push(Advice::new(
+        id("Library/Caches/Orbit"),
+        Verdict::Safe,
+        "Orbit can make this cache again.",
+    ));
+    advice.push(Advice::new(
+        id("Dev/pocket-synth"),
+        Verdict::OnlyCopy,
+        "Two commits haven’t been pushed.",
+    ));
+    for i in 1..=60 {
+        let tree = format!("Dev/atlas.worktrees/editor-layout-{i:02}");
+        advice.push(Advice::new(
+            id(&tree),
+            Verdict::OnlyCopy,
+            "Local changes aren’t committed.",
+        ));
+        advice.push(Advice::new(
+            id(&format!("{tree}/node_modules")),
+            Verdict::Check,
+            "You worked on this project yesterday.",
+        ));
+    }
+    for i in 1..=77 {
+        advice.push(Advice {
+            series: Some("releases/preview-*".into()),
+            ..Advice::new(
+                id(&format!("Dev/ember/releases/preview-{i:02}")),
+                Verdict::Unknown,
+                "Newer previews are available.",
+            )
+        });
+    }
+    let judged = weighed(&disk, advice);
+    (disk, copies, judged)
+}
+
+fn weighed(index: &Index, mut advice: Vec<Advice>) -> Arc<Judged> {
+    use Verdict::Check;
     advice.sort_by_key(|a| (a.verdict, index[a.id].rank()));
     let known = up_to(Check, &advice).iter();
     let own: Vec<_> = known

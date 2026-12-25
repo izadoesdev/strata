@@ -602,9 +602,11 @@ impl Strata {
                 self.refilter(cx);
             }
             Why if self.focused_group().is_some() => {
-                let group = self.focused_group().unwrap();
-                let i = self.cleanup.groups[group].members[0];
-                self.explain(self.judged.advice[i].id, cx);
+                let header = self.picked.cursor.unwrap();
+                self.disclose(header, true);
+                self.picked.cursor = Some(header + 1);
+                self.scroll.list.scroll_to_reveal_item(header + 1);
+                self.explain(self.current().unwrap(), cx);
             }
             Why => match (self.current(), self.query.page) {
                 (Some(id), Skipped) => {
@@ -642,6 +644,10 @@ impl Strata {
                     return;
                 }
                 self.select(i, false, matches!(cmd, ExtendUp | ExtendDown));
+                if self.query.page.mapped() && !self.query.filtered() {
+                    self.scroll.list.scroll_to_reveal_item(i + 1);
+                    return;
+                }
                 self.scroll.uniform.scroll_to_item(
                     i,
                     if down {
@@ -656,25 +662,23 @@ impl Strata {
                     self.select(i, true, false);
                 }
             }
-            Open | Accept | Right if self.query.page == Cleanup && self.item_count() > 0 => {
-                let i = self.picked.cursor.unwrap_or(0);
-                let line = self.cleanup.visible[i];
-                if let Some(id) = line.id {
-                    if self.disk[id].dir() {
-                        self.go(Folder(id), cx);
-                    } else {
-                        cx.reveal_path(&self.path(id));
-                    }
-                } else {
-                    let open = self.expanded(&self.cleanup.groups[line.group]);
-                    if open && cmd == Right {
-                        self.run(Next, w, cx);
-                    } else {
-                        self.disclose(i, !open);
+            Open | Accept | Right | Reveal | Focus => {
+                if self.query.page == Cleanup {
+                    let i = *self.picked.cursor.get_or_insert(0);
+                    let Some(line) = self.cleanup.visible.get(i) else {
+                        self.picked.cursor = None;
+                        return;
+                    };
+                    if line.id.is_none() {
+                        let open = self.expanded(&self.cleanup.groups[line.group]);
+                        if open && cmd == Right {
+                            self.run(Next, w, cx);
+                        } else {
+                            self.disclose(i, !open);
+                        }
+                        return;
                     }
                 }
-            }
-            Open | Accept | Right | Reveal | Focus => {
                 if let Some(id) = self.current().or_else(|| self.rows.first().copied()) {
                     if id == GONE {
                         return;

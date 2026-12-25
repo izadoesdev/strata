@@ -169,7 +169,13 @@ fn every_page() {
         } else {
             "cleanup"
         });
-        s.keys("cmd-a");
+        s.keys("down right down space");
+        s.save(if height == 348. {
+            "short-expanded"
+        } else {
+            "expanded"
+        });
+        s.keys("left cmd-a");
         s.save(if height == 348. {
             "short-selected"
         } else {
@@ -197,6 +203,8 @@ fn every_page() {
         });
         s.save(if height == 348. { "short-why" } else { "why" });
         if height == 348. {
+            s.page(Browse);
+            s.save("short-browse");
             continue;
         }
         s.page(Cleanup);
@@ -241,10 +249,14 @@ fn every_page() {
         s.save("menu");
         s.keys("escape cmd-k");
         s.save("palette");
-        s.keys("escape cmd-backspace");
+        s.keys("escape");
+        s.page(Cleanup);
+        s.keys("down right down space down space down space cmd-backspace");
         s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
         s.save("confirm");
-        s.keys("escape cmd-f l l a m a");
+        s.keys("escape");
+        s.page(Large);
+        s.keys("cmd-f l l a m a");
         s.command(Idle(90));
         s.save("filtered");
         s.keys("cmd-f x x x");
@@ -305,6 +317,8 @@ fn every_page() {
             s.events([Event::Judged(Arc::new(checking))], cx);
         });
         s.save("weighing");
+        s.page(Overview);
+        s.save("overview-weighing");
         s.update(|s, _| s.status.judging = false);
         s.page(Duplicates);
         s.save("no-duplicates");
@@ -351,6 +365,23 @@ fn every_page() {
         s.show(Arc::new(long), copies.clone());
         s.page(Large);
         s.save("long-names");
+        let (busy, copies, advice) = demo::busy();
+        s.show(busy, copies);
+        s.update(|s, cx| s.events([Event::Judged(advice)], cx));
+        s.save("little-safe");
+        s.page(Browse);
+        s.save("busy-browse");
+        s.page(Repos);
+        s.save("busy-repos");
+        s.page(Worktrees);
+        s.save("busy-projects");
+        s.page(Cleanup);
+        s.save("busy-cleanup");
+        s.keys("down down space cmd-backspace");
+        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+        s.save("busy-confirm");
+        s.keys("right");
+        s.save("busy-expanded");
     }
 }
 
@@ -927,4 +958,149 @@ fn inspect_and_choose_without_closing_details() {
     assert!(s.read(|s| matches!(s.panel, Some(Panel::Details(_))) && s.picked.ids.len() == 1));
     s.keys("escape");
     assert!(s.read(|s| s.panel.is_none() && s.scroll.list.viewport_bounds().right() > px(1150.)));
+}
+
+#[test]
+fn open_a_folder_from_the_map_and_review_safe_items() {
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let users = testing::find(
+        &disk,
+        &std::path::Path::new(crate::index::DATA).join("Users"),
+    );
+    let movies = testing::find(&disk, std::path::Path::new("/Users/sam/Movies"));
+    let mut s = Screen::open(760., 540.);
+    s.show(disk, copies);
+    let kinds = s.read(|s| s.kinds.clone());
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
+    s.keys("cmd-2");
+    s.read(|s| {
+        assert!(Arc::ptr_eq(&kinds, &s.kinds));
+        let kinds = kinds.get().unwrap();
+        assert_eq!(kinds[movies as usize], crate::kind::Kind::Media);
+        assert_eq!(kinds[users as usize], crate::kind::Kind::Other);
+    });
+    s.read(|s| {
+        assert_eq!(s.rows[0], users);
+        assert_eq!(s.sum, s.disk.total());
+        assert_eq!(s.map.safe.get(&users).copied(), s.review);
+        assert!(s.offer().unwrap().safe, "{:?} out of {}", s.review, s.could);
+        assert_eq!(s.map.could[&users], s.could);
+    });
+    s.click(230., 101., MouseButton::Left, Modifiers::default());
+    s.until(|s| s.query.page == Folder(users) && s.work.is_none());
+    s.keys("cmd-[ cmd-1");
+    s.click(680., 69., MouseButton::Left, Modifiers::default());
+    s.until(|s| s.query.page == Cleanup && s.work.is_none());
+    s.read(|s| {
+        assert!(s.review.is_some());
+        assert_eq!(s.picked.back, s.review);
+        assert!(s.panel.is_none());
+    });
+}
+
+#[test]
+fn expanding_a_large_group_only_lays_out_the_visible_items() {
+    let (disk, copies) = demo::disk();
+    let mut index = (*disk).clone();
+    let root = index.roots[1];
+    let mut advice = Vec::new();
+    for i in 0..300 {
+        let id = index.nodes.len() as u32;
+        index.nodes.push(crate::index::Node {
+            parent: root,
+            name: index.names.len() as u32,
+            kind: crate::kind::Kind::Caches,
+            children: (0, 0),
+            what: What::NOTHING,
+            bytes: 100_000_000,
+            ..index[root]
+        });
+        index
+            .names
+            .extend_from_slice(format!("cache-{i}").as_bytes());
+        advice.push(crate::advice::Advice::new(
+            id,
+            crate::advice::Verdict::Safe,
+            "This cache can be rebuilt.",
+        ));
+    }
+    let mut s = Screen::open(380., 348.);
+    s.show(Arc::new(index), copies);
+    s.update(|s, cx| {
+        s.events(
+            [Event::Judged(Arc::new(crate::engine::Judged {
+                advice,
+                weights: None,
+            }))],
+            cx,
+        )
+    });
+    s.keys("cmd-3 down enter space");
+    s.read(|s| {
+        assert_eq!(s.item_count(), 301);
+        assert_eq!(s.picked.ids.len(), 300);
+        assert!(s.scroll.list.bounds_for_item(299).is_none());
+    });
+    s.keys("down space left");
+    assert!(s.read(|s| s.item_count() == 1 && s.picked.ids.len() == 299));
+}
+
+#[test]
+fn review_a_busy_disk_without_preselecting_anything() {
+    use crate::advice::Verdict;
+    let (disk, copies, advice) = demo::busy();
+    let mut s = Screen::open(760., 540.);
+    s.show(disk, copies);
+    s.update(|s, cx| s.events([Event::Judged(advice.clone())], cx));
+    s.read(|s| {
+        let offer = s.offer().unwrap();
+        assert!(!offer.safe && offer.amount > s.review.unwrap());
+        let eligible = advice
+            .advice
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.verdict != Verdict::OnlyCopy && a.tool.is_none())
+            .map(|(i, _)| i);
+        assert_eq!(
+            Some(offer.amount),
+            advice.weights.as_ref().unwrap().together(eligible)
+        );
+        assert_eq!(s.map.could[&s.disk.roots[0]], offer.amount);
+        for a in &advice.advice {
+            if a.tool.is_some() {
+                assert!(!s.map.could.contains_key(&a.id));
+            }
+        }
+    });
+    s.click(680., 69., MouseButton::Left, Modifiers::default());
+    s.until(|s| s.query.page == Cleanup && s.work.is_none());
+    assert!(s.read(|s| s.picked.ids.is_empty()));
+    s.keys("down down space cmd-backspace");
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 77));
+    s.read(|s| {
+        let Some(Panel::Confirm(plan)) = &s.panel else {
+            unreachable!()
+        };
+        assert_eq!(plan.rows.len(), 1);
+        assert_eq!(plan.groups[0].frees, Some(plan.back));
+    });
+    s.keys("right");
+    assert!(s.read(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.rows.len() == 78)));
+    s.keys("left");
+    assert!(s.read(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.rows.len() == 1 && plan.items.len() == 77)));
+}
+
+#[test]
+fn a_file_inside_a_managed_store_cannot_be_sent_to_the_trash() {
+    let (disk, copies) = demo::disk();
+    let mut s = Screen::open(760., 540.);
+    s.show(disk, copies);
+    s.page(Large);
+    s.keys("/ d o c k e r down");
+    assert_eq!(s.read(|s| s.picked.ids.len()), 1);
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Error(_))));
+    s.keys("escape");
+    assert!(s.read(|s| s.picked.ids.len() == 1 && s.panel.is_none()));
 }

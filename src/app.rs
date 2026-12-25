@@ -64,6 +64,24 @@ pub struct Query {
     pub expanded: Vec<(Verdict, report::Sort)>,
 }
 
+impl Page {
+    pub fn mapped(self) -> bool {
+        matches!(self, Self::Overview | Self::Browse | Self::Folder(_))
+    }
+
+    fn folder(self, disk: &Listing) -> Option<u32> {
+        match self {
+            Self::Browse => disk
+                .roots
+                .first()
+                .copied()
+                .filter(|&id| disk.volumes(id).len() > 1),
+            Self::Folder(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
 impl Query {
     pub fn filtered(&self) -> bool {
         !self.text.is_empty() || self.min != 0 || self.days != 0
@@ -118,12 +136,15 @@ impl Query {
             Overview => disk.highlights.clone(),
             Large => disk.large.clone(),
             Category(k) => disk.by_kind[k as usize].clone(),
-            Browse => disk.roots.clone(),
-            Folder(id) => disk
-                .contents(id)
-                .into_iter()
-                .filter(|&i| disk[i].ty != Type::Small)
-                .collect(),
+            Browse | Folder(_) => self.page.folder(disk).map_or_else(
+                || disk.roots.clone(),
+                |id| {
+                    disk.contents(id)
+                        .into_iter()
+                        .filter(|&i| disk[i].ty != Type::Small)
+                        .collect()
+                },
+            ),
             Cleanup => judged
                 .advice
                 .iter()
@@ -283,6 +304,13 @@ pub struct Strata {
     pub rows: Arc<Vec<u32>>,
     pub scroll: Scroll,
     pub cleanup: cleanup::Cleanup,
+    pub map: crate::views::Map,
+    pub kinds: Arc<std::sync::OnceLock<Vec<Kind>>>,
+    pub recent: Vec<Difference>,
+    pub since: Option<u32>,
+    recent_task: Option<Task<()>>,
+    pub review_safe: bool,
+    pub show_group: Option<(Verdict, report::Sort)>,
     pub picked: Selection,
     pub panel: Option<Panel>,
     pub menu_index: usize,
@@ -295,6 +323,7 @@ pub struct Strata {
     pub operation: Option<Task<()>>,
     pub threshold: u64,
     pub review: Option<u64>,
+    pub could: u64,
     by_id: HashMap<u32, usize>,
     manual: HashSet<u32>,
     judged_at: Option<Instant>,
@@ -378,8 +407,12 @@ impl Strata {
                     self.failure = None;
                     self.threshold = 0;
                     self.review = None;
+                    self.could = 0;
                     self.judged_at = None;
                     self.judge_when_ready = false;
+                    self.recent.clear();
+                    self.recent_task = None;
+                    self.since = None;
                     self.by_id.clear();
                     self.manual.clear();
                     self.panel = None;
@@ -412,6 +445,9 @@ impl Strata {
                         true,
                         |id| if empty { None } else { map(id) },
                     );
+                    self.map = Default::default();
+                    self.kinds = Default::default();
+                    self.recent_task = None;
                     self.set_judged(judged);
                     self.failure = None;
                     rebuild = true;
@@ -435,7 +471,7 @@ impl Strata {
                         self.cancel_plan();
                     }
                     self.set_judged(judged);
-                    rebuild |= matches!(self.query.page, Page::Cleanup | Page::Overview);
+                    rebuild |= self.query.page == Page::Cleanup || self.query.page.mapped();
                 }
                 Event::Status(status) => {
                     if status.scan.is_some() {
@@ -447,7 +483,11 @@ impl Strata {
                     let started = (status.scan.is_some() || status.search.is_some())
                         && self.status.scan.is_none()
                         && self.status.search.is_none();
+                    let finished = self.status.partial && !status.partial;
                     self.status = status;
+                    if finished {
+                        self.recent_changes(cx);
+                    }
                     if self.judge_when_ready && !self.status.judging && !self.status.partial {
                         self.check_age(self.query.page);
                     }
@@ -544,15 +584,67 @@ impl Strata {
         self.copies = matches;
     }
 
+    fn recent_changes(&mut self, cx: &mut Context<Self>) {
+        if self.recent_task.is_some()
+            || self.disk.is_empty()
+            || self.status.partial
+            || self.query.page != Page::Overview
+        {
+            return;
+        }
+        let disk = self.disk.index.clone();
+        self.recent_task = Some(cx.spawn(async move |this, cx| {
+            let (since, changes) = smol::unblock(move || {
+                let week = days_ago(7);
+                // Without a snapshot, use creation dates already in the index.
+                // Leave the full check of Finder dates to the Changes page.
+                if let Some(before) = history::before(week, &disk) {
+                    let mut changes = history::differences(&disk, Some(&before), week);
+                    changes.truncate(3);
+                    (Some(before.scanned as u32), changes)
+                } else {
+                    let changes = disk
+                        .large
+                        .iter()
+                        .copied()
+                        .filter(|&id| disk[id].created >= week)
+                        .take(3)
+                        .map(|id| {
+                            let n = &disk[id];
+                            Difference {
+                                id: Some(id),
+                                path: disk.path(id),
+                                kind: n.kind,
+                                what: n.what,
+                                before: 0,
+                                after: n.bytes,
+                            }
+                        })
+                        .collect();
+                    (None, changes)
+                }
+            })
+            .await;
+            this.update(cx, |s, cx| {
+                s.recent = changes;
+                s.since = since;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
     pub fn rebuild(&mut self, cx: &mut Context<Self>) {
+        self.recent_changes(cx);
         let (disk, copies, q) = (self.disk.clone(), self.copies.clone(), self.query.clone());
         let judged = self.judged.clone();
+        let kinds = self.kinds.clone();
         self.work = Some(cx.spawn(async move |this, cx| {
             let result = smol::unblock(move || {
                 let mut disk = disk;
                 let mut moved = None;
                 let mut error = None;
-                if let Page::Folder(folder) = q.page
+                if let Some(folder) = q.page.folder(&disk)
                     && disk.outdated(folder)
                 {
                     match scan::small_files(&disk, folder) {
@@ -595,29 +687,35 @@ impl Strata {
                 } else {
                     None
                 };
-                let mut groups = vec![];
-                if matches!(q.page, Page::Cleanup | Page::Overview) {
-                    let shown = (q.page == Page::Cleanup && q.filtered())
-                        .then(|| rows.iter().copied().collect::<HashSet<_>>());
-                    groups = report::groups(
-                        &disk,
-                        &judged.advice,
-                        judged.weights.as_ref().unwrap_or(&Default::default()),
-                        |i| {
-                            let id = judged.advice[i].id;
-                            id != GONE && shown.as_ref().is_none_or(|set| set.contains(&id))
-                        },
-                    );
-                    // Keep sections in the same order as their weights arrive.
-                    groups.sort_by_key(|g| (g.verdict, Reverse(g.bytes)));
+                let groups = q.groups(&disk, &judged, &rows);
+                let mut map = crate::views::Map::default();
+                if q.page.mapped() {
+                    let total = if q.page == Page::Overview && !q.filtered() {
+                        disk.total()
+                    } else {
+                        sum
+                    };
+                    kinds.get_or_init(|| crate::views::Map::kinds(&disk.index));
+                    map = crate::views::Map::new(&disk, &rows, total);
+                    if let Some(weights) = &judged.weights {
+                        map.safe = report::inside(&disk, &judged.advice, weights, Verdict::Safe);
+                        let first = crate::advice::up_to(Verdict::Unknown, &judged.advice);
+                        let worst = if weights.fit(first.len()) {
+                            Verdict::Unknown
+                        } else {
+                            Verdict::Check
+                        };
+                        map.could = report::inside(&disk, &judged.advice, weights, worst);
+                    }
                 }
                 (
-                    disk, moved, error, rows, changes, compared, sum, newest, groups,
+                    disk, moved, error, rows, changes, compared, sum, newest, groups, map,
                 )
             })
             .await;
             this.update(cx, |s, cx| {
-                let (disk, moved, error, rows, changes, compared, sum, newest, groups) = result;
+                let (disk, moved, error, rows, changes, compared, sum, newest, groups, map) =
+                    result;
                 if let Some(now) = moved {
                     let before = s.disk.index.clone();
                     s.disk = disk;
@@ -632,9 +730,8 @@ impl Strata {
                 }
                 let cursor = s.current();
                 let anchor = s.picked.anchor.and_then(|i| s.rows.get(i)).copied();
-                if (cursor.is_some() || anchor.is_some() || !s.picked.ids.is_empty())
-                    && *s.rows != rows
-                {
+                let changed = *s.rows != rows;
+                if (cursor.is_some() || anchor.is_some() || !s.picked.ids.is_empty()) && changed {
                     let mut next = Selection::default();
                     next.ids.reserve(s.picked.ids.len());
                     for (i, &id) in rows.iter().enumerate() {
@@ -650,28 +747,9 @@ impl Strata {
                     }
                     s.picked = next;
                 }
-                s.cleanup.groups = groups;
-                if s.query.page == Page::Cleanup {
-                    s.outline();
-                    if *s.rows != rows {
-                        s.picked.cursor = cursor.and_then(|id| {
-                            s.cleanup
-                                .visible
-                                .iter()
-                                .position(|line| line.id == Some(id))
-                        });
-                        s.picked.anchor = s.picked.cursor;
-                    }
-                    let list = &s.scroll.list;
-                    if list.item_count() != s.item_count() {
-                        let top = list.logical_scroll_top();
-                        list.reset(s.item_count());
-                        list.scroll_to(top);
-                    } else {
-                        list.remeasure();
-                    }
-                }
+                s.map = map;
                 s.rows = Arc::new(rows);
+                s.set_groups(groups, changed, cursor);
                 s.changes = changes;
                 s.compared = compared;
                 s.update_total();
@@ -691,6 +769,9 @@ impl Strata {
         self.query = q;
         self.picked = Default::default();
         self.rows = Arc::default();
+        self.map = Default::default();
+        self.review_safe = false;
+        self.show_group = None;
         self.cleanup = Default::default();
         self.changes.clear();
         self.compared = None;
@@ -799,6 +880,13 @@ impl Strata {
             .weights
             .as_ref()
             .and_then(|weights| weights.together((0..judged.advice.len()).filter(|&i| safe(i))));
+        // Only the part already weighed can be promised. Shared blocks count once.
+        self.could = judged.weights.as_ref().map_or(0, |weights| {
+            weights.back(|i| {
+                let a = &judged.advice[i];
+                a.id != GONE && !a.standing().stays() && !self.manual.contains(&a.id)
+            })
+        });
         self.judged = judged;
         self.update_total();
     }
