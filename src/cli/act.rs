@@ -1,6 +1,6 @@
 //! The commands that change something. They only move things to the Trash, and only delete what
 //! they moved there.
-use super::{Filter, How, look, pick, print, show, why::examine};
+use super::{Filter, How, judged, look, pick, print, show, why::examine};
 use crate::{
     advice::{Judge, Verdict, enough, safe, up_to},
     engine::Matches,
@@ -32,7 +32,7 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
     }
     let listing = look(&paths, how, None)?;
     let judge = Judge::new(&listing, filter.idle);
-    let mut advice = judge.all();
+    let mut advice = judged(&judge);
     let fits = filter.fits(&listing);
     advice.retain(|advice| fits(advice.id));
     let plan = !yes && !someone(how);

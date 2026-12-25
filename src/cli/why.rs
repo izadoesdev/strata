@@ -1,5 +1,5 @@
 //! Looks closely at one thing: what it is, what needs it, and what would happen without it.
-use super::{How, look, print};
+use super::{How, judged, look, print};
 use crate::{
     advice::{Advice, Judge, Verdict},
     busy::Busy,
@@ -50,7 +50,7 @@ pub fn why(path: &Path, how: &How) -> io::Result<()> {
 
 /// What could go from a folder while the rest of it stays.
 fn parts(judge: &Judge, folder: &Path) -> Vec<Advice> {
-    let mut all = judge.all();
+    let mut all = judged(judge);
     all.retain(|one| {
         let path = judge.index.path(one.id);
         let goes = one.verdict <= Verdict::Check && one.tool.is_none();

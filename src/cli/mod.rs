@@ -7,7 +7,7 @@ mod terminal;
 mod why;
 
 use crate::{
-    advice::{Judge, Verdict, up_to},
+    advice::{Advice, Judge, Verdict, up_to},
     duplicates::Search,
     engine, git,
     hashes::Hashes,
@@ -398,6 +398,11 @@ fn look(paths: &[PathBuf], how: &How, shortest: Option<u64>) -> io::Result<Listi
     Ok(Listing::new(Arc::new(index)))
 }
 
+/// Everything that could go. The first time, Git has to look at every checkout.
+fn judged(judge: &Judge) -> Vec<Advice> {
+    print::waiting("Checking", &AtomicU64::default(), || judge.all())
+}
+
 /// Lists the small files in a folder too, which the index only counts.
 fn open(listing: &mut Listing, folder: u32) -> io::Result<()> {
     if listing.outdated(folder) {
@@ -410,7 +415,7 @@ fn open(listing: &mut Listing, folder: u32) -> io::Result<()> {
 fn overview(paths: &[PathBuf], limit: usize, how: &How) -> io::Result<()> {
     let listing = look(paths, how, None)?;
     let judge = Judge::new(&listing, None);
-    let advice = judge.all();
+    let advice = judged(&judge);
     let seen = AtomicU64::default();
     let weigh = |worst| {
         let until = Instant::now() + PATIENCE;
