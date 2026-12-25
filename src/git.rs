@@ -136,7 +136,11 @@ pub fn remote(folder: &Path) -> Option<String> {
 
 /// The checkout that something is in, or is.
 pub fn checkout(path: &Path) -> Option<&Path> {
-    path.ancestors().find(|folder| folder.join(".git").exists())
+    path.ancestors().find(|folder| {
+        // Other tools leave a .git folder with only their own files.
+        let git = folder.join(".git");
+        git.is_file() || git.join("HEAD").exists()
+    })
 }
 
 /// The checkout that a worktree belongs to.
@@ -411,6 +415,9 @@ pub(crate) mod tests {
         let folders = ["vendor", "bin", "node_modules"].map(|name| repo.join(name));
         assert_eq!(tracked(&repo, &folders).unwrap(), [repo.join("vendor")]);
         assert_eq!(tracked(&root, &folders), None);
+        assert_eq!(checkout(&folders[0]), Some(&*repo));
+        fs::create_dir_all(root.join(".git/gk")).unwrap();
+        assert_eq!(checkout(&root.join("other")), None);
         for (url, shown) in [
             (
                 "https://sam:secret@example.com/a.git",

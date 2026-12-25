@@ -252,25 +252,26 @@ fn overview_page(page: &mut Page, answer: &Overview) {
     items(page, "Largest", &answer.largest, base(&answer.scan));
     page.row();
     let clean = &answer.clean;
-    let safe = Verdict::Safe.name();
-    let summary = match clean.frees {
+    let size = |rest: &Rest| format!("{} on disk", bytes(rest.bytes));
+    let safe = match clean.frees {
         Some(n) => format!("{} back after emptying the Trash", bytes(n)),
-        None => format!("{} on disk, checking takes longer", bytes(clean.safe.bytes)),
+        None => size(&clean.safe) + ", checking takes longer",
     };
-    page.row()
-        .add(Good, format!("{safe}  {}", clean.safe.count))
-        .text(format!("   {summary}"));
-    if clean.check.count + clean.only_copy.count > 0 {
-        page.row()
-            .add(
-                Caution,
-                format!("{}  {}", Verdict::Check.name(), clean.check.count),
-            )
-            .text(format!(
-                "   {}  {}",
-                Verdict::OnlyCopy.name(),
-                clean.only_copy.count
-            ));
+    for (ink, verdict, rest, about) in [
+        (Good, Verdict::Safe, &clean.safe, safe),
+        (Caution, Verdict::Check, &clean.check, size(&clean.check)),
+        (
+            Danger,
+            Verdict::OnlyCopy,
+            &clean.only_copy,
+            size(&clean.only_copy),
+        ),
+    ] {
+        if rest.count > 0 {
+            page.row()
+                .add(ink, format!("{:<11}  {:>3}", verdict.name(), rest.count))
+                .text(format!("   {about}"));
+        }
     }
     if answer.trash.count > 0 {
         page.title("Trash")
