@@ -42,7 +42,10 @@ bundle:
 	codesign --force --sign - "$(APP)"
 	codesign --verify --strict --deep "$(APP)"
 
+# A copy over a downloaded one would keep its mark, and then macOS doesn't open it. Only Strata is
+# ever replaced.
 install: bundle
+	@if [ -e "$(DEST)" ]; then test -x "$(DEST)/Contents/MacOS/Strata" && rm -r "$(DEST)"; fi
 	ditto --hfsCompression "$(APP)" "$(DEST)"
 	codesign --verify --strict --deep "$(DEST)"
 	mkdir -p "$$(dirname "$(CLI)")"
