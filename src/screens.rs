@@ -21,12 +21,12 @@ pub fn context(icons: impl AssetSource) -> HeadlessAppContext {
 use crate::{
     app::{
         Page::{self, *},
-        Panel, Strata,
+        Panel, Receipt, Strata,
     },
     commands::{self, Cmd::*},
     demo,
     engine::{Event, Matches, Status},
-    index::Index,
+    index::{GONE, Index},
     kind::KINDS,
     known::What,
     testing,
@@ -107,6 +107,20 @@ impl Screen {
             )
         });
     }
+    fn compare(&mut self) {
+        self.update(|s, _| {
+            let before = demo::earlier();
+            let since = crate::text::days_ago(7);
+            s.changes = crate::history::differences(&s.disk, Some(&before), since);
+            s.rows = Arc::new(
+                s.changes
+                    .iter()
+                    .map(|item| item.id.unwrap_or(GONE))
+                    .collect(),
+            );
+            s.compared = Some(since);
+        });
+    }
     fn page(&mut self, p: Page) {
         self.update(|s, cx| {
             s.panel = None;
@@ -135,20 +149,62 @@ impl Screen {
 #[ignore = "Saves the rendered pages in target/screens"]
 fn every_page() {
     let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
     for (width, height) in [(760., 540.), (380., 560.), (1512., 949.), (380., 348.)] {
         let mut s = Screen::open(width, height);
         let mut a11y = TestAppContext::single();
         a11y.app = s.cx.app.clone();
         VisualTestContext::from_window(s.window.into(), &a11y).simulate_accessibility_activation();
         s.show(disk.clone(), copies.clone());
+        s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
         s.save(if height == 348. {
             "smallest"
         } else {
             "overview"
         });
+        s.page(Cleanup);
+        s.save(if height == 348. {
+            "short-cleanup"
+        } else {
+            "cleanup"
+        });
+        s.keys("cmd-a");
+        s.save(if height == 348. {
+            "short-selected"
+        } else {
+            "cleanup-selected"
+        });
+        s.keys("cmd-backspace");
+        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+        s.save(if height == 348. {
+            "short-confirm"
+        } else {
+            "cleanup-confirm"
+        });
+        s.keys("escape cmd-shift-a / t a r g e t down cmd-i");
+        s.until(|s| matches!(s.panel, Some(Panel::Details(_))));
+        s.update(|s, _| {
+            if let Some(Panel::Details(found)) = &mut s.panel {
+                found.advice = judged
+                    .advice
+                    .iter()
+                    .find(|a| a.id == found.advice.id)
+                    .unwrap()
+                    .clone();
+                found.back = disk[found.advice.id].bytes;
+            }
+        });
+        s.save(if height == 348. { "short-why" } else { "why" });
         if height == 348. {
             continue;
         }
+        s.page(Cleanup);
+        s.keys("/ d e v i c e s");
+        s.save("command");
+        s.page(Changes);
+        s.save("dates");
+        s.compare();
+        s.save("changes");
         for p in [
             Browse, Large, Cleanup, Repos, Worktrees, Duplicates, Skipped,
         ] {
@@ -201,9 +257,19 @@ fn every_page() {
             from: "/Users/sam/Downloads/old.dmg".into(),
             to: "/Users/sam/.Trash/old.dmg".into(),
             inode: 1,
-            frees: 1,
+            frees: 4_500_000_000,
         };
         s.update(|s, _| {
+            s.receipt = Some(Receipt::moved(std::slice::from_ref(&moved), moved.frees))
+        });
+        s.save("undo");
+        s.update(|s, _| s.panel = Some(Panel::Empty(vec![moved.clone()])));
+        s.save("delete-confirm");
+        s.update(|s, _| {
+            s.receipt = Some(Receipt::moved(
+                &[moved.clone(), moved.clone()],
+                moved.frees * 2,
+            ));
             s.panel = Some(Panel::Failed(crate::journal::Outcome {
                 done: vec![moved.clone(), moved],
                 failed: vec![
@@ -220,10 +286,9 @@ fn every_page() {
             }))
         });
         s.save("partial-trash");
-        let mut clean = (*disk).clone();
-        clean.suggestions.clear();
+        s.update(|s, _| s.receipt = None);
         s.show(
-            Arc::new(clean),
+            disk.clone(),
             Arc::new(Matches {
                 min: 10_000_000,
                 ..Default::default()
@@ -231,6 +296,15 @@ fn every_page() {
         );
         s.page(Cleanup);
         s.save("nothing-to-clean");
+        s.update(|s, _| s.status.judging = true);
+        s.save("judging");
+        s.update(|s, cx| {
+            let mut checking = (*judged).clone();
+            checking.weights = None;
+            s.events([Event::Judged(Arc::new(checking))], cx);
+        });
+        s.save("weighing");
+        s.update(|s, _| s.status.judging = false);
         s.page(Duplicates);
         s.save("no-duplicates");
         s.update(|s, _| s.status.search = Some((Arc::default(), 2400)));
@@ -448,10 +522,54 @@ fn trash_from_window() {
     s.keys("enter");
     s.until(|s| s.panel.is_none() && s.rows.is_empty() && s.work.is_none());
     assert!(root.join("original").exists());
-    for path in paths {
-        assert!(!path.exists());
-        fs::remove_file(trash.join(path.file_name().unwrap())).unwrap();
+    assert!(paths.iter().all(|path| !path.exists()));
+    s.keys("cmd-z");
+    s.until(|s| s.panel.is_none() && s.rows.len() == 1 && s.work.is_none());
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"replacement");
+    assert!(paths[1..].iter().all(|path| !path.exists()));
+    s.command(EmptyTrash);
+    s.until(|s| matches!(&s.panel, Some(Panel::Empty(items)) if items.len() == 2));
+    s.keys("escape");
+    for path in &paths[1..] {
+        assert!(trash.join(path.file_name().unwrap()).exists());
     }
+    s.command(EmptyTrash);
+    s.until(|s| matches!(s.panel, Some(Panel::Empty(_))));
+    s.keys("enter");
+    s.until(|s| s.panel.is_none());
+    for path in &paths[1..] {
+        assert!(!trash.join(path.file_name().unwrap()).exists());
+    }
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"replacement");
+
+    // One project loses its lockfile while the confirmation is open.
+    let cache = root
+        .join("Library/Caches")
+        .join(format!("sample-{}", std::process::id()));
+    let packages = root.join("app/node_modules");
+    let lock = root.join("app/bun.lock");
+    for folder in [&cache, &packages] {
+        fs::create_dir_all(folder).unwrap();
+        fs::write(folder.join("data"), vec![1; 2_000_000]).unwrap();
+    }
+    fs::write(&lock, "").unwrap();
+    testing::rest(&root, 30);
+    s.keys("cmd-r");
+    s.until(|s| {
+        s.judged.advice.len() == 2
+            && s.review.is_some()
+            && !s.status.judging
+            && s.status.search.is_none()
+    });
+    s.keys("cmd-3 cmd-a cmd-backspace");
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.ids.len() == 2));
+    fs::remove_file(lock).unwrap();
+    s.keys("enter");
+    s.until(|s| matches!(&s.panel, Some(Panel::Failed(outcome)) if outcome.failed.len() == 1 && outcome.failed[0].0 == packages));
+    assert!(packages.exists() && !cache.exists());
+    s.keys("escape cmd-z");
+    s.until(|s| s.panel.is_none() && s.rows.iter().any(|&id| s.disk.path(id) == cache));
+    assert_eq!(fs::metadata(cache.join("data")).unwrap().len(), 2_000_000);
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -459,27 +577,34 @@ fn trash_from_window() {
 fn accessible_choices() {
     let mut s = Screen::open(760., 540.);
     let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
     s.show(disk, copies);
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
     let mut cx = TestAppContext::single();
     cx.app = s.cx.app.clone();
     VisualTestContext::from_window(s.window.into(), &cx).simulate_accessibility_activation();
-    s.keys("down");
-    let json =
-        s.cx.update_window(s.window.into(), |_, w, _| w.debug_a11y_tree_json().unwrap())
-            .unwrap();
-    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let nodes = tree["nodes"].as_object().unwrap();
-    assert!(nodes.values().any(|n| n["aria"]["selected"] == true));
-    for node in nodes.values() {
-        let aria = &node["aria"];
-        if aria["on_action"]
-            .as_array()
-            .is_some_and(|a| a.contains(&"Click".into()))
-        {
-            assert!(
-                aria["label"].as_str().is_some_and(|s| !s.is_empty()),
-                "{aria}"
-            );
+    for keys in ["down", "cmd-3 cmd-a", "cmd-i", "escape cmd-8 down"] {
+        s.keys(keys);
+        if keys == "cmd-i" {
+            s.until(|s| matches!(s.panel, Some(Panel::Details(_))));
+        }
+        let json =
+            s.cx.update_window(s.window.into(), |_, w, _| w.debug_a11y_tree_json().unwrap())
+                .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let nodes = tree["nodes"].as_object().unwrap();
+        assert!(nodes.values().any(|n| n["aria"]["selected"] == true));
+        for node in nodes.values() {
+            let aria = &node["aria"];
+            if aria["on_action"]
+                .as_array()
+                .is_some_and(|a| a.contains(&"Click".into()))
+            {
+                assert!(
+                    aria["label"].as_str().is_some_and(|s| !s.is_empty()),
+                    "{aria}"
+                );
+            }
         }
     }
 }
@@ -604,7 +729,9 @@ fn small_files_in_an_open_folder() {
     let mut s = Screen::open(760., 540.);
     s.show(before.clone(), Arc::default());
     s.page(Folder(0));
-    s.keys("down");
+    s.keys("down cmd-i");
+    s.until(|s| matches!(&s.panel, Some(Panel::Details(details)) if details.path == root.join("letter")));
+    s.keys("escape");
     fs::write(root.join("note"), b"two").unwrap();
     let after = scan();
     let moved = after.follow(&before);
@@ -625,4 +752,95 @@ fn small_files_in_an_open_folder() {
         assert!(s.picked.ids.contains(&s.current().unwrap()));
     });
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn cleanup_keeps_tools_and_only_copies_out_of_bulk_choices() {
+    use crate::advice::Verdict;
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let mut s = Screen::open(380., 560.);
+    s.show(disk, copies);
+    s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
+    s.keys("cmd-3 cmd-a");
+    s.read(|s| {
+        assert!(s.picked.back.is_some_and(|n| n > 0 && n < s.picked.bytes));
+        assert_eq!(s.picked.back, s.review);
+        for a in &judged.advice {
+            assert_eq!(s.picked.ids.contains(&a.id), a.verdict == Verdict::Safe);
+        }
+    });
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if Some(plan.back) == s.review));
+    let mut changed = (*judged).clone();
+    changed.advice[0].verdict = Verdict::Check;
+    changed.weights = None;
+    s.update(|s, cx| s.events([Event::Judged(Arc::new(changed))], cx));
+    assert!(s.read(|s| matches!(s.panel, Some(Panel::Error(_))) && s.picked.ids.is_empty()));
+    s.keys("escape / d e v i c e s down space cmd-backspace");
+    s.read(|s| {
+        assert!(s.available(CopyCommand));
+        assert!(s.panel.is_none() && !s.available(Trash) && s.picked.ids.is_empty());
+    });
+    s.keys("cmd-k w h a t enter");
+    s.until(|s| matches!(&s.panel, Some(Panel::Details(found)) if found.advice.tool.is_some()));
+    s.keys("cmd-c");
+    let copied =
+        s.cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied, s.read(|s| s.command_text().map(str::to_owned)));
+    s.keys("escape");
+    s.page(Worktrees);
+    s.keys("cmd-a");
+    let only = judged
+        .advice
+        .iter()
+        .find(|a| a.verdict == Verdict::OnlyCopy)
+        .unwrap();
+    assert!(s.read(|s| !s.picked.ids.is_empty() && !s.picked.ids.contains(&only.id)));
+}
+
+#[test]
+fn changes_open_surviving_paths_and_skip_missing_ones() {
+    let (disk, copies) = demo::disk();
+    assert!(crate::history::differences(&disk, Some(&disk), 0).is_empty());
+    let mut s = Screen::open(380., 560.);
+    s.show(disk, copies);
+    s.keys("cmd-8");
+    let week = s.read(|s| s.rows.len());
+    s.keys("cmd-k m o n t h enter");
+    assert!(s.read(|s| s.query.period == 30 && s.rows.len() > week && s.compared.is_none()));
+    s.command(Since(1));
+    assert!(s.read(|s| s.rows.len() < week));
+    s.command(Since(7));
+    s.compare();
+    s.read(|s| {
+        assert!(s.changes.iter().any(|d| d.by() > 0));
+        assert!(
+            s.changes
+                .iter()
+                .filter(|d| d.id.is_none())
+                .all(|d| d.path.ends_with("preview.mov"))
+        );
+        assert!(s.changes.iter().any(|d| d.by() < 0));
+        assert!(
+            s.changes
+                .windows(2)
+                .all(|pair| pair[0].by().unsigned_abs() >= pair[1].by().unsigned_abs())
+        );
+    });
+    let gone = s.read(|s| s.rows.iter().position(|&id| id == GONE).unwrap());
+    s.update(|s, _| s.select(gone, false, false));
+    s.keys("enter");
+    assert!(s.read(|s| s.query.page == Changes && !s.available(Open)));
+    let (i, id) = s.read(|s| {
+        s.rows
+            .iter()
+            .copied()
+            .enumerate()
+            .find(|&(_, id)| id != GONE && s.disk[id].dir())
+            .unwrap()
+    });
+    s.update(|s, _| s.select(i, false, false));
+    s.keys("enter");
+    assert_eq!(s.read(|s| s.query.page), Folder(id));
 }

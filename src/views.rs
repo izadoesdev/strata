@@ -1,5 +1,6 @@
 //! A single list, with controls that stay in place when a scan starts or ends.
 use crate::{
+    advice::{Verdict, installer},
     app::{
         Page::{self, *},
         Sort, Strata,
@@ -8,7 +9,7 @@ use crate::{
     field::{Erase, MoveCaret},
     index::{DATA, Type},
     kind::KINDS,
-    text::{age, bytes, count, place},
+    text::{age, bytes, count, place, when},
     ui::*,
 };
 use gpui::{prelude::*, *};
@@ -71,7 +72,7 @@ impl Strata {
             let on = active == p;
             let color = if on { GOLD } else { SUB };
             let total = match p {
-                Cleanup => self.review,
+                Cleanup => self.review.unwrap_or_default(),
                 Duplicates => self.copies.extra,
                 _ => 0,
             };
@@ -83,15 +84,13 @@ impl Strata {
                     format!(
                         "{} {}",
                         bytes(total),
-                        if p == Cleanup {
-                            "to review"
-                        } else {
-                            "in copies"
-                        }
+                        if p == Cleanup { "back" } else { "in copies" }
                     )
                 } else if self.status.partial {
                     "Scanning…".into()
-                } else if p == Duplicates && self.status.search.is_some() {
+                } else if p == Duplicates && self.status.search.is_some()
+                    || p == Cleanup && self.status.judging
+                {
                     "Checking…".into()
                 } else if p == Duplicates && self.copies.min == 0 {
                     "Not checked".into()
@@ -131,7 +130,7 @@ impl Strata {
                     .min_h_0()
                     .id("sidebar")
                     .overflow_y_scroll()
-                    .children([Overview, Browse, Large, Repos].map(link))
+                    .children([Overview, Browse, Large, Repos, Changes].map(link))
                     .child(
                         small()
                             .mt(px(18.))
@@ -164,7 +163,7 @@ impl Strata {
         };
         let typing = self.editing || !self.query.text.is_empty();
         let nav = [
-            Overview, Browse, Large, Repos, Worktrees, Cleanup, Duplicates, Skipped,
+            Overview, Browse, Large, Repos, Worktrees, Changes, Cleanup, Duplicates, Skipped,
         ]
         .map(Go)
         .into_iter()
@@ -200,11 +199,13 @@ impl Strata {
             .when(!typing, |d| {
                 d.child(action(Filter, cx).child(icon(SEARCH, 17., SUB)))
             })
-            .child(menu("Size and age filters", FILTERS, cx).child(icon(
-                FILTER,
-                18.,
-                if self.query.filtered() { GOLD } else { SUB },
-            )))
+            .when(!matches!(page, Changes | Skipped), |d| {
+                d.child(menu("Size and age filters", FILTERS, cx).child(icon(
+                    FILTER,
+                    18.,
+                    if self.query.filtered() { GOLD } else { SUB },
+                )))
+            })
             .when(width > 440., |d| {
                 d.child(
                     action(Rescan, cx)
@@ -308,7 +309,8 @@ impl Strata {
                                 .px_0()
                                 .text_color(rgb(GOLD))
                                 .child(icon(Cleanup.icon(), 15., GOLD))
-                                .child(format!("Cleanup  {}", bytes(self.review))),
+                                .child("Cleanup")
+                                .when_some(self.review, |d, n| d.child(bytes(n))),
                         )
                         .child(
                             action(Go(Duplicates), cx)
@@ -380,7 +382,40 @@ impl Strata {
                 }
                 place(&self.disk.path(id))
             }
-            Cleanup | Generated => amount(self.sum, "to review"),
+            Cleanup => {
+                if self.available(Safe) {
+                    bar = bar.child(
+                        action(Safe, cx)
+                            .text_color(rgb(GOLD))
+                            .bg(rgb(0x433527))
+                            .child(Safe.info().0),
+                    );
+                }
+                if self.status.judging && !self.rows.is_empty() {
+                    "Checking what comes back…".into()
+                } else if self.available(Safe) {
+                    self.review
+                        .filter(|_| !self.query.filtered())
+                        .map_or_else(String::new, |n| format!("{} comes back", bytes(n)))
+                } else if !self.rows.is_empty() {
+                    "Nothing marked safe".into()
+                } else {
+                    String::new()
+                }
+            }
+            Changes => {
+                for cmd in PERIODS {
+                    bar = bar.child(
+                        action(cmd, cx)
+                            .text_size(px(12.))
+                            .child(cmd.info().0)
+                            .when(self.checked(cmd), |d| d.bg(rgb(SEAM)).text_color(rgb(GOLD))),
+                    );
+                }
+                self.compared
+                    .map_or_else(String::new, |time| format!("Since {}", when(time)))
+            }
+            Generated => amount(self.sum, "to review"),
             Large => amount(self.sum, "in files of 10 MB or more"),
             Category(k) => amount(self.disk.totals[k as usize], "in files"),
             Browse => self.source(),
@@ -394,7 +429,7 @@ impl Strata {
                 .font_weight(FontWeight::MEDIUM)
                 .child(info),
         );
-        if page != Skipped && !self.rows.is_empty() {
+        if self.available(sorted) && !self.rows.is_empty() {
             if width >= 650.
                 && self.query.sort != Sort::Last
                 && !matches!(page, Group(_) | Duplicates)
@@ -434,9 +469,9 @@ impl Strata {
         let id = self.rows[i];
         let chosen = self.picked.ids.contains(&id);
         let cursor = self.picked.cursor == Some(i);
-        let selected = chosen || (!self.selectable() && cursor);
+        let selected = chosen || (!self.movable(id) && cursor);
         let disk = &self.disk;
-        let cleanup = matches!(page, Cleanup | Generated);
+        let cleanup = page == Cleanup;
         let mut entry = row()
             .id(("item", i))
             .group("item")
@@ -446,6 +481,8 @@ impl Strata {
             .aria_size_of_set(self.rows.len())
             .w_full()
             .h(px(if cleanup {
+                if width < 520. { 108. } else { 88. }
+            } else if page == Generated {
                 if width < 520. { 90. } else { 68. }
             } else if matches!(page, Group(_)) {
                 65.
@@ -477,6 +514,67 @@ impl Strata {
                     s.menu(ITEM, e.position, cx);
                 }),
             );
+        if page == Changes {
+            let change = &self.changes[i];
+            let by = change.by();
+            let amount = format!(
+                "{}{}",
+                if by < 0 { "−" } else { "+" },
+                bytes(by.unsigned_abs())
+            );
+            let path = place(&change.path);
+            let name = change
+                .path
+                .file_name()
+                .map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
+            let parent = place(change.path.parent().unwrap_or(&change.path));
+            let note = if change.id.is_none() {
+                "Gone".into()
+            } else if self.compared.is_none() {
+                "Added".into()
+            } else if change.before == 0 {
+                "New".into()
+            } else {
+                format!("{} to {}", bytes(change.before), bytes(change.after))
+            };
+            let name = change
+                .what
+                .name()
+                .map_or(name.clone(), |what| format!("{what} · {name}"));
+            let label = format!("{path}, {amount}, {note}");
+            return entry
+                .aria_label(label.clone())
+                .tooltip(tip(label))
+                .child(dot(change.kind))
+                .child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            line()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_ellipsis_middle()
+                                .child(name),
+                        )
+                        .child(
+                            small()
+                                .text_ellipsis_middle()
+                                .child(format!("{note} · {parent}")),
+                        ),
+                )
+                .child(
+                    line()
+                        .flex_none()
+                        .text_color(rgb(if by < 0 { 0x67c7bf } else { GOLD }))
+                        .child(amount),
+                )
+                .child(
+                    div()
+                        .w(px(15.))
+                        .flex_none()
+                        .when(change.id.is_some(), |d| d.child(icon(RIGHT, 13., MUTED))),
+                );
+        }
         if page == Skipped {
             let (path, why) = &disk.errors[id as usize];
             let name = place(path);
@@ -550,7 +648,7 @@ impl Strata {
             }
             subtitle = note.clone() + &subtitle;
         }
-        let reason = if cleanup {
+        let reason = if page == Generated {
             n.what.known().map(|known| known.name)
         } else {
             None
@@ -560,7 +658,7 @@ impl Strata {
             place(&path),
             reason.unwrap_or("")
         );
-        entry = entry.aria_label(spoken.clone()).tooltip(tip(spoken));
+
         let glyph = if page == Duplicates {
             COPY
         } else if n.what.checkout() {
@@ -570,7 +668,7 @@ impl Strata {
         } else {
             FILE
         };
-        if self.selectable() {
+        if self.movable(id) {
             let check = button(("check", i), format!("Select {name}"))
                 .role(Role::CheckBox)
                 .aria_toggled(chosen.into())
@@ -618,6 +716,91 @@ impl Strata {
         } else {
             entry = entry.child(icon(glyph, 16., SUB));
         }
+        if cleanup {
+            let Some(advice) = self.advice(id) else {
+                return entry.aria_label(spoken);
+            };
+            let verdict = advice.verdict.name();
+            let what = n
+                .what
+                .name()
+                .or_else(|| installer(&path).then_some("Installer"))
+                .unwrap_or(n.kind.name());
+            let amount = self.alone(id).map_or_else(
+                || format!("{size} on disk"),
+                |n| format!("{} back", bytes(n)),
+            );
+            let full = place(&path);
+            let spoken = format!("{what}, {full}, {verdict}. {} {amount}", advice.why);
+            let color = match advice.verdict {
+                Verdict::Safe => GOLD,
+                Verdict::OnlyCopy => RED,
+                _ => SUB,
+            };
+            let text = col()
+                .min_w_0()
+                .flex_1()
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(
+                            line()
+                                .text_color(rgb(color))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(verdict),
+                        )
+                        .child(line().flex_1().font_weight(FontWeight::MEDIUM).child(what))
+                        .child(line().flex_none().text_size(px(12.)).child(amount)),
+                )
+                .child(small().text_ellipsis_middle().child(full))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(SUB))
+                        .whitespace_normal()
+                        .text_ellipsis()
+                        .line_clamp(if advice.tool.is_none() || width < 520. {
+                            2
+                        } else {
+                            1
+                        })
+                        .child(advice.why.clone()),
+                )
+                .when_some(advice.tool, |d, command| {
+                    d.child(
+                        button(("command", i), format!("Copy command {command}"))
+                            .px_0()
+                            .h(px(21.))
+                            .justify_start()
+                            .text_color(rgb(GOLD))
+                            .text_size(px(12.))
+                            .child(icon(COPY, 13., GOLD))
+                            .child(line().child(command))
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                cx.stop_propagation();
+                                cx.write_to_clipboard(ClipboardItem::new_string(command.into()));
+                            })),
+                    )
+                });
+            return entry
+                .aria_label(spoken.clone())
+                .tooltip(tip(spoken))
+                .child(text)
+                .child(
+                    button(("explain", i), Why.info().0)
+                        .px_0()
+                        .w(px(18.))
+                        .child(icon(INFO, 15., MUTED))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            s.explain(id, cx);
+                            cx.notify();
+                        })),
+                );
+        }
+        entry = entry.aria_label(spoken.clone()).tooltip(tip(spoken));
         let content = col()
             .flex_1()
             .min_w_0()
@@ -702,7 +885,9 @@ impl Strata {
                 Category(k) if self.disk.small[k as usize].0 > 0 => {
                     ("All files here are under 1 MB", Some(Go(Browse)))
                 }
+                Cleanup if self.status.judging => ("Checking what can go…", None),
                 Cleanup | Generated => ("Nothing to clean up", None),
+                Changes => ("No changes found", None),
                 Duplicates if self.status.search.is_some() => ("Comparing files…", None),
                 Duplicates if self.copies.min == 0 => ("Check for duplicates", Some(Recheck)),
                 Duplicates if self.copies.stopped => ("Check stopped", Some(Recheck)),
@@ -754,11 +939,11 @@ impl Strata {
             .text_size(px(12.));
         let picked = self.picked.ids.len();
         if picked > 0 {
-            let summary = format!(
-                "{} selected · {}",
-                count(picked as u64),
-                bytes(self.picked.bytes)
+            let amount = self.picked.back.map_or_else(
+                || format!("{} on disk", bytes(self.picked.bytes)),
+                |n| format!("{} back", bytes(n)),
             );
+            let summary = format!("{} selected · {amount}", count(picked as u64));
             bar = bar
                 .child(action(Clear, cx).px(px(4.)).child(icon(CROSS, 14., SUB)))
                 .child(
@@ -769,7 +954,7 @@ impl Strata {
                         .flex_1()
                         .child(summary),
                 );
-            if self.available(Review) {
+            if self.available(Review) && self.query.page != Cleanup {
                 bar = bar.child(
                     action(Review, cx)
                         .text_color(rgb(GOLD))
@@ -782,7 +967,7 @@ impl Strata {
                     d.child(action(Stop, cx).text_color(rgb(GOLD)).child("Stop"))
                 })
                 .child(menu("Selection actions", ITEM, cx).child(icon(MORE, 17., SUB)))
-                .when(self.available(Reveal), |d| {
+                .when(width > 440. && self.available(Reveal), |d| {
                     d.child(
                         action(Reveal, cx)
                             .child(icon(SEARCH, 15., SUB))
@@ -795,9 +980,27 @@ impl Strata {
                             .bg(rgb(0x382525))
                             .text_color(rgb(RED))
                             .child(icon(BIN, 15., RED))
-                            .when(width > 410., |d| d.child("Trash…")),
+                            .child("Trash…"),
                     )
                 });
+        }
+        if let Some(receipt) = &self.receipt {
+            return bar
+                .h(px(if width < 570. { 62. } else { 46. }))
+                .child(
+                    div()
+                        .id("receipt")
+                        .role(Role::Status)
+                        .aria_label(receipt.message.clone())
+                        .min_w_0()
+                        .whitespace_normal()
+                        .flex_1()
+                        .child(receipt.message.clone()),
+                )
+                .when(receipt.undo.is_some(), |d| {
+                    d.child(action(Undo, cx).text_color(rgb(GOLD)).child("Undo"))
+                })
+                .child(action(Dismiss, cx).child(icon(CROSS, 14., SUB)));
         }
         let status = if let Some(e) = &self.failure {
             e.clone()
@@ -840,7 +1043,7 @@ impl Strata {
             format!("{} items", count(self.rows.len() as u64))
         };
         bar = bar
-            .when(self.available(All), |d| {
+            .when(self.query.page != Cleanup && self.available(All), |d| {
                 d.child(action(All, cx).text_color(rgb(SUB)).child("Select all"))
             })
             .child(
@@ -894,6 +1097,22 @@ impl Render for Strata {
         }
         if !self.disk.is_empty() || self.query.page == Skipped {
             body = body.child(self.tools(width, cx).id("tools"));
+        }
+        if self.query.page == Changes && self.compared.is_none() && self.work.is_none() {
+            let note = match self.query.period {
+                1 => "No earlier scan. Showing what was made in the last day.",
+                7 => "No earlier scan. Showing what was made this week.",
+                _ => "No earlier scan. Showing what was made this month.",
+            };
+            body = body.child(
+                small()
+                    .id("dates")
+                    .role(Role::Status)
+                    .aria_label(note)
+                    .px(px(18.))
+                    .pb(px(6.))
+                    .child(note),
+            );
         }
         if self.query.days > 0 || self.query.min > 0 {
             body = body.child(

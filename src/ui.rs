@@ -1,5 +1,5 @@
 use crate::{
-    app::{Page, Panel, Strata},
+    app::{Details, Page, Panel, Strata},
     commands::{Cmd, Cmd::*},
     kind::Kind,
     text::{bytes, place, usage_note},
@@ -82,6 +82,7 @@ impl Page {
         match self {
             Overview => "M4 20V12H7V20ZM11 20V4H14V20ZM18 20V8H21V20Z",
             Large => FILE,
+            Changes => "M3 12A9 9 0 1 1 6 19M3 6V12H9M12 7V12L16 14",
             Repos | Worktrees => CODE,
             Duplicates | Group(_) => COPY,
             Cleanup | Generated => {
@@ -258,7 +259,7 @@ impl Strata {
             .when(i == cursor, |d| {
                 d.aria_active_descendant().bg(rgb(0x414146))
             })
-            .when(c == Trash, |d| d.text_color(rgb(RED)))
+            .when(matches!(c, Trash | EmptyTrash), |d| d.text_color(rgb(RED)))
             .child(
                 row()
                     .w(px(16.))
@@ -335,6 +336,101 @@ impl Strata {
             .when(items > 0, |d| d.child(choices))
     }
 
+    fn explanation(
+        &self,
+        details: &Details,
+        size: Size<Pixels>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let advice = &details.advice;
+        let mut facts = vec![
+            ("Location", place(&details.path)),
+            (advice.verdict.name(), advice.why.clone()),
+        ];
+        if let Some(path) = &details.part_of {
+            facts.push(("Part of", place(path)));
+        }
+        if let Some(path) = &details.project {
+            facts.push(("Project", place(path)));
+        }
+        facts.push((
+            "In use by",
+            details
+                .used_by
+                .clone()
+                .unwrap_or_else(|| "No app found".into()),
+        ));
+        facts.push((
+            "Comes back",
+            format!("{} after you empty the Trash", bytes(details.back)),
+        ));
+        if let Some(command) = advice.tool {
+            facts.push(("Clean with", command.into()));
+        }
+        if let Some(command) = &advice.back {
+            facts.push(("Get it back", command.clone()));
+        }
+        let label = format!("What is this? {}", details.what);
+        panel()
+            .id("details")
+            .role(Role::Dialog)
+            .aria_label(label.clone())
+            .w((size.width - px(30.)).min(px(490.)))
+            .max_h(size.height - px(24.))
+            .p(px(18.))
+            .gap(px(13.))
+            .child(
+                line()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(details.what.clone()),
+            )
+            .child(
+                col()
+                    .id("facts")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.detail_scroll)
+                    .gap(px(11.))
+                    .children(facts.into_iter().enumerate().map(|(i, (name, text))| {
+                        row()
+                            .id(("fact", i))
+                            .role(Role::Label)
+                            .aria_label(format!("{name}, {text}"))
+                            .items_start()
+                            .flex_none()
+                            .gap(px(10.))
+                            .child(
+                                small()
+                                    .flex_none()
+                                    .w(px(88.))
+                                    .text_color(rgb(if i == 1 { GOLD } else { MUTED }))
+                                    .child(name),
+                            )
+                            .child(div().flex_1().min_w_0().whitespace_normal().child(text))
+                    })),
+            )
+            .child(
+                row()
+                    .justify_end()
+                    .gap(px(8.))
+                    .when(self.command_text().is_some(), |d| {
+                        d.child(
+                            action(CopyCommand, cx)
+                                .text_color(rgb(GOLD))
+                                .child("Copy command"),
+                        )
+                    })
+                    .child(
+                        action(Cancel, cx)
+                            .aria_label("Done")
+                            .bg(rgb(0x414146))
+                            .px(px(14.))
+                            .child("Done"),
+                    ),
+            )
+    }
+
     pub fn overlay(&self, size: Size<Pixels>, cx: &Context<Self>) -> Option<Div> {
         let state = self.panel.as_ref()?;
         let shade = row()
@@ -351,6 +447,9 @@ impl Strata {
             );
         match state {
             Panel::Menu(_, at) => return Some(shade.child(self.options(Some(*at), size, cx))),
+            Panel::Details(details) => {
+                return Some(shade.child(self.explanation(details, size, cx)));
+            }
             Panel::Palette => return Some(shade.child(self.options(None, size, cx))),
             _ => {}
         }
@@ -360,29 +459,51 @@ impl Strata {
                 usage_note(&self.disk, self.disk.startup_used()?),
                 0,
             ),
-            Panel::Confirm(ids, total) => (
+            Panel::Looking(path) => ("Looking into this…".into(), place(path), 0),
+            Panel::Confirm(plan) => {
+                let n = plan.ids.len();
+                let what = if n == 1 {
+                    "1 item".into()
+                } else {
+                    format!("{n} items")
+                };
+                let mut detail =
+                    format!("{} comes back when you empty the Trash.", bytes(plan.back));
+                if plan.ids.iter().any(|&id| {
+                    self.advice(id)
+                        .is_some_and(|a| a.verdict == crate::advice::Verdict::OnlyCopy)
+                }) {
+                    detail.push_str(" At least one item has no other copy.");
+                }
+                (format!("Move {what} to the Trash?"), detail, n)
+            }
+            Panel::Empty(items) => (
+                "Delete for good?".into(),
                 format!(
-                    "Move {} to the Trash?",
-                    if ids.len() == 1 {
-                        "1 item".into()
-                    } else {
-                        format!("{} items", ids.len())
-                    }
+                    "Only what Strata moved to the Trash, about {}. You can’t undo this.",
+                    bytes(items.iter().map(|item| item.frees).sum())
                 ),
-                format!("{} selected. Shared space may stay in use.", bytes(*total)),
-                ids.len(),
+                items.len(),
             ),
             Panel::Failed(m) => (
-                format!("{} moved · {} failed", m.done.len(), m.failed.len()),
-                "These items couldn’t be moved.".into(),
+                format!("{} left in place", m.failed.len()),
+                self.receipt.as_ref().map_or_else(
+                    || "Nothing changed.".into(),
+                    |receipt| receipt.message.clone(),
+                ),
                 m.failed.len(),
             ),
             Panel::Error(e) => ("Can’t finish this action".into(), e.clone(), 0),
             Panel::Planning => ("Checking your selection…".into(), String::new(), 0),
-            Panel::Moving => ("Moving to the Trash…".into(), String::new(), 0),
+            Panel::Moving(label) => ((*label).into(), String::new(), 0),
             _ => unreachable!(),
         };
-        let confirm = matches!(state, Panel::Confirm(..));
+        let confirm = matches!(state, Panel::Confirm(_) | Panel::Empty(_));
+        let accept = if matches!(state, Panel::Empty(_)) {
+            "Delete for good"
+        } else {
+            "Move to Trash"
+        };
         let mut dialog = panel()
             .id("dialog")
             .role(Role::Dialog)
@@ -413,8 +534,16 @@ impl Strata {
                     cx.processor(move |s, r: std::ops::Range<usize>, _, _| {
                         r.map(|i| {
                             let (path, note) = match &s.panel {
-                                Some(Panel::Confirm(plan, _)) => {
-                                    (s.disk.path(plan[i]), bytes(s.disk[plan[i]].bytes))
+                                Some(Panel::Empty(items)) => {
+                                    (items[i].from.clone(), bytes(items[i].frees))
+                                }
+                                Some(Panel::Confirm(plan)) => {
+                                    let id = plan.ids[i];
+                                    let amount = s.alone(id).map_or_else(
+                                        || format!("{} on disk", bytes(s.disk[id].bytes)),
+                                        |n| format!("{} back", bytes(n)),
+                                    );
+                                    (s.disk.path(id), amount)
                                 }
                                 Some(Panel::Failed(m)) => m.failed[i].clone(),
                                 _ => unreachable!(),
@@ -442,19 +571,25 @@ impl Strata {
                         .collect::<Vec<_>>()
                     }),
                 )
-                .h((size.height - px(185.)).min(px(48. * n.min(7) as f32)))
+                .track_scroll(&self.menu_scroll)
+                .h((size.height - px(212.)).min(px(48. * n.min(7) as f32)))
                 .bg(rgb(SIDE))
                 .px(px(7.)),
             );
         }
         Some(
-            shade.child(dialog.when(!matches!(state, Panel::Moving), |d| {
+            shade.child(dialog.when(!matches!(state, Panel::Moving(_)), |d| {
                 d.child(
                     row()
                         .justify_end()
                         .gap(px(8.))
+                        .when(
+                            matches!(state, Panel::Failed(_))
+                                && self.receipt.as_ref().is_some_and(|r| r.undo.is_some()),
+                            |d| d.child(action(Undo, cx).text_color(rgb(GOLD)).child("Undo")),
+                        )
                         .child(action(Cancel, cx).bg(rgb(0x414146)).px(px(14.)).child(
-                            if confirm || matches!(state, Panel::Planning) {
+                            if confirm || matches!(state, Panel::Planning | Panel::Looking(_)) {
                                 "Cancel"
                             } else {
                                 "Done"
@@ -463,9 +598,9 @@ impl Strata {
                         .when(confirm, |d| {
                             d.child(
                                 action(Accept, cx)
-                                    .aria_label("Move to Trash")
+                                    .aria_label(accept)
                                     .bg(rgb(0xb63830))
-                                    .child("Move to Trash"),
+                                    .child(accept),
                             )
                         }),
                 )

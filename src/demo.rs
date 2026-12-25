@@ -1,6 +1,7 @@
 //! A made-up disk, so that pictures of the window show every kind of thing there is to find.
 use crate::{
-    engine::Matches,
+    advice::{Advice, Judge, Verdict, safe},
+    engine::{Judged, Matches},
     index::{BLOCK, DATA, Index, LISTED, Node, Type},
     kind::{self, Kind},
     known::{Signs, What},
@@ -138,9 +139,13 @@ impl Item {
 
 /// The startup disk of someone who writes code, and the files on it that are the same.
 pub fn disk() -> (Arc<Index>, Arc<Matches>) {
+    sample(PLACES)
+}
+
+fn sample(places: &str) -> (Arc<Index>, Arc<Matches>) {
     let mut system = Item::new(Type::Folder);
     let mut data = Item::new(Type::Folder);
-    for line in PLACES.trim().lines() {
+    for line in places.trim().lines() {
         let mut parts = line.splitn(4, ' ');
         let [megabytes, idle, files, place] = [(); 4].map(|()| parts.next().unwrap());
         let (what, place) = match place.split_once(':') {
@@ -212,7 +217,12 @@ fn build(roots: [(&str, Item); 2]) -> Index {
         let path = folder.join(&name);
         let mut what = item.what;
         if item.ty == Type::Folder && what == What::NOTHING && plain {
-            what = What::at(&path, Signs::ANY);
+            let beside = if name == "target" {
+                Signs::ANY
+            } else {
+                Signs::default()
+            };
+            what = What::at(&path, beside);
         }
         let kind = match item.ty {
             Type::Folder if what.known().is_some() => what.known().unwrap().kind,
@@ -236,7 +246,11 @@ fn build(roots: [(&str, Item); 2]) -> Index {
             parent,
             name: index.names.len() as u32,
             changed,
-            created: changed,
+            created: if item.ty == Type::Folder {
+                changed - 365 * 86_400
+            } else {
+                changed
+            },
             copied: if copied {
                 (item.bytes / BLOCK) as u32
             } else {
@@ -255,4 +269,63 @@ fn build(roots: [(&str, Item); 2]) -> Index {
         }
     }
     index
+}
+
+pub fn earlier() -> Arc<Index> {
+    let places = PLACES
+        .replace("38400 0 1", "17900 8 1")
+        .replace("4900 2 61000", "2300 10 24000")
+        .replace("6100 0 88000", "8100 10 95000")
+        .replace(
+            "8900 12 5300 ~/.Trash/",
+            "8900 12 5300 ~/.Trash/\n9600 21 1 ~/Downloads/preview.mov",
+        );
+    sample(&places).0
+}
+
+/// Two checkouts with different Git histories, plus ordinary caches and tools.
+pub fn judged(index: &Index) -> Arc<Judged> {
+    let id = |name: &str| find(index, &Path::new("/Users/sam").join(name));
+    let judge = Judge::new(index, None);
+    let mut advice = [
+        "Library/Caches/Google",
+        ".cargo/registry",
+        ".npm/_cacache",
+        "Library/Developer/CoreSimulator/Devices",
+        "Library/Caches/ms-playwright",
+        "Downloads/Blender-5.0.1-macos-arm64.dmg",
+    ]
+    .map(|name| judge.one(id(name)))
+    .to_vec();
+    advice.push(Advice {
+        back: Some("cargo build".into()),
+        ..Advice::new(
+            id("Dev/ember/target"),
+            Verdict::Check,
+            "You worked on this project 2 days ago.",
+        )
+    });
+    advice.push(Advice {
+        back: Some("git worktree add ../billing-fix billing-fix".into()),
+        ..Advice::new(id("Dev/atlas.worktrees/billing-fix"), Verdict::Safe,
+            "Unchanged for 47 days. Everything is committed, and “billing-fix” stays in the repository.")
+    });
+    advice.push(Advice::new(
+        id("Dev/atlas.worktrees/search-rewrite"),
+        Verdict::OnlyCopy,
+        "3 changes aren’t committed.",
+    ));
+    advice.sort_by_key(|a| (a.verdict, index[a.id].rank()));
+    let own: Vec<_> = safe(&advice)
+        .iter()
+        .map(|a| index[a.id].bytes - index[a.id].copied())
+        .collect();
+    let weights = serde_json::from_value(serde_json::json!({
+        "own": own, "around": vec![None::<u32>; own.len()], "together": []
+    }))
+    .unwrap();
+    Arc::new(Judged {
+        advice,
+        weights: Some(weights),
+    })
 }

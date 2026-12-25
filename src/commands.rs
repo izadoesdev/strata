@@ -6,9 +6,9 @@ use crate::{
     },
     engine::{AUTO_MIN, Order},
     field::*,
-    index::LISTED,
+    index::{GONE, LISTED},
     kind::KINDS,
-    mac, trash,
+    mac,
 };
 use gpui::{prelude::*, *};
 use std::path::PathBuf;
@@ -34,6 +34,13 @@ pub enum Cmd {
     Open,
     Focus,
     Trash,
+    Why,
+    CopyCommand,
+    Safe,
+    Undo,
+    EmptyTrash,
+    Dismiss,
+    Since(u32),
     Back,
     Keep,
     Review,
@@ -59,10 +66,24 @@ pub enum Cmd {
     Hide,
 }
 use Cmd::*;
-pub const PAGES: [Page; 7] = [
-    Overview, Browse, Cleanup, Duplicates, Large, Worktrees, Repos,
+pub const PAGES: [Page; 8] = [
+    Overview, Browse, Cleanup, Duplicates, Large, Worktrees, Repos, Changes,
 ];
-pub const ITEM: &[Cmd] = &[Open, Reveal, Copy, Focus, Review, Keep, All, Clear, Trash];
+pub const PERIODS: [Cmd; 3] = [Since(1), Since(7), Since(30)];
+pub const ITEM: &[Cmd] = &[
+    Open,
+    Why,
+    Reveal,
+    Copy,
+    CopyCommand,
+    Focus,
+    Review,
+    Keep,
+    Safe,
+    All,
+    Clear,
+    Trash,
+];
 pub const FILTERS: &[Cmd] = &[
     Minimum(100_000_000),
     Minimum(1_000_000_000),
@@ -73,9 +94,10 @@ pub const FILTERS: &[Cmd] = &[
 pub const SORTS: &[Cmd] = &[By(Sort::Size), By(Sort::Last), By(Sort::Name)];
 pub const CHECKS: &[Cmd] = &[Check(AUTO_MIN), Check(LISTED), Check(1), Automatic, Recheck];
 const FILE: &[Cmd] = &[
-    Choose, Startup, Rescan, Stop, Recheck, Automatic, Open, Focus, Review, Reveal, Trash, Close,
+    Choose, Startup, Rescan, Stop, Recheck, Automatic, Open, Focus, Review, Reveal, Why, Trash,
+    EmptyTrash, Close,
 ];
-const EDIT: &[Cmd] = &[Filter, All, Clear, Keep, Copy, Cut, Paste];
+const EDIT: &[Cmd] = &[Undo, Filter, All, Clear, Keep, Copy, Cut, Paste];
 const NAV: &[Cmd] = &[
     Next, Prev, ExtendUp, ExtendDown, Toggle, Left, Right, Accept, Cancel,
 ];
@@ -89,6 +111,7 @@ impl Page {
             Category(k) => k.name(),
             Large => "Large files",
             Cleanup => "Cleanup",
+            Changes => "Changes",
             Generated => "Generated files",
             Repos => "Repositories",
             Worktrees => "Worktrees",
@@ -106,7 +129,7 @@ impl Cmd {
                 p.title(),
                 PAGES.iter().position(|&a| a == p).map_or("", |i| {
                     [
-                        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7",
+                        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
                     ][i]
                 }),
             ),
@@ -129,6 +152,15 @@ impl Cmd {
             Open => ("Open selection", "cmd-down"),
             Focus => ("Scan this folder", ""),
             Trash => ("Move to Trash…", "cmd-backspace"),
+            Why => ("What is this?", "cmd-i"),
+            CopyCommand => ("Copy command", ""),
+            Safe => ("Select all safe", ""),
+            Undo => ("Undo last move to the Trash", "cmd-z"),
+            EmptyTrash => ("Delete for good what Strata moved to the Trash…", ""),
+            Dismiss => ("Dismiss", ""),
+            Since(1) => ("Day", ""),
+            Since(7) => ("Week", ""),
+            Since(_) => ("Month", ""),
             Back => ("Back", "cmd-["),
             Keep => ("Select all but newest", ""),
             Review => ("Review generated files", "cmd-shift-g"),
@@ -229,16 +261,26 @@ pub fn init(cx: &mut App) {
 
 impl Strata {
     pub fn selectable(&self) -> bool {
-        !matches!(self.query.page, Skipped | Duplicates)
+        !matches!(self.query.page, Skipped | Duplicates | Changes)
     }
     pub fn available(&self, cmd: Cmd) -> bool {
         let one = self
             .current()
-            .filter(|id| !self.selectable() || self.picked.ids.contains(id));
+            .filter(|&id| id != GONE && (!self.movable(id) || self.picked.ids.contains(&id)));
         let any = !self.picked.ids.is_empty();
-        let folder = one.is_some_and(|id| self.selectable() && self.disk[id].dir());
+        let folder = one.is_some_and(|id| self.query.page != Skipped && self.disk[id].dir());
         match cmd {
             Open | Reveal => one.is_some(),
+            Why => one.is_some() || matches!(self.query.page, Folder(_)),
+            CopyCommand => self.command_text().is_some(),
+            Since(_) => self.query.page == Changes,
+            Safe => {
+                self.query.page == Cleanup
+                    && self.rows.first().is_some_and(|&id| {
+                        self.advice(id)
+                            .is_some_and(|a| a.verdict == crate::advice::Verdict::Safe)
+                    })
+            }
             Copy => any || one.is_some(),
             Focus => folder,
             Review => {
@@ -249,16 +291,20 @@ impl Strata {
             Keep => matches!(self.query.page, Group(_)) && self.newest.is_some(),
             Trash => any && !self.status.partial,
             Clear => any,
-            All => self.selectable() && !self.rows.is_empty(),
+            All => {
+                self.selectable()
+                    && !self.rows.is_empty()
+                    && (self.query.page != Cleanup || self.available(Safe))
+            }
             Back => !self.history.is_empty(),
             Stop => self.status.scan.is_some() || self.status.search.is_some(),
             Check(1) if self.disk.keep > 1 => false,
             Recheck | Check(_) => !self.disk.is_empty() && self.status.scan.is_none(),
             Rescan | Automatic => self.status.scan.is_none(),
             Usage => self.disk.startup_used().is_some(),
-            Idle(_) | Minimum(_) => self.query.page != Skipped,
+            Idle(_) | Minimum(_) => !matches!(self.query.page, Skipped | Changes),
             Reset => self.query.filtered() || self.editing,
-            By(_) => self.query.page != Skipped,
+            By(_) => !matches!(self.query.page, Skipped | Cleanup | Changes),
             _ => true,
         }
     }
@@ -266,6 +312,7 @@ impl Strata {
     pub fn checked(&self, c: Cmd) -> bool {
         match c {
             Automatic => self.auto,
+            Since(days) => self.query.period == days,
             Check(n) => n == self.check_min(),
             Minimum(n) => self.query.min == n,
             Idle(n) => self.query.days == n,
@@ -290,12 +337,17 @@ impl Strata {
         let text = self.search.to_lowercase();
         ITEM.iter()
             .copied()
-            .chain([Filter, Back, Stop])
+            .chain([Filter, Back, Stop, Undo, EmptyTrash])
+            .chain(PERIODS)
             .chain(PAGES.map(Go))
             .chain([Go(Skipped), Choose, Startup, Rescan, Settings, Usage])
             .chain(CHECKS.iter().chain(SORTS).chain(FILTERS).copied())
             .chain(KINDS.map(|k| Go(Category(k))))
-            .filter(|&c| self.available(c) && c.info().0.to_lowercase().contains(&text))
+            .filter(|&c| {
+                !(c == All && self.query.page == Cleanup)
+                    && self.available(c)
+                    && c.info().0.to_lowercase().contains(&text)
+            })
             .collect()
     }
 
@@ -303,7 +355,7 @@ impl Strata {
         let items: Vec<_> = items
             .iter()
             .copied()
-            .filter(|&c| self.available(c))
+            .filter(|&c| !(c == All && self.query.page == Cleanup) && self.available(c))
             .collect();
         if !items.is_empty() {
             self.editing = false;
@@ -328,6 +380,16 @@ impl Strata {
         }
     }
 
+    pub fn command_text(&self) -> Option<&str> {
+        if let Some(Panel::Details(details)) = &self.panel {
+            return details.advice.tool.or(details.advice.back.as_deref());
+        }
+        if self.query.page == Skipped {
+            return None;
+        }
+        self.advice(self.current()?)?.tool
+    }
+
     fn edit(&mut self, cmd: Cmd, cx: &mut Context<Self>) -> bool {
         if !self.typing() {
             return false;
@@ -339,6 +401,7 @@ impl Strata {
         };
         match cmd {
             All => field.select_all(),
+            Undo => {}
             Copy | Cut => {
                 if !field.selected().is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(field.selected().to_owned()));
@@ -362,7 +425,7 @@ impl Strata {
         match cmd {
             Hide => return cx.hide(),
             Minimize => return w.minimize_window(),
-            Quit | Close if matches!(self.panel, Some(Panel::Moving)) => return,
+            Quit | Close if matches!(self.panel, Some(Panel::Moving(_))) => return,
             Quit => return cx.quit(),
             Close => return w.remove_window(),
             _ => {}
@@ -371,7 +434,7 @@ impl Strata {
             return;
         }
         if self.panel.is_some() {
-            if matches!(self.panel, Some(Panel::Moving)) {
+            if matches!(self.panel, Some(Panel::Moving(_))) {
                 return;
             }
             if cmd == Cancel || cmd == Palette && matches!(self.panel, Some(Panel::Palette)) {
@@ -379,7 +442,40 @@ impl Strata {
                 self.operation = None;
                 return;
             }
-            if matches!(self.panel, Some(Panel::Confirm(..))) {
+            if matches!(self.panel, Some(Panel::Failed(_)))
+                && cmd == Undo
+                && self.receipt.as_ref().is_some_and(|r| r.undo.is_some())
+            {
+                self.undo(cx);
+                return;
+            }
+            if matches!(self.panel, Some(Panel::Details(_))) {
+                if matches!(cmd, Copy | CopyCommand)
+                    && let Some(text) = self.command_text()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+                if matches!(cmd, Next | Prev) {
+                    let mut offset = self.detail_scroll.offset();
+                    offset.y += px(if cmd == Next { -48. } else { 48. });
+                    self.detail_scroll.set_offset(offset);
+                }
+            }
+            if matches!(cmd, Next | Prev) {
+                let count = match &self.panel {
+                    Some(Panel::Confirm(plan)) => plan.ids.len(),
+                    Some(Panel::Empty(items)) => items.len(),
+                    Some(Panel::Failed(outcome)) => outcome.failed.len(),
+                    _ => 0,
+                };
+                if count > 0 {
+                    self.menu_index = step(self.menu_index, cmd == Next, count);
+                    self.menu_scroll
+                        .scroll_to_item(self.menu_index, ScrollStrategy::Top);
+                    return;
+                }
+            }
+            if matches!(self.panel, Some(Panel::Confirm(..) | Panel::Empty(_))) {
                 if cmd == Accept {
                     self.confirm(cx);
                 }
@@ -388,6 +484,7 @@ impl Strata {
             if !matches!(self.panel, Some(Panel::Menu(..) | Panel::Palette)) {
                 if cmd == Accept {
                     self.panel = None;
+                    self.operation = None;
                 }
                 return;
             }
@@ -470,10 +567,34 @@ impl Strata {
             Review => self.go(Generated, cx),
             Back | Left => self.back(cx),
             Cancel if !self.picked.ids.is_empty() => self.picked = Default::default(),
+            Cancel if self.receipt.is_some() => self.receipt = None,
             Cancel if typing || self.query.filtered() => self.run(Reset, w, cx),
             Cancel => self.back(cx),
             Usage => self.panel = Some(Panel::Usage),
-            All => self.select_all(None),
+            All | Safe => self.select_all(None),
+            Dismiss => self.receipt = None,
+            Since(days) => {
+                self.query.period = days;
+                self.refilter(cx);
+            }
+            Why => match (self.current(), self.query.page) {
+                (Some(id), Skipped) => {
+                    let (path, why) = &self.disk.errors[id as usize];
+                    self.panel = Some(Panel::Error(format!(
+                        "{} · {why}",
+                        crate::text::place(path)
+                    )));
+                }
+                (Some(id), _) | (None, Folder(id)) => self.explain(id, cx),
+                _ => {}
+            },
+            CopyCommand => {
+                if let Some(text) = self.command_text() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_owned()));
+                }
+            }
+            Undo => self.undo(cx),
+            EmptyTrash => self.check_trash(cx),
             Keep => self.select_all(self.newest),
             Clear => self.picked = Default::default(),
             Next | Prev | ExtendUp | ExtendDown if !self.rows.is_empty() => {
@@ -499,6 +620,9 @@ impl Strata {
             }
             Open | Accept | Right | Reveal | Focus => {
                 if let Some(id) = self.current().or_else(|| self.rows.first().copied()) {
+                    if id == GONE {
+                        return;
+                    }
                     match (cmd, self.query.page) {
                         (Focus, _) => self.order(Order::Open(vec![self.path(id)])),
                         (Reveal, _) | (_, Skipped) => cx.reveal_path(&self.path(id)),
@@ -558,52 +682,6 @@ impl Strata {
             }
             _ => {}
         }
-    }
-
-    fn plan(&mut self, cx: &mut Context<Self>) {
-        let (disk, copies, rows) = (self.disk.clone(), self.copies.clone(), self.rows.clone());
-        let selected = self.picked.ids.clone();
-        self.panel = Some(Panel::Planning);
-        self.operation = Some(cx.spawn(async move |this, cx| {
-            let plan = smol::unblock(move || {
-                let ids = rows
-                    .iter()
-                    .copied()
-                    .filter(|id| selected.contains(id))
-                    .collect::<Vec<_>>();
-                match trash::plan(&disk, &copies, &ids) {
-                    Ok(plan) => {
-                        let total = plan.iter().map(|&i| disk[i].bytes).sum();
-                        Panel::Confirm(plan, total)
-                    }
-                    Err(e) => Panel::Error(e.into()),
-                }
-            })
-            .await;
-            this.update(cx, |s, cx| {
-                s.panel = Some(plan);
-                cx.notify();
-            })
-            .ok();
-        }));
-    }
-
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        let Some(Panel::Confirm(plan, _)) = self.panel.take() else {
-            return;
-        };
-        let (disk, copies) = (self.disk.clone(), self.copies.clone());
-        self.panel = Some(Panel::Moving);
-        self.operation = Some(cx.spawn(async move |this, cx| {
-            let mut moved = smol::unblock(move || trash::move_all(&disk, &copies, &plan)).await;
-            this.update(cx, |s, cx| {
-                s.order(Order::Refresh(std::mem::take(&mut moved.changes)));
-                s.panel = (!moved.failed.is_empty()).then_some(Panel::Failed(moved));
-                s.picked = Default::default();
-                cx.notify();
-            })
-            .ok();
-        }));
     }
 }
 
