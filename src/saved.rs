@@ -310,7 +310,7 @@ fn decode(mut data: Bytes, roots: &[Root]) -> Option<Index> {
         };
         let kind = *KINDS.get(part(4) as usize)?;
         let ty = *TYPES.get(part(3) as usize)?;
-        let unread = part(1) as u8 * UNREAD | part(1) as u8 * ELSEWHERE;
+        let unread = (part(1) as u8 * UNREAD) | (part(1) as u8 * ELSEWHERE);
         let what = match part(1) {
             0 => What::NOTHING,
             _ => What::from_number(*data.take(1)?.first()?)?,

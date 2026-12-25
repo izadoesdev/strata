@@ -230,7 +230,7 @@ mod tests {
         // Something new is where one of them was.
         fs::create_dir_all(&third.from).unwrap();
         let outcome = journal.undo(journal.last());
-        assert_eq!(outcome.done, [second.clone()]);
+        assert_eq!(outcome.done, std::slice::from_ref(&second));
         assert_eq!(outcome.failed[0].1, "Something else is there now.");
         assert_eq!(fs::read(second.from.join("inside/file")).unwrap(), b"b");
         assert_eq!(journal.all(), [first.clone(), third.clone()]);
@@ -238,7 +238,7 @@ mod tests {
         // Someone took it out of the Trash, and something else has its name now.
         fs::rename(&third.to, root.join("elsewhere")).unwrap();
         fs::create_dir_all(&third.to).unwrap();
-        assert_eq!(journal.last(), [first.clone()]);
+        assert_eq!(journal.last(), std::slice::from_ref(&first));
         assert!(journal.empty(vec![third.clone()]).done.is_empty() && third.to.exists());
 
         // Folders that nobody may change can still be deleted.

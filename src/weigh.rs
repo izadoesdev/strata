@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::HashMap,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -29,33 +29,34 @@ const WORTH_ASKING: u64 = 1_000_000;
 /// What comes back for any choice from things that were weighed together.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Weights {
-    /// What each gives back by itself.
-    alone: Vec<u64>,
+    /// Space that only each of them has.
+    own: Vec<u64>,
     /// Space that several of them share with nothing else, so all of them have to go.
     together: Vec<(Box<[u32]>, u64)>,
+    /// The closest one around each, which takes it along.
+    around: Vec<Option<u32>>,
 }
 
 impl Weights {
     /// What this one gives back by itself, if it was weighed.
     pub fn alone(&self, item: usize) -> Option<u64> {
-        self.alone.get(item).copied()
+        (item < self.own.len()).then(|| self.back(|chosen| chosen == item))
     }
 
     /// What these give back together.
     pub fn back(&self, chosen: impl Fn(usize) -> bool) -> u64 {
-        let alone = self.alone.iter().enumerate();
-        let alone = alone
-            .filter(|&(item, _)| chosen(item))
-            .map(|(_, back)| back);
+        let around = |item: &u32| self.around[*item as usize];
+        let goes = |item| std::iter::successors(Some(item), around).any(|i| chosen(i as usize));
+        let goes: Vec<bool> = (0..self.own.len() as u32).map(goes).collect();
+        let own = self.own.iter().zip(&goes).filter(|&(_, &goes)| goes);
         let together = self.together.iter();
-        let together =
-            together.filter(|(items, _)| items.iter().all(|&item| chosen(item as usize)));
-        alone.sum::<u64>() + together.map(|(_, back)| back).sum::<u64>()
+        let together = together.filter(|(items, _)| items.iter().all(|&item| goes[item as usize]));
+        own.map(|(back, _)| back).sum::<u64>() + together.map(|(_, back)| back).sum::<u64>()
     }
 }
 
-/// Weighs all of these, none of which is inside another. `seen` counts the files on the way.
-/// `None` when someone wanted to `stop` before the end.
+/// Weighs all of these. `seen` counts the files on the way. `None` when someone wanted to `stop`
+/// before the end.
 pub fn weigh(
     items: &[PathBuf],
     seen: &AtomicU64,
@@ -77,8 +78,26 @@ pub fn weigh(
                 .insert(name.to_owned(), item);
         }
     }
+    // Something inside another one is weighed by itself, and only then.
+    let numbers: HashMap<&Path, u32> = items.iter().map(PathBuf::as_path).zip(0..).collect();
+    let around = |path: &PathBuf| {
+        let mut around = path.ancestors().skip(1);
+        around.find_map(|folder| numbers.get(folder).copied())
+    };
+    let around: Vec<_> = items.iter().map(around).collect();
+    let mut apart: HashMap<&Path, Vec<&OsStr>> = HashMap::new();
+    for (path, _) in items
+        .iter()
+        .zip(&around)
+        .filter(|(_, around)| around.is_some())
+    {
+        if let (Some(folder), Some(name)) = (path.parent(), path.file_name()) {
+            apart.entry(folder).or_default().push(name);
+        }
+    }
     let visit = Visit {
         scale: &scale,
+        apart: &apart,
         seen,
         stop,
     };
@@ -92,7 +111,10 @@ pub fn weigh(
             scope.spawn(move |scope| visit.folder(scope, folder, device, Only::Files(names)));
         }
     });
-    (!stop()).then(|| scale.into_inner().unwrap().read())
+    (!stop()).then(|| Weights {
+        around,
+        ..scale.into_inner().unwrap().read()
+    })
 }
 
 /// What belongs to which item in a folder.
@@ -175,11 +197,15 @@ impl Scale {
         }
         let mut sets = self.sets.all.into_iter();
         let mut back = self.back.into_iter();
-        let alone = back.by_ref().take(self.sets.items).collect();
+        let own = back.by_ref().take(self.sets.items).collect();
         let sets = sets.by_ref().skip(self.sets.items);
         let mut together: Vec<_> = sets.zip(back).filter(|&(_, back)| back > 0).collect();
         together.sort_unstable();
-        Weights { alone, together }
+        Weights {
+            own,
+            together,
+            around: vec![],
+        }
     }
 }
 
@@ -250,6 +276,8 @@ impl Sets {
 #[derive(Clone, Copy)]
 struct Visit<'a> {
     scale: &'a Mutex<Scale>,
+    /// Items inside others, by the folder they are in.
+    apart: &'a HashMap<&'a Path, Vec<&'a OsStr>>,
     seen: &'a AtomicU64,
     stop: &'a (dyn Fn() -> bool + Sync),
 }
@@ -263,6 +291,7 @@ impl<'a> Visit<'a> {
         if (self.stop)() {
             return;
         }
+        let apart = self.apart.get(&*path).map_or(&[][..], |names| names);
         BUFFERS.with_borrow_mut(|(reader, shared)| {
             shared.clear();
             let mut own: HashMap<u32, u64> = HashMap::new();
@@ -271,6 +300,7 @@ impl<'a> Visit<'a> {
             reader
                 .read(&path, true, |e: Entry| {
                     let item = match &only {
+                        Only::Everything(_) if apart.contains(&e.name) => None,
                         Only::Everything(item) => Some(item),
                         Only::Files(names) => names.get(e.name),
                     };
@@ -350,6 +380,14 @@ mod tests {
         assert_eq!(all.back(|item| item < 2), 53_248);
         assert_eq!(all.back(|item| item > 0), 8192);
         assert_eq!(all.back(|_| true), 57_344);
+        // What is inside another one goes with it, and only counts once.
+        let nested = [project.clone(), project.join("inside"), project.join("own")];
+        let nested = weights(&nested);
+        assert_eq!(
+            [0, 1, 2].map(|item| nested.alone(item).unwrap()),
+            [4096, 0, 4096]
+        );
+        assert_eq!(nested.back(|_| true), 4096);
         // One name of three isn't enough.
         assert_eq!(weights(&[project.join("shared")]).alone(0), Some(0));
         assert_eq!(weigh(&items, &AtomicU64::default(), &|| true), None);

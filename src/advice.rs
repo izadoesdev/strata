@@ -213,7 +213,7 @@ impl<'index> Judge<'index> {
             Some(known) if known.back == Back::Each => {
                 "It holds separate things, so look at them one by one."
             }
-            Some(known) if known.back == Back::Keep && known.note != "" => known.note,
+            Some(known) if known.back == Back::Keep && !known.note.is_empty() => known.note,
             known if known.is_none_or(|known| known.project) && !self.kept(&[id]).is_empty() => {
                 "Git keeps files in it."
             }
@@ -570,7 +570,7 @@ fn output(path: &Path) -> bool {
 pub fn enough(advice: &[Advice], weights: &Weights, wanted: u64) -> Vec<usize> {
     let mut safe: Vec<_> = (0..safe(advice).len()).collect();
     // A few large ones are easier to agree with than many small ones.
-    safe.sort_by_key(|&i| (advice[i].back.is_some(), Reverse(weights.alone(i))));
+    safe.sort_by_cached_key(|&i| (advice[i].back.is_some(), Reverse(weights.alone(i))));
     let mut chosen = vec![];
     for i in safe {
         if weights.back(|i| chosen.contains(&i)) >= wanted {
@@ -789,7 +789,7 @@ mod tests {
         write(root.join("Library/Caches/one/data"), LARGE);
         write(root.join("Library/Caches/two/data"), 2 * LARGE);
         testing::rest(&root, 60);
-        let index = scan(&[root.clone()], None, &Arc::default(), None).unwrap();
+        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
         let judge = Judge {
             index: &index,
             busy: Busy::default(),
