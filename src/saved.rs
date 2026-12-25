@@ -114,11 +114,17 @@ pub fn remember(outline: impl FnOnce() -> Index) {
 /// What was known about the whole disk by then, or as soon after as possible.
 pub fn remembered(time: u32) -> Option<Index> {
     let days = days(&support()?);
-    let day = days.iter().rfind(|&&(day, _)| day <= time.into());
-    let (_, path) = day.or(days.first())?;
+    let path = comparison(&days, time.into(), unix_now())?;
     let data = fs::read(path).ok()?;
     let roots = roots(&["/".into()], &mut vec![]);
     decode(Bytes(data.strip_prefix(DAY_FORMAT)?), &roots).map(Index::finish)
+}
+
+/// A first scan must not compare with itself when someone asks about an earlier day.
+fn comparison(days: &[(u64, PathBuf)], time: u64, now: u64) -> Option<&Path> {
+    let day = days.iter().rfind(|&&(day, _)| day <= time);
+    let earliest = days.first().filter(|(day, _)| day / 86_400 < now / 86_400);
+    day.or(earliest).map(|(_, path)| path.as_path())
 }
 
 /// Every day that was remembered, by its time.
@@ -549,6 +555,19 @@ mod tests {
         save(&kept, &link, &index).unwrap();
         assert!(load(&kept, &link).is_none());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compares_with_an_earlier_day_or_leaves_it_to_file_dates() {
+        let today = 10 * 86_400;
+        let days = [
+            (today - 86_400, "yesterday".into()),
+            (today, "today".into()),
+        ];
+        let week = today - 7 * 86_400;
+        assert_eq!(comparison(&days[1..], week, today), None);
+        assert_eq!(comparison(&days, week, today), Some(Path::new("yesterday")));
+        assert_eq!(comparison(&days, today, today), Some(Path::new("today")));
     }
 
     #[test]
