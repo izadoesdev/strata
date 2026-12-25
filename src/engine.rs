@@ -1,6 +1,6 @@
 //! Keeps the results for a set of places up to date, so that nobody has to wait for a scan twice.
 use crate::{
-    advice::{self, Advice, Judge},
+    advice::{Advice, Judge, Verdict, up_to},
     duplicates::Search,
     hashes::Hashes,
     history,
@@ -43,7 +43,7 @@ pub enum Order {
     /// Look for files of at least this length with the same contents.
     Search(u64),
     StopSearch,
-    /// Find out again what could go.
+    /// Find out again what could go, and what every choice from that gives back.
     Judge,
     /// Whether to show changes as they happen. Turn it off while nobody is looking, and while
     /// someone is choosing files, so that nothing moves under the pointer.
@@ -88,7 +88,8 @@ pub struct Status {
 pub struct Judged {
     /// The id of something that is gone since is `GONE`.
     pub advice: Vec<Advice>,
-    /// What comes back for any choice from what is safe. This takes longer to find out.
+    /// What comes back for any choice from the first ones of these. That takes longer to find out,
+    /// so it begins with what is safe.
     pub weights: Option<Weights>,
 }
 
@@ -290,7 +291,8 @@ enum Message {
     Scanned(Arc<Progress>, Result<Index, String>),
     Found(Arc<Search>, Vec<u32>),
     Searched(Arc<Search>, u64),
-    Judged(Arc<AtomicBool>, Judged),
+    /// What could go so far, and whether that is all there is to find out.
+    Judged(Arc<AtomicBool>, Judged, bool),
     Quit,
 }
 
@@ -447,7 +449,7 @@ impl Worker {
                 self.tell_status();
             }
             Message::Order(Order::Judge) => {
-                self.judge();
+                self.judge(Verdict::Check);
                 self.tell_status();
             }
             Message::Order(Order::Live(live)) => {
@@ -475,7 +477,7 @@ impl Worker {
                     self.tell_status();
                 }
             }
-            Message::Judged(run, judged) => self.show_judged(&run, judged),
+            Message::Judged(run, judged, done) => self.show_judged(&run, judged, done),
             _ => {}
         }
     }
@@ -520,7 +522,7 @@ impl Worker {
             if let Some(index) = updated {
                 self.replace(index);
                 self.watch();
-                self.judge();
+                self.judge(Verdict::Unknown);
                 return self.search_unasked();
             }
         }
@@ -645,7 +647,7 @@ impl Worker {
                 self.next = Instant::now();
                 self.watch();
                 self.save();
-                self.judge();
+                self.judge(Verdict::Unknown);
                 self.search_unasked();
             }
             Err(reason) => {
@@ -658,8 +660,9 @@ impl Worker {
         }
     }
 
-    /// Finds out what could go, and then what that gives back.
-    fn judge(&mut self) {
+    /// Finds out what could go, and then what that gives back, up to the `worst` of it. What
+    /// something may still need has the most files, so that is for when someone looks at it.
+    fn judge(&mut self, worst: Verdict) {
         self.stop_judging();
         if self.status.partial || self.index.is_empty() {
             return;
@@ -674,12 +677,19 @@ impl Worker {
                 advice: judge.all(),
                 weights: None,
             };
-            let first = Message::Judged(run.clone(), judged.clone());
-            sender.send(first).ok();
-            let stop = || run.load(Relaxed);
-            let safe = advice::safe(&judged.advice);
-            judged.weights = judge.weigh(safe, &AtomicU64::default(), &stop);
-            sender.send(Message::Judged(run, judged)).ok();
+            let tell = |judged: &Judged, done| {
+                let judged = Message::Judged(run.clone(), judged.clone(), done);
+                sender.send(judged).ok();
+            };
+            tell(&judged, false);
+            let weigh = |advice| judge.weigh(advice, &AtomicU64::default(), &|| run.load(Relaxed));
+            let [safe, all] = [Verdict::Safe, worst].map(|worst| up_to(worst, &judged.advice));
+            judged.weights = weigh(safe);
+            if safe.len() < all.len() {
+                tell(&judged, false);
+                judged.weights = weigh(all);
+            }
+            tell(&judged, true);
         });
     }
 
@@ -690,7 +700,7 @@ impl Worker {
         self.status.judging = false;
     }
 
-    fn show_judged(&mut self, run: &Arc<AtomicBool>, mut judged: Judged) {
+    fn show_judged(&mut self, run: &Arc<AtomicBool>, mut judged: Judged, done: bool) {
         let current = self.judging.as_ref();
         let Some((_, moved)) = current.filter(|(current, _)| Arc::ptr_eq(current, run)) else {
             return;
@@ -698,8 +708,7 @@ impl Worker {
         if !moved.is_empty() {
             judged.follow(moved);
         }
-        let done = judged.weights.is_some();
-        // What was known before is better than nothing.
+        // What was known before is better than less.
         if !done && self.judged.weights.is_some() {
             return;
         }
@@ -977,7 +986,8 @@ mod tests {
         let root = testing::folder("engine-judged");
         let caches = root.join("Library/Caches");
         let [one, two] = ["one", "two"].map(|name| caches.join(name));
-        for (cache, size) in [(&one, 2_000_000), (&two, 3_000_000)] {
+        let shared = root.join(".cache/uv");
+        for (cache, size) in [(&one, 2_000_000), (&two, 3_000_000), (&shared, 4_000_000)] {
             fs::create_dir_all(cache).unwrap();
             fs::write(cache.join("data"), vec![1; size]).unwrap();
         }
@@ -988,7 +998,10 @@ mod tests {
             left.map(|advice| screen.index.path(advice.id))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(paths(&screen), [two.clone(), one.clone()]);
+        assert_eq!(paths(&screen), [&two, &one, &shared].map(Clone::clone));
+        // Nobody has asked about what something may still need.
+        let known = |screen: &Screen, item| screen.judged.weights.as_ref()?.alone(item);
+        assert!(known(&screen, 1).is_some() && known(&screen, 2).is_none());
 
         fs::remove_dir_all(&two).unwrap();
         fs::write(caches.join("a file that comes first"), "").unwrap();
@@ -1000,7 +1013,7 @@ mod tests {
             .engine
             .order(Order::Refresh(vec![change(&caches), change(&two)]));
         screen.until(|s| !s.has(&two));
-        assert_eq!(paths(&screen), [one]);
+        assert_eq!(paths(&screen), [&one, &shared].map(Clone::clone));
         let (advice, weights) = (&screen.judged.advice, screen.judged.weights.as_ref());
         let left = weights.unwrap().back(|i| advice[i].id != GONE);
         assert!((2_000_000..2_010_000).contains(&left), "{left}");
@@ -1008,7 +1021,8 @@ mod tests {
         screen.engine.order(Order::Judge);
         screen.until(|s| s.status.judging);
         screen.until(|s| !s.status.judging);
-        assert_eq!(screen.judged.advice.len(), 1);
+        assert_eq!(screen.judged.advice.len(), 2);
+        assert!(known(&screen, 1).is_some_and(|back| back >= 4_000_000));
         fs::remove_dir_all(root).unwrap();
     }
 

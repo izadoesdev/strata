@@ -452,7 +452,7 @@ pub fn groups(
         group.members.push(i);
     }
     for group in &mut groups {
-        group.frees = weights.together(&group.members);
+        group.frees = weights.together(group.members.iter().copied());
         if let ([one], true) = (&group.members[..], !matches!(group.sort, Sort::Series(_)))
             && let Some(what) = Item::new(listing, advice[*one].id).what
         {

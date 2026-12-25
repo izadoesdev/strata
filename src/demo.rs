@@ -1,6 +1,6 @@
 //! A made-up disk, so that pictures of the window show every kind of thing there is to find.
 use crate::{
-    advice::{Advice, Judge, Verdict, safe},
+    advice::{Advice, Judge, Verdict, up_to},
     engine::{Judged, Matches},
     index::{BLOCK, DATA, Index, LISTED, Listing, Node, Type},
     kind::{self, Kind},
@@ -52,6 +52,14 @@ const PLACES: &str = "
 2010 3 8900 ~/Dev/atlas.worktrees/search-rewrite/apps/web/.next/
 12 2 190 repo:~/Dev/ember/
 214 2 3100 ~/Dev/ember/.git/
+690 74 410 ~/Dev/ember/builds/ember-0.3.0/
+702 61 412 ~/Dev/ember/builds/ember-0.3.1/
+744 52 420 ~/Dev/ember/builds/ember-0.4.0/
+751 45 421 ~/Dev/ember/builds/ember-0.4.1/
+758 33 424 ~/Dev/ember/builds/ember-0.4.2/
+790 19 431 ~/Dev/ember/builds/ember-0.5.0/
+802 11 433 ~/Dev/ember/builds/ember-0.5.1/
+815 2 436 ~/Dev/ember/builds/ember-0.5.2/
 4900 2 61000 ~/Dev/ember/target/
 7300 2 18 ~/Dev/ember/target/debug/incremental/
 6100 38 22000 ~/Dev/ember/target/release/
@@ -283,45 +291,79 @@ pub fn earlier() -> Arc<Index> {
     sample(&places).0
 }
 
-/// Two checkouts with different Git histories, plus ordinary caches and tools.
+/// What could go from this disk. Git would have to be there to say some of it.
 pub fn judged(index: &Arc<Index>) -> Arc<Judged> {
     let id = |name: &str| find(index, &Path::new("/Users/sam").join(name));
     let listing = Listing::new(index.clone());
     let judge = Judge::new(&listing, None);
-    let mut advice = [
+    let told = [
         "Library/Caches/Google",
+        "Library/Caches/Homebrew",
+        ".bun/install/cache",
         ".cargo/registry",
+        ".gradle/caches",
         ".npm/_cacache",
         "Library/Developer/CoreSimulator/Devices",
+        "Library/Containers/com.docker.docker/Data/vms",
         "Library/Caches/ms-playwright",
         "Downloads/Blender-5.0.1-macos-arm64.dmg",
-    ]
-    .map(|name| judge.one(id(name)))
-    .to_vec();
-    advice.push(Advice {
-        back: Some("cargo build".into()),
-        ..Advice::new(
-            id("Dev/ember/target"),
-            Verdict::Check,
-            "You worked on this project 2 days ago.",
-        )
-    });
-    advice.push(Advice {
-        back: Some(
-            "git -C ~/Dev/atlas worktree add -f ~/Dev/atlas.worktrees/billing-fix billing-fix"
-                .into(),
+        "Downloads/Xcode_26.2_Universal.xip",
+    ];
+    let mut advice: Vec<_> = told.map(|name| judge.one(id(name))).into();
+    let mut say = |name: &str, verdict, why: &str, back: Option<&str>| {
+        advice.push(Advice {
+            back: back.map(Into::into),
+            ..Advice::new(id(name), verdict, why)
+        });
+    };
+    use Verdict::*;
+    let [atlas, trees] = ["Dev/atlas", "Dev/atlas.worktrees"];
+    for (tree, verdict, why) in [
+        (
+            "checkout-flow",
+            Safe,
+            "Unchanged for 24 days. Everything in it is in “main”.",
         ),
-        ..Advice::new(id("Dev/atlas.worktrees/billing-fix"), Verdict::Safe,
-            "Unchanged for 47 days. Everything is committed, and “billing-fix” stays in the repository.")
-    });
-    advice.push(Advice::new(
-        id("Dev/atlas.worktrees/search-rewrite"),
-        Verdict::OnlyCopy,
-        "3 changes aren’t committed.",
-    ));
+        (
+            "billing-fix",
+            Safe,
+            "Unchanged for 47 days. Everything is committed, and “billing-fix” stays in the repository.",
+        ),
+        ("search-rewrite", OnlyCopy, "3 changes aren’t committed."),
+    ] {
+        let back = format!("git -C ~/{atlas} worktree add -f ~/{trees}/{tree} {tree}");
+        let back = (verdict == Safe).then_some(&*back);
+        say(&format!("{trees}/{tree}"), verdict, why, back);
+    }
+    let rested = "Nothing in this project changed for 2 months.";
+    let recent = "You worked on this project 2 days ago.";
+    let today = "You worked on this project yesterday.";
+    let install = Some("bun install");
+    say("Dev/notebooks/.venv", Safe, rested, Some("uv sync"));
+    say("Dev/ember/target", Check, recent, Some("cargo build"));
+    say("Dev/atlas/apps/web/.next", Check, today, None);
+    say("Dev/atlas/.turbo", Check, today, None);
+    say("Dev/atlas/node_modules", Check, today, install);
+    say(
+        &format!("{trees}/search-rewrite/node_modules"),
+        Check,
+        "You worked on this project 3 days ago.",
+        install,
+    );
+    for (newer, version) in (3..).zip(["0.4.2", "0.4.1", "0.4.0", "0.3.1", "0.3.0"]) {
+        let why = format!("There are {newer} newer ones next to it.");
+        advice.push(Advice {
+            series: Some("builds/ember-*".into()),
+            ..Advice::new(
+                id(&format!("Dev/ember/builds/ember-{version}")),
+                Unknown,
+                &why,
+            )
+        });
+    }
     advice.sort_by_key(|a| (a.verdict, index[a.id].rank()));
-    let own: Vec<_> = safe(&advice)
-        .iter()
+    let known = up_to(Check, &advice).iter();
+    let own: Vec<_> = known
         .map(|a| index[a.id].bytes - index[a.id].copied())
         .collect();
     let weights = serde_json::from_value(serde_json::json!({

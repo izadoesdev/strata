@@ -2,7 +2,7 @@
 //! they moved there.
 use super::{Filter, How, look, pick, print, show, why::examine};
 use crate::{
-    advice::{Judge, Verdict, can_go, enough, safe},
+    advice::{Judge, Verdict, enough, safe, up_to},
     engine::Matches,
     journal::{Journal, Outcome, Trashed},
     mac,
@@ -37,7 +37,8 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
     advice.retain(|advice| fits(advice.id));
     // In a list to choose from, the others are weighed in the background.
     let plan = !yes && !someone(how);
-    let first = if plan { can_go(&advice) } else { safe(&advice) };
+    let first = if plan { Verdict::Check } else { Verdict::Safe };
+    let first = up_to(first, &advice);
     let seen = AtomicU64::default();
     let weights = print::waiting("Weighing", &seen, || judge.weigh(first, &seen, &|| false));
     let mut weights = weights.unwrap_or_default();

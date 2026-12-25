@@ -4,7 +4,7 @@ use super::{
     terminal::{Ink::*, Page, dumb, interact, navigate},
 };
 use crate::{
-    advice::{Advice, Judge, Verdict, can_go, safe},
+    advice::{Advice, Judge, Verdict, safe, up_to},
     index::Listing,
     report::{self, Item},
     text::{bytes, count, place},
@@ -418,8 +418,10 @@ pub fn choose(
     let stop = AtomicBool::new(false);
     let seen = AtomicU64::default();
     thread::scope(|scope| {
-        let mut worker = (safe(advice).len() < can_go(advice).len())
-            .then(|| scope.spawn(|| judge.weigh(can_go(advice), &seen, &|| stop.load(Relaxed))));
+        // Nobody should choose an only copy from a list.
+        let all = up_to(Verdict::Check, advice);
+        let mut worker = (safe(advice).len() < all.len())
+            .then(|| scope.spawn(|| judge.weigh(all, &seen, &|| stop.load(Relaxed))));
         let result = interact(|input, page, height| {
             let mut redraw = input.is_some() || worker.is_some();
             if worker.as_ref().is_some_and(|worker| worker.is_finished()) {

@@ -108,12 +108,8 @@ pub fn safe(advice: &[Advice]) -> &[Advice] {
     up_to(Verdict::Safe, advice)
 }
 
-/// The ones that someone could choose from a list. Nobody should lose an only copy that way.
-pub fn can_go(advice: &[Advice]) -> &[Advice] {
-    up_to(Verdict::Check, advice)
-}
-
-fn up_to(worst: Verdict, advice: &[Advice]) -> &[Advice] {
+/// The ones that nothing worse than this was said about.
+pub fn up_to(worst: Verdict, advice: &[Advice]) -> &[Advice] {
     let count = advice.partition_point(|advice| advice.verdict <= worst);
     &advice[..count]
 }

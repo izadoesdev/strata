@@ -696,10 +696,11 @@ impl Strata {
                 }
             }
         }
-        self.review = judged
-            .weights
-            .as_ref()
-            .map(|w| w.back(|i| judged.advice[i].id != GONE));
+        let safe = |i: usize| {
+            let advice = &judged.advice[i];
+            advice.verdict == Verdict::Safe && advice.id != GONE
+        };
+        self.review = judged.weights.as_ref().map(|weights| weights.back(safe));
         self.judged = judged;
         self.update_total();
     }
@@ -717,19 +718,13 @@ impl Strata {
     }
 
     fn update_total(&mut self) {
-        let selected = &self.picked.ids;
-        self.picked.back = if !selected.is_empty()
-            && selected
-                .iter()
-                .all(|&id| self.advice(id).is_some_and(|a| a.verdict == Verdict::Safe))
-        {
-            self.judged
-                .weights
-                .as_ref()
-                .map(|w| w.back(|i| selected.contains(&self.judged.advice[i].id)))
-        } else {
-            None
-        };
+        let selected = self.picked.ids.iter().map(|id| self.by_id.get(id).copied());
+        let selected: Option<Vec<_>> = selected.collect();
+        let selected = selected.filter(|selected| !selected.is_empty());
+        self.picked.back = selected.and_then(|selected| {
+            let weights = self.judged.weights.as_ref()?;
+            weights.together(selected)
+        });
     }
 
     pub fn current(&self) -> Option<u32> {
