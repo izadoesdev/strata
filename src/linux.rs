@@ -93,13 +93,18 @@ pub fn set_auto_check(on: bool) {
 
 pub mod bulk {
     use crate::scan::Entry;
-    use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
+    use std::{fs, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
 
     #[derive(Default)]
     pub struct Reader(());
 
     impl Reader {
-        pub fn read(&mut self, path: &Path, mut visit: impl FnMut(Entry<'_>)) -> io::Result<u64> {
+        pub fn read(
+            &mut self,
+            path: &Path,
+            _: bool,
+            mut visit: impl FnMut(Entry<'_>),
+        ) -> io::Result<u64> {
             let device = path.symlink_metadata()?.dev();
             let mut failed = 0;
             for item in fs::read_dir(path)? {
@@ -109,6 +114,8 @@ pub mod bulk {
                     continue;
                 };
                 if (info.is_dir() || info.is_file()) && info.dev() == device {
+                    let created = info.created().ok();
+                    let created = created.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
                     visit(Entry {
                         name: &item.file_name(),
                         dir: info.is_dir(),
@@ -120,9 +127,12 @@ pub mod bulk {
                         } else {
                             info.nlink() as u32
                         },
+                        created: created.map_or(0, |time| time.as_secs() as i64),
                         modified: info.mtime(),
-                        accessed: info.atime(),
                         offline: false,
+                        clone: info.ino(),
+                        copies: 1,
+                        partly: false,
                     });
                 }
             }

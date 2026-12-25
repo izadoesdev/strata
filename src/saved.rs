@@ -1,7 +1,8 @@
 //! What Strata keeps between launches: the last scan of each place, and the hashes of large files.
 use crate::{
-    index::{Checkout, Index, Node, Type, UNREAD},
+    index::{Index, Node, Type, UNREAD},
     kind::KINDS,
+    known::What,
     mac::watch::log_id,
     scan::{Root, roots},
 };
@@ -17,7 +18,8 @@ use std::{
     time::Duration,
 };
 
-const FORMAT: &[u8] = b"strata scan 1\n";
+/// Every version may know other things about what it finds, so each one reads everything itself.
+const FORMAT: &[u8] = concat!("strata scan ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
 /// How many places to remember.
 const PLACES: usize = 8;
 
@@ -145,24 +147,23 @@ fn encode(index: &Index) -> Vec<u8> {
     let mut inode = 0;
     for id in order {
         let node = &index[id];
-        let exclusive = index.exclusive.get(&id);
-        let checkout = match node.checkout {
-            None => 0,
-            Some(Checkout::Repository) => 1,
-            Some(Checkout::Worktree) => 2,
-        };
         let flags = [
             (node.kind as u64, 4),
             (node.ty as u64, 3),
-            (checkout, 2),
             (u64::from(node.unread & UNREAD), 1),
-            (exclusive.is_some().into(), 1),
+            ((node.what != What::NOTHING).into(), 1),
+            ((node.copied != 0 && !node.dir()).into(), 1),
         ];
         number(
             &mut out,
             flags.iter().rev().fold(0, |all, (n, bits)| all << bits | n),
         );
-        out.extend_from_slice(&node.last.to_le_bytes());
+        if node.what != What::NOTHING {
+            out.push(node.what.0);
+        }
+        out.extend_from_slice(&node.changed.to_le_bytes());
+        // Most files are never changed after they are made.
+        difference(&mut out, &mut node.changed.into(), node.created.into());
         if node.dir() {
             number(&mut out, node.children().len() as u64);
         } else {
@@ -173,8 +174,8 @@ fn encode(index: &Index) -> Vec<u8> {
             difference(&mut out, &mut inode, node.inode);
             text(&mut out, index.name(id).as_bytes());
         }
-        if let Some(&bytes) = exclusive {
-            number(&mut out, bytes);
+        if node.copied != 0 && !node.dir() {
+            number(&mut out, node.copied.into());
         }
     }
     let mut links: Vec<_> = index.links.iter().collect();
@@ -234,24 +235,27 @@ fn decode(mut data: Bytes, roots: &[Root]) -> Option<Index> {
         };
         let kind = *KINDS.get(part(4) as usize)?;
         let ty = *TYPES.get(part(3) as usize)?;
-        let checkout = match part(2) {
-            0 => None,
-            1 => Some(Checkout::Repository),
-            _ => Some(Checkout::Worktree),
-        };
         let unread = part(1) as u8;
-        let exclusive = part(1) == 1;
+        let what = match part(1) {
+            0 => What::NOTHING,
+            _ => What::from_number(*data.take(1)?.first()?)?,
+        };
+        let copied = part(1) == 1;
+        let changed = u32::from_le_bytes(*data.take(4)?.first_chunk()?);
+        let created = data.difference(&mut changed.into())?;
         let mut node = Node {
             bytes: 0,
             amount: 0,
             inode: 0,
             parent: if id < roots.len() { id } else { parent } as u32,
             name: index.names.len() as u32,
-            last: u32::from_le_bytes(*data.take(4)?.first_chunk()?),
+            changed,
+            created: created.try_into().ok()?,
+            copied: 0,
             children: (0, 0),
             kind,
             ty,
-            checkout,
+            what,
             unread,
         };
         if node.dir() {
@@ -278,8 +282,8 @@ fn decode(mut data: Bytes, roots: &[Root]) -> Option<Index> {
             }
             index.names.extend_from_slice(name);
         }
-        if exclusive {
-            index.exclusive.insert(id as u32, data.number()?);
+        if copied {
+            node.copied = data.number()?.try_into().ok()?;
         }
         index.nodes.push(node);
     }
@@ -399,11 +403,12 @@ mod tests {
             let mut all: Vec<_> = (0..index.nodes.len() as u32)
                 .map(|id| {
                     let n = &index[id];
-                    let numbers = (n.bytes, n.amount, n.inode, n.last, n.children().len());
+                    let numbers = (n.bytes, n.amount, n.inode, n.children().len());
+                    let dates = (n.changed, n.created, n.copied);
                     (
                         index.path(id),
                         numbers,
-                        format!("{:?}", (n.kind, n.ty, n.checkout)),
+                        format!("{:?}", (n.kind, n.ty, n.what, dates)),
                     )
                 })
                 .collect();

@@ -423,7 +423,7 @@ fn ranked(
         "large" => &index.large,
         _ => {
             sorted = match q.command.as_str() {
-                "cleanup" => index.suggestions.keys().copied().collect(),
+                "cleanup" => index.suggestions.clone(),
                 "worktrees" => {
                     let projects = index.projects.iter();
                     projects
@@ -443,14 +443,14 @@ fn ranked(
         .iter()
         .copied()
         .take_while(|&id| index[id].bytes >= min)
-        .filter(|&i| index[i].idle_before(before))
+        .filter(|&i| index[i].idle_since(before))
         .take(limit)
     {
         let path = index.path(id);
         let node = &index[id];
         let project = index.projects.get(&id);
         let note = if q.command == "cleanup" {
-            index.suggestions[&id]
+            index[id].what.known().map_or("", |known| known.name)
         } else if let Some(p) = project {
             if p.worktree {
                 "Git worktree"
@@ -462,8 +462,8 @@ fn ranked(
         };
         if q.json {
             let mut row = json!({
-                "bytes": node.bytes, "path": path.to_string_lossy(), "last_used": node.last,
-                "known_shared_bytes": index.shared.get(&id), "note": note
+                "bytes": node.bytes, "path": path.to_string_lossy(), "last_used": node.changed,
+                "copied_bytes": node.copied(), "note": note
             });
             if let Some(p) = project {
                 row["generated_bytes"] = p.generated_bytes.into();
@@ -477,7 +477,7 @@ fn ranked(
         } else {
             write!(out, "{:>10}   {}", bytes(node.bytes), path.display())?;
             if q.command != "scan" {
-                write!(out, "   {}", age(node.last))?;
+                write!(out, "   {}", age(node.changed))?;
             }
             if !note.is_empty() {
                 write!(out, "   {note}")?;

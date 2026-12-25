@@ -9,6 +9,7 @@ mod field;
 mod hashes;
 mod index;
 mod kind;
+mod known;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(not(target_os = "macos"))]

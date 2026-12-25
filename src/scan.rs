@@ -1,7 +1,8 @@
 //! Reads the disk: everything at first, then only the folders that changed.
 use crate::{
-    index::{Checkout, DATA, GONE, Index, LARGE, LISTED, Node, Small, Type, UNREAD, name, short},
+    index::{BLOCK, DATA, GONE, Index, LISTED, Node, Small, Type, UNREAD, name, short},
     kind::{self, KINDS, Kind},
+    known::{Signs, What},
     mac::{self, bulk::Reader},
     text::unix_now,
 };
@@ -38,10 +39,16 @@ pub struct Entry<'a> {
     pub size: u64,
     pub inode: u64,
     pub links: u32,
+    pub created: i64,
     pub modified: i64,
-    pub accessed: i64,
     /// Its contents are in the cloud.
     pub offline: bool,
+    /// The file that this started as a copy of, or this one itself.
+    pub clone: u64,
+    /// How many files share all of this one's space, with this one. Only when that was asked.
+    pub copies: u32,
+    /// Whether others may use some of its space. Only when that was asked.
+    pub partly: bool,
 }
 
 /// A folder whose contents changed.
@@ -99,8 +106,7 @@ pub fn scan(
             device,
             inode,
         } = root;
-        let cargo = path.ends_with("target") && path.with_file_name("Cargo.toml").is_file();
-        let kind = kind::folder(&path, cargo).unwrap_or(Kind::Other);
+        let what = root_is(&path);
         let id = index.nodes.len() as u32;
         if mac::watch::log_id(device).is_none() {
             index.event = 0;
@@ -111,27 +117,36 @@ pub fn scan(
             inode,
             parent: id,
             name: index.names.len() as u32,
-            last: 0,
+            changed: 0,
+            created: 0,
+            copied: 0,
             children: (0, 0),
-            kind,
+            kind: what.known().map_or(Kind::Other, |known| known.kind),
             ty: Type::Pending,
-            checkout: None,
+            what,
             unread: 0,
         });
         index.names.extend_from_slice(path.as_os_str().as_bytes());
         index.roots.push(id);
         index.devices.push(device);
-        jobs.push(Job {
-            path,
-            id,
-            device,
-            kind,
-        });
+        jobs.push(index.job(id, path));
     }
     let room = if keep.is_none() { ROOM } else { usize::MAX };
     let mut index = walk(index, jobs, room, progress, publish)?;
     index.elapsed = start.elapsed();
     Ok(index)
+}
+
+/// What a folder that someone chose is, without having read the one around it.
+fn root_is(path: &Path) -> What {
+    let mut signs = Signs::default();
+    if let Some(items) = path.parent().and_then(|parent| fs::read_dir(parent).ok()) {
+        for item in items.flatten() {
+            let folder = item.file_type().is_ok_and(|kind| kind.is_dir());
+            signs.note(item.file_name().as_bytes(), folder);
+        }
+    }
+    What::at(path, signs)
 }
 
 /// Brings `old` up to date by reading only the folders that changed. `None` when none of them
@@ -244,8 +259,8 @@ fn read_again(
 pub fn small_files(index: &Index, folder: u32) -> io::Result<Small> {
     let mut batch = Batch::default();
     let items = AtomicU64::default();
-    let path = index.path(folder);
-    batch.read(&mut Reader::default(), &path, index[folder].kind, 0, &items)?;
+    let job = index.job(folder, index.path(folder));
+    batch.read(&mut Reader::default(), &job, 0, &items)?;
     let (device, owner) = (index.device(folder), index[folder].inode);
     batch.count_once(|inode| {
         index
@@ -335,7 +350,24 @@ struct Job {
     path: PathBuf,
     id: u32,
     device: u32,
+    /// What it is, going by its name.
+    what: What,
     kind: Kind,
+}
+
+impl Index {
+    fn job(&self, id: u32, path: PathBuf) -> Job {
+        let node = &self[id];
+        // What it holds may have changed, so that has to be found out again.
+        let named = !node.what.known().is_some_and(|known| known.by_contents());
+        Job {
+            path,
+            id,
+            device: self.device(id),
+            what: if named { node.what } else { What::NOTHING },
+            kind: if named { node.kind } else { Kind::Other },
+        }
+    }
 }
 
 /// What one folder holds.
@@ -346,8 +378,9 @@ struct Batch {
     folders: Vec<(usize, PathBuf)>,
     /// Files with several names: where each is counted here, its inode and the space it uses.
     links: Vec<(Place, u64, u64)>,
-    exclusive: Vec<(usize, u64)>,
-    checkout: Option<Checkout>,
+    /// What the folder itself is.
+    what: What,
+    kind: Kind,
 }
 
 #[derive(Clone, Copy)]
@@ -361,8 +394,7 @@ impl Batch {
     fn read(
         &mut self,
         reader: &mut Reader,
-        path: &Path,
-        kind: Kind,
+        job: &Job,
         keep: u64,
         items: &AtomicU64,
     ) -> io::Result<u64> {
@@ -370,45 +402,54 @@ impl Batch {
         self.names.clear();
         self.folders.clear();
         self.links.clear();
-        self.exclusive.clear();
-        let (mut cargo, mut assets, mut settings) = (false, false, false);
+        let plain = job.kind == Kind::Other;
+        let mut signs = Signs::default();
         let mut git = None;
         let mut small: [Option<Node>; KINDS.len()] = [None; KINDS.len()];
         let mut seen = 1;
-        let result = reader.read(path, |e| {
+        let time = |time: i64| time.clamp(0, u32::MAX.into()) as u32;
+        let result = reader.read(&job.path, false, |e| {
             seen += 1;
             if seen == 1024 {
                 items.fetch_add(seen, Relaxed);
                 seen = 0;
             }
-            match e.name.as_bytes() {
-                b"Assets" => assets |= e.dir,
-                b"ProjectSettings" => settings |= e.dir,
-                b"Cargo.toml" => cargo |= !e.dir,
-                b".git" if !e.offline => git = Some(e.dir),
-                _ => {}
+            if plain {
+                signs.note(e.name.as_bytes(), e.dir);
+                if e.name == ".git" && !e.offline {
+                    git = Some(e.dir);
+                }
             }
             let i = self.nodes.len();
-            let used = if e.dir { 0 } else { e.accessed };
             let mut node = Node {
                 bytes: if e.dir { 0 } else { e.allocated },
                 amount: if e.dir { 0 } else { e.size },
                 inode: e.inode,
                 parent: 0,
                 name: self.names.len() as u32,
-                last: e.modified.max(used).clamp(0, u32::MAX.into()) as u32,
+                // Deleting something from a folder changes its date, and so does looking at it.
+                changed: match e.name.as_bytes() {
+                    _ if e.dir => time(e.created),
+                    b".DS_Store" => 0,
+                    _ => time(e.modified),
+                },
+                created: time(e.created),
+                copied: 0,
                 children: (0, 0),
-                kind,
+                kind: job.kind,
                 ty: match (e.offline, e.dir) {
                     (true, _) => Type::Offline,
                     (_, true) => Type::Pending,
                     _ => Type::File,
                 },
-                checkout: None,
+                what: What::NOTHING,
                 unread: if e.offline { UNREAD } else { 0 },
             };
             if !e.dir {
-                if kind == Kind::Other {
+                if e.clone != e.inode {
+                    node.copied = u32::try_from(e.allocated / BLOCK).unwrap_or(u32::MAX);
+                }
+                if plain {
                     node.kind = kind::file(e.name);
                 }
                 let listed = e.offline || e.size >= keep || e.allocated >= keep;
@@ -425,48 +466,72 @@ impl Batch {
                         bytes: 0,
                         amount: 0,
                         inode: 0,
-                        last: 0,
+                        changed: 0,
+                        created: 0,
+                        copied: 0,
                         ty: Type::Small,
                         ..node
                     });
-                    group.bytes += e.allocated;
-                    group.amount += 1;
-                    group.last = group.last.max(node.last);
+                    group.add(&node);
                     return;
                 }
-                if e.allocated >= LARGE
-                    && !e.offline
-                    && let Some(bytes) = mac::exclusive(&path.join(e.name))
-                {
-                    self.exclusive.push((i, bytes));
-                }
             } else if !e.offline {
-                self.folders.push((i, path.join(e.name)));
+                self.folders.push((i, job.path.join(e.name)));
             }
             self.names.extend_from_slice(e.name.as_bytes());
             self.nodes.push(node);
         });
         items.fetch_add(seen, Relaxed);
+        self.what = job.what;
+        self.kind = job.kind;
+        if plain {
+            signs.check(&job.path);
+            self.what = match git {
+                Some(true) if job.path.join(".git/HEAD").exists() => What::REPOSITORY,
+                Some(false) if linked_worktree(&job.path) => What::WORKTREE,
+                Some(false) => What::REPOSITORY,
+                _ => What::holding(signs),
+            };
+        }
+        if let Some(known) = self.what.known()
+            && known.by_contents()
+        {
+            // Everything in here belongs to it.
+            self.kind = known.kind;
+            for node in &mut self.nodes {
+                node.kind = known.kind;
+            }
+            for (place, ..) in &mut self.links {
+                if let Place::Small(kind) = place {
+                    *kind = known.kind;
+                }
+            }
+            let mut groups = small.into_iter().flatten();
+            let all = groups.next().map(|first| {
+                groups.fold(first, |mut all, group| {
+                    all.add(&group);
+                    all
+                })
+            });
+            small = [None; KINDS.len()];
+            small[0] = all.map(|all| Node {
+                kind: known.kind,
+                ..all
+            });
+        }
         for mut group in small.into_iter().flatten() {
             group.name = self.names.len() as u32;
             self.nodes.push(group);
         }
-        self.checkout = None;
-        if kind == Kind::Other {
+        if self.kind == Kind::Other || self.what.each() {
             for (i, path) in &self.folders {
-                let unity = assets && settings && path.ends_with("Library");
-                self.nodes[*i].kind = if unity {
-                    Kind::Builds
-                } else {
-                    kind::folder(path, cargo).unwrap_or(Kind::Other)
-                };
+                let what = What::at(path, signs);
+                let node = &mut self.nodes[*i];
+                node.what = what;
+                if let Some(known) = what.known() {
+                    node.kind = known.kind;
+                }
             }
-            self.checkout = match git {
-                Some(true) if path.join(".git/HEAD").exists() => Some(Checkout::Repository),
-                Some(false) if linked_worktree(path) => Some(Checkout::Worktree),
-                Some(false) => Some(Checkout::Repository),
-                _ => None,
-            };
         }
         result
     }
@@ -488,6 +553,7 @@ impl Batch {
             node.bytes -= bytes;
             if node.ty == Type::File {
                 node.ty = Type::Linked;
+                node.copied = 0;
             }
         }
     }
@@ -495,21 +561,24 @@ impl Batch {
 
 fn linked_worktree(path: &Path) -> bool {
     // A .git file can also belong to a submodule. Read where it points, and never run Git.
-    let open = fs::File::options()
-        .read(true)
-        .custom_flags(mac::NO_LINKS | libc::O_NONBLOCK)
-        .open(path.join(".git"));
-    let mut data = Vec::new();
-    let Ok(file) = open else { return false };
-    if !file.metadata().is_ok_and(|m| m.is_file())
-        || file.take(4096).read_to_end(&mut data).is_err()
-    {
-        return false;
-    }
+    let data = start_of(&path.join(".git"), 4096).unwrap_or_default();
     data.strip_prefix(b"gitdir: ").is_some_and(|to| {
         let to = Path::new(OsStr::from_bytes(to.trim_ascii_end()));
         to.parent().is_some_and(|p| p.ends_with("worktrees"))
     })
+}
+
+/// The first bytes of a file, and never of anything that a link leads to.
+pub fn start_of(path: &Path, length: usize) -> Option<Vec<u8>> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(mac::NO_LINKS | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let mut data = Vec::new();
+    let read = |file: fs::File| file.take(length as u64).read_to_end(&mut data).ok();
+    file.metadata().ok()?.is_file().then_some(file).and_then(read)?;
+    Some(data)
 }
 
 impl Index {
@@ -524,7 +593,8 @@ impl Index {
         let root = folder.parent == job.id;
         folder.ty = Type::Folder;
         folder.children = (first, first + batch.nodes.len() as u32);
-        folder.checkout = batch.checkout;
+        folder.what = batch.what;
+        folder.kind = batch.kind;
         folder.unread = UNREAD;
         match result {
             Ok(0) => folder.unread = 0,
@@ -549,11 +619,6 @@ impl Index {
             name: n.name + offset,
             ..*n
         }));
-        for &(i, bytes) in &batch.exclusive {
-            if batch.nodes[i].ty == Type::File {
-                self.exclusive.insert(first + i as u32, bytes);
-            }
-        }
     }
 }
 
@@ -680,7 +745,7 @@ fn visit<'a>(
     }
     BUFFERS.with_borrow_mut(|(reader, batch)| {
         let keep = shared.lock().unwrap().index.keep;
-        let result = batch.read(reader, &job.path, job.kind, keep, &progress.items);
+        let result = batch.read(reader, &job, keep, &progress.items);
         let mut state = shared.lock().unwrap();
         if state.sealed || state.full {
             drop(state);
@@ -708,6 +773,7 @@ fn visit<'a>(
                 path,
                 id: (first + i) as u32,
                 device: job.device,
+                what: batch.nodes[i].what,
                 kind: batch.nodes[i].kind,
             };
             if matches!(job.kind, Kind::Other | Kind::Caches) && may_prompt(&next.path) {
@@ -780,11 +846,6 @@ impl<'a> Update<'a> {
                     self.read(id, from, &mut reader, &mut batch, items);
                 }
                 (Type::Folder | Type::Pending, Some(_)) => self.queue(id),
-                (Type::File, _) => {
-                    if let Some(&bytes) = self.old.exclusive.get(&from) {
-                        self.new.exclusive.insert(id, bytes);
-                    }
-                }
                 _ => {}
             }
             id += 1;
@@ -873,11 +934,11 @@ impl<'a> Update<'a> {
         batch: &mut Batch,
         items: &AtomicU64,
     ) {
-        let job = self.job(id);
-        let result = batch.read(reader, &job.path, job.kind, self.new.keep, items);
-        // Its own date is in the folder above, which may not have changed.
-        let modified = job.path.symlink_metadata().map_or(0, |m| m.mtime());
-        self.new.nodes[id as usize].last = modified.clamp(0, u32::MAX.into()) as u32;
+        let job = self.new.job(id, self.new.path(id));
+        let result = batch.read(reader, &job, self.new.keep, items);
+        // Until something is found inside.
+        let node = &mut self.new.nodes[id as usize];
+        node.changed = node.created;
         let first = self.new.nodes.len();
         self.new.add(&job, batch, result);
         self.origin.resize(self.new.nodes.len(), GONE);
@@ -903,34 +964,27 @@ impl<'a> Update<'a> {
     /// Whether what is known about a folder from before still goes for this one in `from`.
     fn kept(&self, before: u32, from: u32, node: &Node, path: &Path) -> bool {
         let was = &self.old[before];
+        let named = self.old.job(before, PathBuf::new());
         let renamed = !path.ends_with(self.old.name(before));
-        // Some drives use a number again, but a new folder is newer than anything in the old one.
-        node.last <= was.last
-            // The name and kind of a folder decide what the things inside it are.
-            && node.kind == was.kind
-            && (node.kind != Kind::Other || !renamed)
-            && (was.parent == from && !renamed || !self.lost)
+        // Some drives use a number again, but not for a folder made at the same time.
+        node.created == was.created
+            && node.kind == named.kind
+            && (node.what == named.what || named.what.checkout())
+            // The names of the folders around something can decide what it is.
+            && (was.parent == from && !renamed || !node.plain() && !self.lost)
             && !self.unknown.iter().any(|changed| short(changed).starts_with(short(path)))
     }
 
     /// Has a folder read again with everything in it.
     fn queue(&mut self, id: u32) {
-        let job = self.job(id);
+        let job = self.new.job(id, self.new.path(id));
         let node = &mut self.new.nodes[id as usize];
         node.ty = Type::Pending;
         node.children = (0, 0);
-        node.checkout = None;
+        node.what = job.what;
+        node.kind = job.kind;
         node.unread = 0;
         self.jobs.push(job);
-    }
-
-    fn job(&self, id: u32) -> Job {
-        Job {
-            path: self.new.path(id),
-            id,
-            device: self.new.device(id),
-            kind: self.new[id].kind,
-        }
     }
 }
 
@@ -978,11 +1032,9 @@ mod tests {
     fn everything(index: &Index) -> Vec<String> {
         let line = |id: u32| {
             let n = &index[id];
-            let shown = (n.bytes, n.amount, n.kind, n.ty, n.checkout, n.incomplete());
-            let shared = (index.exclusive.get(&id), index.shared.get(&id));
-            // A folder's own date changes when something in it is deleted, but isn't read again.
-            let last = if n.dir() { 0 } else { n.last };
-            format!("{} {shown:?} {shared:?} {last}", index.path(id).display())
+            let shown = (n.bytes, n.amount, n.kind, n.ty, n.what, n.incomplete());
+            let dates = (n.changed, n.created, n.copied);
+            format!("{} {shown:?} {dates:?}", index.path(id).display())
         };
         let mut all: Vec<_> = (0..index.nodes.len() as u32).map(line).collect();
         all.push(format!(
@@ -1141,7 +1193,7 @@ mod tests {
         let pointer = b"gitdir: /repository/.git/worktrees/fix\n";
         fs::write(hidden.with_file_name(".git"), pointer).unwrap();
         let index = read(std::slice::from_ref(&root), 0);
-        let mut found: Vec<_> = index.suggestions.keys().map(|&id| index.path(id)).collect();
+        let mut found: Vec<_> = index.suggestions.iter().map(|&id| index.path(id)).collect();
         found.sort_unstable();
         assert_eq!(found, [hidden, project, library, python]);
         fs::remove_dir_all(root).unwrap();

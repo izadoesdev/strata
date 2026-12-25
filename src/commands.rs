@@ -133,7 +133,7 @@ impl Cmd {
             Keep => ("Select all but newest", ""),
             Review => ("Review generated files", "cmd-shift-g"),
             By(Sort::Name) => ("Name", ""),
-            By(Sort::Last) => ("Last used", ""),
+            By(Sort::Last) => ("Changed", ""),
             By(Sort::Size) => ("Size", ""),
             Minimum(100_000_000) => ("100 MB and up", ""),
             Minimum(_) => ("1 GB and up", ""),

@@ -1,8 +1,9 @@
 //! A made-up disk, so that pictures of the window show every kind of thing there is to find.
 use crate::{
     engine::Matches,
-    index::{Checkout, DATA, Index, LISTED, Node, Type},
+    index::{BLOCK, DATA, Index, LISTED, Node, Type},
     kind::{self, Kind},
+    known::{Signs, What},
     testing::find,
     text::unix_now,
 };
@@ -15,7 +16,7 @@ use std::{
 
 const MB: u64 = 1_000_000;
 
-/// Megabytes, days since it was last used, how many files, and where. A place that ends in a
+/// Megabytes, days since it was changed, how many files, and where. A place that ends in a
 /// slash is a folder that holds those files, next to whatever is listed inside it.
 const PLACES: &str = "
 14900 1 214000 /Applications/Xcode.app/
@@ -115,9 +116,9 @@ const COPIES: [&[&str]; 4] = [
 struct Item {
     inside: BTreeMap<String, Item>,
     ty: Type,
-    checkout: Option<Checkout>,
+    what: What,
     bytes: u64,
-    /// Days since it was last used.
+    /// Days since it was changed.
     idle: u64,
     files: u64,
 }
@@ -127,7 +128,7 @@ impl Item {
         Self {
             inside: BTreeMap::new(),
             ty,
-            checkout: None,
+            what: What::NOTHING,
             bytes: 0,
             idle: 0,
             files: 1,
@@ -142,10 +143,10 @@ pub fn disk() -> (Arc<Index>, Arc<Matches>) {
     for line in PLACES.trim().lines() {
         let mut parts = line.splitn(4, ' ');
         let [megabytes, idle, files, place] = [(); 4].map(|()| parts.next().unwrap());
-        let (checkout, place) = match place.split_once(':') {
-            Some(("repo", place)) => (Some(Checkout::Repository), place),
-            Some((_, place)) => (Some(Checkout::Worktree), place),
-            None => (None, place),
+        let (what, place) = match place.split_once(':') {
+            Some(("repo", place)) => (What::REPOSITORY, place),
+            Some((_, place)) => (What::WORKTREE, place),
+            None => (What::NOTHING, place),
         };
         let place = place.replace('~', "/Users/sam");
         let root = if place.starts_with("/System") {
@@ -158,7 +159,7 @@ pub fn disk() -> (Arc<Index>, Arc<Matches>) {
             let new = || Item::new(Type::Folder);
             item = item.inside.entry(part.to_owned()).or_insert_with(new);
         }
-        item.checkout = checkout;
+        item.what = what;
         if place.ends_with('/') {
             let small = || Item::new(Type::Small);
             item = item.inside.entry(String::new()).or_insert_with(small);
@@ -203,22 +204,26 @@ fn build(roots: [(&str, Item); 2]) -> Index {
     let mut next = 0;
     let mut waiting = VecDeque::new();
     for (id, (name, item)) in (0..).zip(roots) {
-        waiting.push_back((name.to_owned(), item, id, PathBuf::new(), Kind::Other));
+        waiting.push_back((name.to_owned(), item, id, PathBuf::new(), Kind::Other, true));
         next += 1;
     }
-    while let Some((name, item, parent, folder, within)) = waiting.pop_front() {
+    while let Some((name, item, parent, folder, within, plain)) = waiting.pop_front() {
         let id = index.nodes.len() as u32;
         let path = folder.join(&name);
+        let mut what = item.what;
+        if item.ty == Type::Folder && what == What::NOTHING && plain {
+            what = What::at(&path, Signs::ANY);
+        }
         let kind = match item.ty {
+            Type::Folder if what.known().is_some() => what.known().unwrap().kind,
             _ if within != Kind::Other => within,
-            Type::Folder => kind::folder(&path, true).unwrap_or(Kind::Other),
+            Type::Folder => Kind::Other,
             Type::Small if folder.ends_with("Documents") => Kind::Documents,
             _ => kind::file(name.as_ref()),
         };
         // Checkouts of one project share their packages.
-        if item.ty == Type::File && kind == Kind::Packages {
-            index.exclusive.insert(id, 0);
-        }
+        let copied = item.ty == Type::File && kind == Kind::Packages;
+        let changed = (unix_now() - item.idle * 86_400 - 1200) as u32;
         let first = next;
         next += item.inside.len() as u32;
         index.nodes.push(Node {
@@ -230,16 +235,19 @@ fn build(roots: [(&str, Item); 2]) -> Index {
             inode: id.into(),
             parent,
             name: index.names.len() as u32,
-            last: (unix_now() - item.idle * 86_400 - 1200) as u32,
+            changed,
+            created: changed,
+            copied: if copied { (item.bytes / BLOCK) as u32 } else { 0 },
             children: (first, next),
             kind,
             ty: item.ty,
-            checkout: item.checkout,
+            what,
             unread: 0,
         });
         index.names.extend_from_slice(name.as_bytes());
         for (name, item) in item.inside {
-            waiting.push_back((name, item, id, path.clone(), kind));
+            let plain = kind == Kind::Other || what.each();
+            waiting.push_back((name, item, id, path.clone(), kind, plain));
         }
     }
     index

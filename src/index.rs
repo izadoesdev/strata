@@ -1,6 +1,7 @@
 //! What a scan found: a tree of folders with the files worth listing.
 use crate::{
-    kind::{self, KINDS, Kind},
+    kind::{KINDS, Kind},
+    known::{Back, What},
     mac,
     scan::Change,
 };
@@ -21,10 +22,12 @@ pub const DATA: &str = "/System/Volumes/Data";
 /// When there are too many files to list, those under this size are counted together. A whole
 /// drive then fits in memory and in one small file.
 pub const LISTED: u64 = 1_000_000;
-/// Files from this size are in `large`, and are asked how much of their space is shared.
+/// Files from this size are in `large`.
 pub const LARGE: u64 = 10_000_000;
 /// The id of something that no longer exists.
 pub const GONE: u32 = u32::MAX;
+/// What drives give files space in.
+pub(crate) const BLOCK: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Type {
@@ -40,12 +43,6 @@ pub enum Type {
     Offline,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Checkout {
-    Repository,
-    Worktree,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
     /// Space used on disk. A folder's includes everything inside it.
@@ -56,12 +53,19 @@ pub struct Node {
     /// The folder this is in. A root is its own parent.
     pub parent: u32,
     pub(crate) name: u32,
-    /// When this was last changed or opened, in Unix seconds. Zero when unknown.
-    pub last: u32,
+    /// When this was last changed, in Unix seconds. For a folder, that is when any file inside
+    /// was. Zero when unknown.
+    pub changed: u32,
+    /// When this was made.
+    pub created: u32,
+    /// The part of `bytes` in files that started as copies of others, in blocks. They share
+    /// their space until one of them is changed.
+    pub(crate) copied: u32,
     pub(crate) children: (u32, u32),
     pub kind: Kind,
     pub ty: Type,
-    pub checkout: Option<Checkout>,
+    /// What a folder is.
+    pub what: What,
     /// Whether something here (`UNREAD`) or further inside (`INSIDE`) couldn't be read.
     pub(crate) unread: u8,
 }
@@ -97,8 +101,32 @@ impl Node {
         }
     }
 
-    pub fn idle_before(&self, cutoff: Option<u32>) -> bool {
-        cutoff.is_none_or(|t| self.last != 0 && self.last < t)
+    /// Counts a file, or another group of them, with this group.
+    pub(crate) fn add(&mut self, other: &Node) {
+        self.bytes += other.bytes;
+        self.amount += other.files();
+        self.changed = self.changed.max(other.changed);
+        // The first, so that everything in the group is at least this new.
+        self.created = match (self.created, other.created) {
+            (0, time) | (time, 0) => time,
+            (a, b) => a.min(b),
+        };
+        self.copied = self.copied.saturating_add(other.copied);
+    }
+
+    /// Whether this hasn't changed since then. Without a time, anything will do.
+    pub fn idle_since(&self, time: Option<u32>) -> bool {
+        time.is_none_or(|time| self.changed != 0 && self.changed < time)
+    }
+
+    /// Space in files that started as copies of others.
+    pub fn copied(&self) -> u64 {
+        u64::from(self.copied) * BLOCK
+    }
+
+    /// Whether only the things inside this say what it is.
+    pub fn plain(&self) -> bool {
+        self.dir() && (self.kind == Kind::Other || self.what.each())
     }
 
     /// Sorts the largest first, and equal ones in the same order after every scan.
@@ -115,6 +143,8 @@ pub struct Project {
     pub generated: Vec<u32>,
     pub generated_bytes: u64,
     pub worktree: bool,
+    /// When anything else was last changed, except by Git.
+    pub changed: u32,
 }
 
 #[derive(Clone, Default)]
@@ -126,8 +156,6 @@ pub struct Index {
     pub(crate) devices: Vec<u32>,
     /// The folder that counts each file with several names. Both are inodes on that device.
     pub(crate) links: HashMap<(u32, u64), u64>,
-    /// Space that only this file uses, for large files.
-    pub exclusive: HashMap<u32, u64>,
     pub errors: Vec<(PathBuf, String)>,
     /// Files under this size may be counted together. Every larger one is listed.
     pub keep: u64,
@@ -149,10 +177,8 @@ pub struct Index {
     pub highlights: Vec<u32>,
     pub large: Vec<u32>,
     pub projects: HashMap<u32, Project>,
-    /// Folders to review for cleanup, and what to know before deleting each.
-    pub suggestions: HashMap<u32, &'static str>,
-    /// Space in each folder that large files share with other files.
-    pub shared: HashMap<u32, u64>,
+    /// Folders that tools made and that nobody wrote anything in, the largest first.
+    pub suggestions: Vec<u32>,
     /// Folders that never answered, usually because macOS is asking for permission.
     pub stalled: usize,
     /// Total and free space, when every root is on one drive.
@@ -322,6 +348,10 @@ impl Index {
         for n in self.nodes.iter_mut().filter(|n| n.dir()) {
             n.bytes = 0;
             n.amount = 0;
+            n.copied = 0;
+            if !n.children().is_empty() {
+                n.changed = 0;
+            }
             n.unread &= UNREAD;
             if n.ty == Type::Pending {
                 n.unread = UNREAD;
@@ -331,7 +361,7 @@ impl Index {
         for i in (0..self.nodes.len()).rev() {
             let n = self.nodes[i];
             let id = i as u32;
-            let top = n.parent == id || self[n.parent].kind == Kind::Other;
+            let top = n.parent == id || self[n.parent].plain();
             if !n.dir() {
                 self.files += n.files();
                 if n.ty == Type::File && n.bytes >= LARGE {
@@ -342,7 +372,7 @@ impl Index {
                 self.stalled += 1;
             }
             // A folder of one kind stands for everything inside it.
-            if top && (!n.dir() || n.kind != Kind::Other) {
+            if top && !n.plain() {
                 let kind = n.kind as usize;
                 self.totals[kind] += n.bytes;
                 if n.ty == Type::Small {
@@ -356,7 +386,8 @@ impl Index {
                 let parent = &mut self.nodes[n.parent as usize];
                 parent.bytes += n.bytes;
                 parent.amount += n.files();
-                parent.last = parent.last.max(n.last);
+                parent.copied = parent.copied.saturating_add(n.copied);
+                parent.changed = parent.changed.max(n.changed);
                 if n.incomplete() {
                     parent.unread |= INSIDE;
                 }
@@ -368,7 +399,6 @@ impl Index {
         self.by_kind
             .par_iter_mut()
             .for_each(|ids| ids.sort_unstable_by_key(largest));
-        self.sum_shared();
         self.suggest();
         self.find_projects();
         self.highlight();
@@ -376,36 +406,20 @@ impl Index {
         self
     }
 
-    // Asking how much space a file shares is slow, so only large files were asked.
-    fn sum_shared(&mut self) {
-        let mut shared = HashMap::new();
-        for (&file, &exclusive) in &self.exclusive {
-            let extra = self[file].bytes.saturating_sub(exclusive);
-            let mut id = file;
-            while extra > 0 && self[id].parent != id {
-                id = self[id].parent;
-                *shared.entry(id).or_default() += extra;
-            }
-        }
-        self.shared = shared;
+    fn suggest(&mut self) {
+        let ids = self.by_kind.iter().flatten().copied();
+        self.suggestions = ids.filter(|&id| self.suggested(id)).collect();
+        let nodes = &self.nodes;
+        self.suggestions
+            .sort_unstable_by_key(|&id| nodes[id as usize].rank());
     }
 
-    fn suggest(&mut self) {
-        for kind in [Kind::Builds, Kind::Packages, Kind::Caches, Kind::Trash] {
-            for i in 0..self.by_kind[kind as usize].len() {
-                let id = self.by_kind[kind as usize][i];
-                let in_tools =
-                    matches!(self.name(id).to_str(), Some("node_modules" | "__pycache__"));
-                // Anything smaller isn't worth the time it takes to look at.
-                if self[id].dir()
-                    && self[id].bytes >= LISTED
-                    && (!in_tools || self.for_a_project(id))
-                    && let Some(reason) = kind::suggestion(&self.path(id), kind)
-                {
-                    self.suggestions.insert(id, reason);
-                }
-            }
-        }
+    fn suggested(&self, id: u32) -> bool {
+        // Anything smaller isn't worth the time it takes to look at.
+        self[id].bytes >= LISTED
+            && self[id].what.known().is_some_and(|known| {
+                known.back != Back::Keep && (!known.project || self.for_a_project(id))
+            })
     }
 
     /// Whether a folder is part of something someone works on, and not of an installed tool, which
@@ -420,7 +434,7 @@ impl Index {
             {
                 return false;
             }
-            if self[id].checkout.is_some() {
+            if self[id].what.checkout() {
                 return true;
             }
             let mut names = Path::new(self.name(id)).iter();
@@ -436,7 +450,7 @@ impl Index {
 
     fn find_projects(&mut self) {
         let found: Vec<_> = (0..self.nodes.len() as u32)
-            .filter(|&id| self[id].checkout.is_some())
+            .filter(|&id| self[id].what.checkout())
             .collect();
         self.projects = found
             .into_par_iter()
@@ -446,32 +460,29 @@ impl Index {
 
     fn project(&self, root: u32) -> Project {
         let mut project = Project {
-            worktree: self[root].checkout == Some(Checkout::Worktree),
+            worktree: self[root].what == What::WORKTREE,
             ..Default::default()
         };
         let mut usage = [0; KINDS.len()];
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
             let n = &self[id];
-            if n.kind == Kind::Other && n.dir() {
+            // One inside another stands by itself.
+            if n.what.checkout() && id != root {
+                continue;
+            }
+            if n.plain() {
                 pending.extend(n.children());
                 continue;
             }
             usage[n.kind as usize] += n.bytes;
-            // Leave general app caches, the Trash and unread folders out of project cleanup.
-            let rebuilds = match n.kind {
-                Kind::Builds | Kind::Packages => true,
-                Kind::Caches => !matches!(self.name(id).to_str(), Some("Caches" | ".cache")),
-                _ => false,
-            };
-            if rebuilds
-                && n.dir()
-                && n.bytes > 0
-                && self.suggestions.contains_key(&id)
-                && !n.incomplete()
-            {
+            let made = n.what.known().is_some_and(|known| known.project);
+            if made && n.bytes > 0 && !n.incomplete() {
                 project.generated.push(id);
                 project.generated_bytes += n.bytes;
+            }
+            if !made && n.kind != Kind::Git {
+                project.changed = project.changed.max(n.changed);
             }
         }
         project.usage = KINDS
@@ -502,7 +513,7 @@ impl Index {
                 || n.children().len() == 1
                 || (n.bytes > total / 22 && loose < n.bytes / 2);
             let project = self.projects.contains_key(&id);
-            if split && loose < n.bytes && n.dir() && n.kind == Kind::Other && !project {
+            if split && loose < n.bytes && n.plain() && !project {
                 pending.extend(n.children());
             } else {
                 self.highlights.push(id)

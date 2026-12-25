@@ -28,6 +28,7 @@ use crate::{
     engine::{Event, Matches, Status},
     index::Index,
     kind::KINDS,
+    known::What,
     testing,
     ui::Icons,
 };
@@ -349,7 +350,7 @@ fn select_and_filter() {
     s.keys("cmd-a cmd-shift-g");
     assert_eq!(s.read(|s| s.query.page), Generated);
     assert!(s.read(
-        |s| !s.rows.is_empty() && s.rows.iter().all(|id| s.disk.suggestions.contains_key(id))
+        |s| !s.rows.is_empty() && s.rows.iter().all(|id| s.disk.suggestions.contains(id))
     ));
 }
 
@@ -367,7 +368,7 @@ fn compare_and_keep() {
             && s.picked
                 .ids
                 .iter()
-                .all(|&i| s.disk[i].last < s.disk[s.newest.unwrap()].last)
+                .all(|&i| s.disk[i].changed < s.disk[s.newest.unwrap()].changed)
     }));
     s.keys("cmd-backspace");
     s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
@@ -493,10 +494,12 @@ fn update_and_draw() {
             inode: i as u64,
             parent: 0,
             name: disk.names.len() as u32,
-            last: 1234,
+            changed: 1234,
+            created: 1234,
+            copied: 0,
             children: if root { (1, 250_001) } else { (0, 0) },
             kind: crate::kind::Kind::Other,
-            checkout: None,
+            what: What::NOTHING,
             unread: 0,
         });
         disk.names.extend_from_slice(

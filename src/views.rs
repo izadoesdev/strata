@@ -403,7 +403,7 @@ impl Strata {
                     action(By(Sort::Last), cx)
                         .text_color(rgb(MUTED))
                         .text_size(px(12.))
-                        .child("Last used"),
+                        .child("Changed"),
                 );
             }
             bar = bar.child(
@@ -494,13 +494,8 @@ impl Strata {
         let path = disk.path(id);
         let parent = place(path.parent().unwrap_or(&path));
         let name = title(disk, id);
-        let last = age(n.last);
-        let shared = disk
-            .exclusive
-            .get(&id)
-            .map(|&own| n.bytes.saturating_sub(own))
-            .or_else(|| disk.shared.get(&id).copied())
-            .unwrap_or(0);
+        let last = age(n.changed);
+        let shared = n.copied();
         let mut note = if n.incomplete() && self.status.partial {
             String::new()
         } else if n.ty == Type::Pending {
@@ -556,19 +551,19 @@ impl Strata {
             subtitle = note.clone() + &subtitle;
         }
         let reason = if cleanup {
-            disk.suggestions.get(&id).copied()
+            n.what.known().map(|known| known.name)
         } else {
             None
         };
         let spoken = format!(
-            "{}, {size}, {subtitle}, last used {last}. {}",
+            "{}, {size}, {subtitle}, changed {last}. {}",
             place(&path),
             reason.unwrap_or("")
         );
         entry = entry.aria_label(spoken.clone()).tooltip(tip(spoken));
         let glyph = if page == Duplicates {
             COPY
-        } else if n.checkout.is_some() {
+        } else if n.what.checkout() {
             CODE
         } else if n.dir() {
             FOLDER

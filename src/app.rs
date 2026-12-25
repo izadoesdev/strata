@@ -108,7 +108,7 @@ impl Query {
                 .into_iter()
                 .filter(|&i| disk[i].ty != Type::Small)
                 .collect(),
-            Cleanup => disk.suggestions.keys().copied().collect(),
+            Cleanup => disk.suggestions.clone(),
             Generated => {
                 let mut ids: Vec<_> = self
                     .projects
@@ -150,7 +150,7 @@ impl Query {
                 let hit = |&i: &u32| place(&disk.path(i)).to_lowercase().contains(&query);
                 ids.retain(|&id| {
                     size(id) >= self.min
-                        && disk[id].idle_before(cutoff)
+                        && disk[id].idle_since(cutoff)
                         && (query.is_empty()
                             || if self.page == Duplicates {
                                 copies.groups[&id].iter().any(hit)
@@ -162,7 +162,7 @@ impl Query {
             match self.sort {
                 Sort::Size if matches!(self.page, Overview | Large | Category(_)) => {}
                 Sort::Size => ids.sort_unstable_by_key(|&i| (Reverse(size(i)), disk[i].inode)),
-                Sort::Last => ids.sort_unstable_by_key(|&i| (disk[i].last, disk[i].inode)),
+                Sort::Last => ids.sort_unstable_by_key(|&i| (disk[i].changed, disk[i].inode)),
                 Sort::Name => {
                     ids.sort_unstable_by(|&a, &b| disk.name(a).cmp(disk.name(b)).then(a.cmp(&b)))
                 }
@@ -476,7 +476,7 @@ impl Strata {
                     }
                 }
                 let rows = q.rows(&disk, &copies);
-                let review = disk.suggestions.keys().map(|&id| disk[id].bytes).sum();
+                let review = disk.suggestions.iter().map(|&id| disk[id].bytes).sum();
                 let sum = match q.page {
                     Page::Skipped => 0,
                     Page::Duplicates => copies.extra,
@@ -486,7 +486,7 @@ impl Strata {
                     copies.groups[&key]
                         .iter()
                         .copied()
-                        .max_by_key(|&id| disk[id].last)
+                        .max_by_key(|&id| disk[id].changed)
                 } else {
                     None
                 };

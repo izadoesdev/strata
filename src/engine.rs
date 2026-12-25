@@ -103,8 +103,9 @@ impl Matches {
     /// Whether a file still has the contents that were compared.
     fn holds(&self, old: &Node, new: &Index, id: u32) -> bool {
         let node = &new[id];
-        // The index only has seconds, and a newer date can also mean that someone opened it.
-        let untouched = node.last == old.last && u64::from(node.last) < self.started.as_secs();
+        // The index only has seconds.
+        let untouched =
+            node.changed == old.changed && u64::from(node.changed) < self.started.as_secs();
         let unchanged = || {
             let info = new.path(id).symlink_metadata();
             info.is_ok_and(|m| {
