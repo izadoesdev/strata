@@ -31,7 +31,7 @@ impl Query {
                 },
             );
             // Keep sections in the same order as their weights arrive.
-            groups.sort_by_key(|g| (g.verdict, g.sort == Sort::Tools, Reverse(g.bytes)));
+            groups.sort_by_key(|g| (g.standing(), Reverse(g.bytes)));
         }
         groups
     }
@@ -143,8 +143,7 @@ impl Strata {
     pub(super) fn outline(&mut self) {
         let mut visible = Vec::new();
         for (group, g) in self.cleanup.groups.iter().enumerate() {
-            let many = g.count > 1 && g.verdict != Verdict::OnlyCopy;
-            if many {
+            if g.count > 1 {
                 visible.push(Suggestion { group, id: None });
                 if !self.expanded(g) {
                     continue;

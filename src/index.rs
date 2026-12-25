@@ -645,14 +645,18 @@ impl Index {
             if n.bytes == 0 || n.ty == Type::Small {
                 continue;
             }
-            let loose: u64 = n
-                .children()
-                .filter(|&child| self[child].ty == Type::Small)
-                .map(|child| self[child].bytes)
-                .sum();
+            let (mut loose, mut little) = (0, 0);
+            for child in n.children().map(|child| &self[child]) {
+                if child.ty == Type::Small {
+                    loose += child.bytes;
+                } else if child.bytes < total / 100 {
+                    little += child.bytes;
+                }
+            }
+            // Nobody sees what a folder takes from a long list of little things that were in it.
             let split = n.parent == id
                 || n.children().len() == 1
-                || (n.bytes > total / 22 && loose < n.bytes / 2);
+                || (n.bytes > total / 22 && loose + little < n.bytes / 2);
             let project = self.projects.contains_key(&id);
             if split && loose < n.bytes && n.plain() && !project {
                 pending.extend(n.children());

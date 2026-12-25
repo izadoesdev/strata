@@ -149,240 +149,244 @@ impl Screen {
 #[test]
 #[ignore = "Saves the rendered pages in target/screens"]
 fn every_page() {
+    std::thread::scope(|scope| {
+        for (width, height) in [(760., 540.), (380., 560.), (1512., 949.), (380., 348.)] {
+            scope.spawn(move || pages(width, height));
+        }
+    });
+}
+
+fn pages(width: f32, height: f32) {
     let (disk, copies) = demo::disk();
     let judged = demo::judged(&disk);
-    for (width, height) in [(760., 540.), (380., 560.), (1512., 949.), (380., 348.)] {
-        let mut s = Screen::open(width, height);
-        let mut a11y = TestAppContext::single();
-        a11y.app = s.cx.app.clone();
-        VisualTestContext::from_window(s.window.into(), &a11y).simulate_accessibility_activation();
-        s.show(disk.clone(), copies.clone());
-        s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
-        s.save(if height == 348. {
-            "smallest"
-        } else {
-            "overview"
-        });
-        s.page(Cleanup);
-        s.save(if height == 348. {
-            "short-cleanup"
-        } else {
-            "cleanup"
-        });
-        s.keys("down right down space");
-        s.save(if height == 348. {
-            "short-expanded"
-        } else {
-            "expanded"
-        });
-        s.keys("left cmd-a");
-        s.save(if height == 348. {
-            "short-selected"
-        } else {
-            "cleanup-selected"
-        });
-        s.keys("cmd-backspace");
-        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
-        s.save(if height == 348. {
-            "short-confirm"
-        } else {
-            "cleanup-confirm"
-        });
-        s.keys("escape cmd-shift-a / t a r g e t down cmd-i");
-        s.until(|s| matches!(s.panel, Some(Panel::Details(_))));
-        s.update(|s, _| {
-            if let Some(Panel::Details(found)) = &mut s.panel {
-                found.advice = judged
-                    .advice
-                    .iter()
-                    .find(|a| a.id == found.advice.id)
-                    .unwrap()
-                    .clone();
-                found.frees = Some(disk[found.advice.id].bytes);
-            }
-        });
-        s.save(if height == 348. { "short-why" } else { "why" });
-        if height == 348. {
-            s.page(Browse);
-            s.save("short-browse");
-            continue;
+    let mut s = Screen::open(width, height);
+    let mut a11y = TestAppContext::single();
+    a11y.app = s.cx.app.clone();
+    VisualTestContext::from_window(s.window.into(), &a11y).simulate_accessibility_activation();
+    s.show(disk.clone(), copies.clone());
+    s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
+    s.save(if height == 348. {
+        "smallest"
+    } else {
+        "overview"
+    });
+    s.page(Cleanup);
+    s.save(if height == 348. {
+        "short-cleanup"
+    } else {
+        "cleanup"
+    });
+    s.keys("down right down space");
+    s.save(if height == 348. {
+        "short-expanded"
+    } else {
+        "expanded"
+    });
+    s.keys("left cmd-a");
+    s.save(if height == 348. {
+        "short-selected"
+    } else {
+        "cleanup-selected"
+    });
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    s.save(if height == 348. {
+        "short-confirm"
+    } else {
+        "cleanup-confirm"
+    });
+    s.keys("escape cmd-shift-a / t a r g e t down cmd-i");
+    s.until(|s| matches!(s.panel, Some(Panel::Details(_))));
+    s.update(|s, _| {
+        if let Some(Panel::Details(found)) = &mut s.panel {
+            found.advice = judged
+                .advice
+                .iter()
+                .find(|a| a.id == found.advice.id)
+                .unwrap()
+                .clone();
+            found.frees = Some(disk[found.advice.id].bytes);
         }
-        s.page(Cleanup);
-        s.keys("/ d e v i c e s");
-        s.save("command");
-        s.page(Changes);
-        s.save("dates");
-        s.compare();
-        s.save("changes");
-        for p in [
-            Browse, Large, Cleanup, Repos, Worktrees, Duplicates, Skipped,
-        ] {
-            s.page(p);
-            s.save(p.title());
-        }
-        for k in KINDS {
-            s.page(Category(k));
-            s.save(k.name());
-        }
-        s.page(Folder(testing::find(
-            &disk,
-            std::path::Path::new("/Users/sam/Dev"),
-        )));
-        s.save("folder");
-        s.page(Repos);
-        s.keys("cmd-a cmd-shift-g");
-        s.save("generated");
-        s.page(Duplicates);
-        s.keys("down enter");
-        s.save("compare");
-        s.command(Keep);
-        s.save("keep");
-        s.page(Large);
-        s.keys("down shift-down");
-        s.save("selection");
-        s.click(
-            if width > 690. { 300. } else { 100. },
-            111.,
-            MouseButton::Right,
-            Modifiers::default(),
-        );
-        s.save("menu");
-        s.keys("escape cmd-k");
-        s.save("palette");
-        s.keys("escape");
-        s.page(Cleanup);
-        s.keys("down right down space down space down space cmd-backspace");
-        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
-        s.save("confirm");
-        s.keys("escape");
-        s.page(Large);
-        s.keys("cmd-f l l a m a");
-        s.command(Idle(90));
-        s.save("filtered");
-        s.keys("cmd-f x x x");
-        s.save("nothing-found");
-        s.page(Overview);
-        s.command(Usage);
-        s.save("usage");
-        s.page(Large);
-        let moved = crate::journal::Trashed {
-            time: 0,
-            from: "/Users/sam/Downloads/old.dmg".into(),
-            to: "/Users/sam/.Trash/old.dmg".into(),
-            inode: 1,
-            frees: 4_500_000_000,
-        };
-        s.update(|s, _| {
-            s.receipt = Some(Receipt::moved(std::slice::from_ref(&moved), moved.frees))
-        });
-        s.save("undo");
-        s.update(|s, _| s.panel = Some(Panel::Empty(vec![moved.clone()])));
-        s.save("delete-confirm");
-        s.update(|s, _| {
-            s.receipt = Some(Receipt::moved(
-                &[moved.clone(), moved.clone()],
-                moved.frees * 2,
-            ));
-            s.panel = Some(Panel::Failed(crate::journal::Outcome {
-                done: vec![moved.clone(), moved],
-                failed: vec![
-                    (
-                        "/Users/sam/Movies/Screen recordings/Product tour 2026-09-14.mov".into(),
-                        "Another copy changed. Recheck duplicates.".into(),
-                    ),
-                    (
-                        "/Users/sam/Documents/Launch/launch-assets.zip".into(),
-                        "It changed since the scan, or macOS protects it.".into(),
-                    ),
-                ],
-                ..Default::default()
-            }))
-        });
-        s.save("partial-trash");
-        s.update(|s, _| s.receipt = None);
-        s.show(
-            disk.clone(),
-            Arc::new(Matches {
-                min: 10_000_000,
-                ..Default::default()
-            }),
-        );
-        s.page(Cleanup);
-        s.save("nothing-to-clean");
-        s.update(|s, _| s.status.judging = true);
-        s.save("judging");
-        s.update(|s, cx| {
-            let mut checking = (*judged).clone();
-            checking.weights = None;
-            s.events([Event::Judged(Arc::new(checking))], cx);
-        });
-        s.save("weighing");
-        s.page(Overview);
-        s.save("overview-weighing");
-        s.update(|s, _| s.status.judging = false);
-        s.page(Duplicates);
-        s.save("no-duplicates");
-        s.update(|s, _| s.status.search = Some((Arc::default(), 2400)));
-        s.save("checking");
-        s.show(disk.clone(), copies.clone());
-        s.update(|s, _| {
-            s.status = Status {
-                scan: Some((Arc::default(), Instant::now())),
-                ..Default::default()
-            }
-        });
-        s.save("refreshing");
-        s.update(|s, _| s.status.partial = true);
-        s.save("partial");
-        s.update(|s, cx| {
-            s.events([Event::Opened(vec!["/".into()])], cx);
-            s.waiting = false;
-            s.status = Status {
-                scan: Some((Arc::default(), Instant::now())),
-                partial: true,
-                ..Default::default()
-            };
-        });
-        s.save("first-scan");
-        s.update(|s, cx| {
-            s.events(
-                [
-                    Event::Status(Status::default()),
-                    Event::Failed("The selected drive is no longer connected.".into()),
-                ],
-                cx,
-            )
-        });
-        s.save("failed");
-        let mut long = (*disk).clone();
-        let id = long.large[0] as usize;
-        let end = long.nodes[id].name as usize;
-        let extra = "Very long name ".repeat(12);
-        long.names.splice(end..end, extra.bytes());
-        for node in &mut long.nodes[id + 1..] {
-            node.name += extra.len() as u32;
-        }
-        s.show(Arc::new(long), copies.clone());
-        s.page(Large);
-        s.save("long-names");
-        let (busy, copies, advice) = demo::busy();
-        s.show(busy, copies);
-        s.update(|s, cx| s.events([Event::Judged(advice)], cx));
-        s.save("little-safe");
+    });
+    s.save(if height == 348. { "short-why" } else { "why" });
+    if height == 348. {
         s.page(Browse);
-        s.save("busy-browse");
-        s.page(Repos);
-        s.save("busy-repos");
-        s.page(Worktrees);
-        s.save("busy-projects");
-        s.page(Cleanup);
-        s.save("busy-cleanup");
-        s.keys("down down space cmd-backspace");
-        s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
-        s.save("busy-confirm");
-        s.keys("right");
-        s.save("busy-expanded");
+        s.save("short-browse");
+        return;
     }
+    s.page(Cleanup);
+    s.keys("/ d e v i c e s");
+    s.save("command");
+    s.page(Changes);
+    s.save("dates");
+    s.compare();
+    s.save("changes");
+    for p in [
+        Browse, Large, Cleanup, Repos, Worktrees, Duplicates, Skipped,
+    ] {
+        s.page(p);
+        s.save(p.title());
+    }
+    for k in KINDS {
+        s.page(Category(k));
+        s.save(k.name());
+    }
+    s.page(Folder(testing::find(
+        &disk,
+        std::path::Path::new("/Users/sam/Dev"),
+    )));
+    s.save("folder");
+    s.page(Repos);
+    s.keys("cmd-a cmd-shift-g");
+    s.save("generated");
+    s.page(Duplicates);
+    s.keys("down enter");
+    s.save("compare");
+    s.command(Keep);
+    s.save("keep");
+    s.page(Large);
+    s.keys("down shift-down");
+    s.save("selection");
+    s.click(
+        if width > 690. { 300. } else { 100. },
+        111.,
+        MouseButton::Right,
+        Modifiers::default(),
+    );
+    s.save("menu");
+    s.keys("escape cmd-k");
+    s.save("palette");
+    s.keys("escape");
+    s.page(Cleanup);
+    s.keys("down right down space down space down space cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    s.save("confirm");
+    s.keys("escape");
+    s.page(Large);
+    s.keys("cmd-f l l a m a");
+    s.command(Idle(90));
+    s.save("filtered");
+    s.keys("cmd-f x x x");
+    s.save("nothing-found");
+    s.page(Overview);
+    s.command(Usage);
+    s.save("usage");
+    s.page(Large);
+    let moved = crate::journal::Trashed {
+        time: 0,
+        from: "/Users/sam/Downloads/old.dmg".into(),
+        to: "/Users/sam/.Trash/old.dmg".into(),
+        inode: 1,
+        frees: 4_500_000_000,
+    };
+    s.update(|s, _| s.receipt = Some(Receipt::moved(std::slice::from_ref(&moved), moved.frees)));
+    s.save("undo");
+    s.update(|s, _| s.panel = Some(Panel::Empty(vec![moved.clone()])));
+    s.save("delete-confirm");
+    s.update(|s, _| {
+        s.receipt = Some(Receipt::moved(
+            &[moved.clone(), moved.clone()],
+            moved.frees * 2,
+        ));
+        s.panel = Some(Panel::Failed(crate::journal::Outcome {
+            done: vec![moved.clone(), moved],
+            failed: vec![
+                (
+                    "/Users/sam/Movies/Screen recordings/Product tour 2026-09-14.mov".into(),
+                    "Another copy changed. Recheck duplicates.".into(),
+                ),
+                (
+                    "/Users/sam/Documents/Launch/launch-assets.zip".into(),
+                    "It changed since the scan, or macOS protects it.".into(),
+                ),
+            ],
+            ..Default::default()
+        }))
+    });
+    s.save("partial-trash");
+    s.update(|s, _| s.receipt = None);
+    s.show(
+        disk.clone(),
+        Arc::new(Matches {
+            min: 10_000_000,
+            ..Default::default()
+        }),
+    );
+    s.page(Cleanup);
+    s.save("nothing-to-clean");
+    s.update(|s, _| s.status.judging = true);
+    s.save("judging");
+    s.update(|s, cx| {
+        let mut checking = (*judged).clone();
+        checking.weights = None;
+        s.events([Event::Judged(Arc::new(checking))], cx);
+    });
+    s.save("weighing");
+    s.page(Overview);
+    s.save("overview-weighing");
+    s.update(|s, _| s.status.judging = false);
+    s.page(Duplicates);
+    s.save("no-duplicates");
+    s.update(|s, _| s.status.search = Some((Arc::default(), 2400)));
+    s.save("checking");
+    s.show(disk.clone(), copies.clone());
+    s.update(|s, _| {
+        s.status = Status {
+            scan: Some((Arc::default(), Instant::now())),
+            ..Default::default()
+        }
+    });
+    s.save("refreshing");
+    s.update(|s, _| s.status.partial = true);
+    s.save("partial");
+    s.update(|s, cx| {
+        s.events([Event::Opened(vec!["/".into()])], cx);
+        s.waiting = false;
+        s.status = Status {
+            scan: Some((Arc::default(), Instant::now())),
+            partial: true,
+            ..Default::default()
+        };
+    });
+    s.save("first-scan");
+    s.update(|s, cx| {
+        s.events(
+            [
+                Event::Status(Status::default()),
+                Event::Failed("The selected drive is no longer connected.".into()),
+            ],
+            cx,
+        )
+    });
+    s.save("failed");
+    let mut long = (*disk).clone();
+    let id = long.large[0] as usize;
+    let end = long.nodes[id].name as usize;
+    let extra = "Very long name ".repeat(12);
+    long.names.splice(end..end, extra.bytes());
+    for node in &mut long.nodes[id + 1..] {
+        node.name += extra.len() as u32;
+    }
+    s.show(Arc::new(long), copies.clone());
+    s.page(Large);
+    s.save("long-names");
+    let (busy, copies, advice) = demo::busy();
+    s.show(busy, copies);
+    s.update(|s, cx| s.events([Event::Judged(advice)], cx));
+    s.save("little-safe");
+    s.page(Browse);
+    s.save("busy-browse");
+    s.page(Repos);
+    s.save("busy-repos");
+    s.page(Worktrees);
+    s.save("busy-projects");
+    s.page(Cleanup);
+    s.save("busy-cleanup");
+    s.keys("down down space cmd-backspace");
+    s.until(|s| matches!(s.panel, Some(Panel::Confirm(..))));
+    s.save("busy-confirm");
+    s.keys("right");
+    s.save("busy-expanded");
 }
 
 impl Screen {
@@ -1067,6 +1071,7 @@ fn review_a_busy_disk_without_preselecting_anything() {
             advice.weights.as_ref().unwrap().together(eligible)
         );
         assert_eq!(s.map.could[&s.disk.roots[0]], offer.amount);
+        assert_eq!(s.disk.name(s.rows[0]), "atlas.worktrees");
         for a in &advice.advice {
             if a.tool.is_some() {
                 assert!(!s.map.could.contains_key(&a.id));
@@ -1075,7 +1080,10 @@ fn review_a_busy_disk_without_preselecting_anything() {
     });
     s.click(680., 69., MouseButton::Left, Modifiers::default());
     s.until(|s| s.query.page == Cleanup && s.work.is_none());
-    assert!(s.read(|s| s.picked.ids.is_empty()));
+    s.read(|s| {
+        assert!(s.picked.ids.is_empty());
+        assert_eq!(s.item_count(), s.cleanup.groups.len());
+    });
     s.keys("down down space cmd-backspace");
     s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 77));
     s.read(|s| {
@@ -1089,6 +1097,18 @@ fn review_a_busy_disk_without_preselecting_anything() {
     assert!(s.read(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.rows.len() == 78)));
     s.keys("left");
     assert!(s.read(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.rows.len() == 1 && plan.items.len() == 77)));
+
+    // What has to stay can't be chosen all at once, only one by one.
+    s.keys("escape cmd-shift-a");
+    let stays = |g: &crate::report::Group| g.verdict == Verdict::OnlyCopy && g.count > 1;
+    let worktrees = s.read(|s| s.cleanup.groups.iter().position(stays).unwrap());
+    for _ in 0..=worktrees {
+        s.keys("down");
+    }
+    s.keys("space");
+    assert!(s.read(|s| s.picked.ids.is_empty()));
+    s.keys("right down space");
+    assert_eq!(s.read(|s| s.picked.ids.len()), 1);
 }
 
 #[test]

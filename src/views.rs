@@ -8,7 +8,7 @@ use crate::{
     },
     commands::{Cmd::*, *},
     field::{Erase, MoveCaret},
-    index::{DATA, Type},
+    index::{DATA, Node, Type},
     text::{age, bytes, count, place, when},
     ui::*,
 };
@@ -60,9 +60,10 @@ fn familiar(disk: &crate::index::Listing, id: u32) -> String {
         .map_or_else(|| title(disk, id), str::to_owned)
 }
 
-fn glyph(kind: crate::kind::Kind, folder: bool) -> &'static str {
+fn glyph(node: &Node) -> &'static str {
     use crate::kind::Kind::*;
-    match kind {
+    match node.kind {
+        _ if node.what.checkout() => CODE,
         Builds => BUILD,
         Packages | Git => CODE,
         Trash => BIN,
@@ -73,7 +74,7 @@ fn glyph(kind: crate::kind::Kind, folder: bool) -> &'static str {
             "M3 6A9 4 0 0 1 21 6A9 4 0 0 1 3 6M3 6V18A9 4 0 0 0 21 18V6M3 12A9 4 0 0 0 21 12"
         }
         Apps => "M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z",
-        _ if folder => FOLDER,
+        _ if node.dir() => FOLDER,
         _ => FILE,
     }
 }
@@ -445,10 +446,9 @@ impl Strata {
         let lines = &self.cleanup.visible;
         let item = lines[i];
         let group = &self.cleanup.groups[item.group];
-        let verdict = group.verdict;
         let standing = group.standing();
         let first = i == 0 || self.cleanup.groups[lines[i - 1].group].standing() != standing;
-        let child = item.id.is_some() && group.count > 1 && verdict != Verdict::OnlyCopy;
+        let child = item.id.is_some() && group.count > 1;
         let open = self.expanded(group);
         let cursor = self.picked.cursor == Some(i);
         let (name, path, why, size, back, tool, choice) = if let Some(id) = item.id {
@@ -558,7 +558,10 @@ impl Strata {
                     })),
             );
         } else {
-            entry = entry.child(icon(CODE, 18., MUTED));
+            let first = self.judged.advice[group.members[0]].id;
+            let own = standing.verdict().is_none();
+            let sign = if own { CODE } else { glyph(&self.disk[first]) };
+            entry = entry.child(icon(sign, 18., MUTED));
         }
         entry = entry.child(
             col()
@@ -846,7 +849,9 @@ impl Strata {
         let more =
             (safe > 0 && could > safe).then(|| format!("{} more could go", bytes(could - safe)));
         let amount = if let Some(a) = project {
-            Some(a.standing().amount(n.bytes, self.alone(id)))
+            // The size is already right above this.
+            let back = self.alone(id).filter(|_| !a.standing().stays());
+            back.map(|n| format!("{} back", bytes(n)))
         } else if safe > 0 {
             Some(format!("{} safe", bytes(safe)))
         } else if could > 0 {
@@ -882,13 +887,7 @@ impl Strata {
         if browse && width < 600. {
             subtitle = format!("{percent} · {subtitle}");
         }
-        let glyph = if page == Duplicates {
-            COPY
-        } else if n.what.checkout() {
-            CODE
-        } else {
-            glyph(n.kind, n.dir())
-        };
+        let glyph = if page == Duplicates { COPY } else { glyph(n) };
         let tint = if page.mapped() && n.kind != crate::kind::Kind::Other {
             n.kind.color()
         } else {
