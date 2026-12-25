@@ -42,8 +42,9 @@ impl Journal {
     }
 
     pub fn add(&self, item: &Trashed) -> io::Result<()> {
-        let mut line = serde_json::to_vec(item)?;
-        line.push(b'\n');
+        // Its own line, even when the last one was never finished.
+        let line = [b"\n", &*serde_json::to_vec(item)?, b"\n"].concat();
+        let _alone = self.alone();
         let file = File::options()
             .append(true)
             .create(true)
@@ -54,11 +55,21 @@ impl Journal {
 
     /// Everything that is still in the Trash, or may be. The last things to go come last.
     pub fn all(&self) -> Vec<Trashed> {
-        let lines = fs::read_to_string(&self.file).unwrap_or_default();
-        let items = lines
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok());
-        items.filter(|item| !gone(item)).collect()
+        self.read().unwrap_or_default()
+    }
+
+    fn read(&self) -> io::Result<Vec<Trashed>> {
+        let data = fs::read(&self.file)?;
+        let lines = data.split(|&byte| byte == b'\n');
+        let items = lines.filter_map(|line| serde_json::from_slice(line).ok());
+        Ok(items.filter(|item| !gone(item)).collect())
+    }
+
+    /// Keeps other windows and commands from writing here until this is dropped.
+    fn alone(&self) -> Option<File> {
+        let folder = File::open(self.file.parent()?).ok()?;
+        folder.lock().ok()?;
+        Some(folder)
     }
 
     /// The things that went last, all at once.
@@ -116,8 +127,9 @@ impl Journal {
 
     /// Forgets what isn't in the Trash any more.
     fn tidy(&self) -> io::Result<()> {
+        let _alone = self.alone();
         let mut lines = vec![];
-        for item in self.all() {
+        for item in self.read()? {
             serde_json::to_writer(&mut lines, &item)?;
             lines.push(b'\n');
         }
@@ -135,12 +147,14 @@ fn gone(item: &Trashed) -> bool {
 
 /// Makes sure that this is what was moved, and that it is in the Trash.
 fn still(item: &Trashed) -> io::Result<()> {
+    let folder = item.to.parent().ok_or(ErrorKind::NotFound)?;
     let trash = |part| part == ".Trash" || part == ".Trashes";
-    let inside = item.to.iter().any(trash) && !item.to.iter().any(|part| part == "..");
+    // A link could lead to anything, such as where someone put it back by themselves.
+    let inside = folder.iter().any(trash) && folder.canonicalize()? == folder;
     if inside && item.to.symlink_metadata()?.ino() == item.inode {
         return Ok(());
     }
-    Err(io::Error::other("It isn’t in the Trash any more."))
+    Err(ErrorKind::NotFound.into())
 }
 
 fn reason(error: &io::Error) -> String {
@@ -248,12 +262,44 @@ mod tests {
         assert_eq!((outcome.done.len(), outcome.failed.len()), (1, 0));
         assert!(!first.to.exists() && journal.all().is_empty());
 
+        // The Trash is a link to where someone put something back.
+        let back = trashed(&root, "d", 9);
+        let (trash, real) = (root.join(".Trash"), root.join("real"));
+        fs::rename(&trash, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &trash).unwrap();
+        let outcome = journal.empty(vec![back.clone()]);
+        assert!(outcome.done.is_empty() && back.to.exists());
+        assert_eq!(outcome.failed[0].1, "It isn’t in the Trash any more.");
+
         // Only what is in the Trash.
         let astray = Trashed {
             to: second.from.clone(),
             ..second
         };
         assert!(journal.empty(vec![astray.clone()]).done.is_empty() && astray.to.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_line_takes_nothing_else_with_it() {
+        let root = testing::folder("journal-damaged");
+        let file = root.join("moved.jsonl");
+        let journal = Journal { file: file.clone() };
+        let [first, second] = ["a", "b"].map(|name| trashed(&root, name, 1));
+        journal.add(&first).unwrap();
+        let mut damaged = File::options().append(true).open(&file).unwrap();
+        damaged.write_all(b"\xff\n{\"time\":5,\"from").unwrap();
+        journal.add(&second).unwrap();
+        assert_eq!(journal.all(), [first.clone(), second.clone()]);
+        journal.tidy().unwrap();
+        assert_eq!(journal.all(), [first, second]);
+
+        // Not being able to read it is no reason to write over it.
+        let saved = fs::read(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(journal.tidy().is_err());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), saved);
         fs::remove_dir_all(root).unwrap();
     }
 }

@@ -153,7 +153,16 @@ fn move_item(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     if protected(path) {
         return Err("This location is protected.".into());
     }
-    mac::trash(path, device, inode)
+    if path.is_symlink() {
+        return Err("It’s a link to something else, and takes no space.".into());
+    }
+    let to = mac::trash(path, device, inode)?;
+    // Without links, so that a new one can't lead anywhere else later.
+    let folder = to.parent().and_then(|folder| folder.canonicalize().ok());
+    match (folder, to.file_name()) {
+        (Some(folder), Some(name)) => Ok(folder.join(name)),
+        _ => Ok(to),
+    }
 }
 
 fn protected(path: &Path) -> bool {
