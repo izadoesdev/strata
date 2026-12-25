@@ -35,10 +35,13 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
     let mut advice = judge.all();
     let fits = filter.fits(&listing);
     advice.retain(|advice| fits(advice.id));
-    // In a list to choose from, the others are weighed in the background.
     let plan = !yes && !someone(how);
-    let first = if plan { Verdict::Check } else { Verdict::Safe };
-    let first = up_to(first, &advice);
+    let first = match wanted {
+        _ if plan => up_to(Verdict::Check, &advice),
+        // A list to choose from opens right away, and says more as soon as it can.
+        None if !yes => &[],
+        _ => safe(&advice),
+    };
     let seen = AtomicU64::default();
     let weights = print::waiting("Weighing", &seen, || judge.weigh(first, &seen, &|| false));
     let mut weights = weights.unwrap_or_default();

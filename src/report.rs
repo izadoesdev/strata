@@ -160,14 +160,24 @@ pub struct Usage {
 /// What `strata clean` would offer.
 #[derive(Debug, Default, Serialize)]
 pub struct Chances {
-    pub safe: Rest,
-    /// What comes back when all of that goes, if that was quick to find out.
+    /// What comes back when everything safe goes.
     pub frees: Option<u64>,
-    pub unknown: Rest,
-    pub check: Rest,
-    pub only_copy: Rest,
+    pub safe: Chance,
+    pub unknown: Chance,
+    pub check: Chance,
+    /// What Strata leaves to a command of its own.
+    pub tools: Chance,
+    pub only_copy: Chance,
     /// The same by what it is.
     pub groups: Vec<Group>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Chance {
+    pub count: usize,
+    pub bytes: u64,
+    /// What comes back when all of it goes, if that was quick to find out.
+    pub frees: Option<u64>,
 }
 
 pub fn kinds(index: &Index) -> Vec<Usage> {
@@ -186,17 +196,21 @@ pub fn kinds(index: &Index) -> Vec<Usage> {
 pub fn overview(
     listing: &Listing,
     advice: &[Advice],
-    weights: Option<&Weights>,
+    weights: &Weights,
     before: Option<&Index>,
     trashed: &[Trashed],
     limit: usize,
 ) -> Overview {
-    let count = |verdict: Verdict| {
-        let some = advice.iter().filter(|advice| advice.verdict == verdict);
-        let sizes = some.map(|advice| listing[advice.id].bytes);
-        let (count, bytes) = sizes.fold((0, 0), |(count, sum), bytes| (count + 1, sum + bytes));
-        Rest { count, bytes }
+    let chance = |fits: &dyn Fn(&Advice) -> bool| {
+        let some: Vec<_> = (0..advice.len()).filter(|&i| fits(&advice[i])).collect();
+        Chance {
+            count: some.len(),
+            bytes: some.iter().map(|&i| listing[advice[i].id].bytes).sum(),
+            frees: weights.together(some),
+        }
     };
+    let by = |verdict| chance(&|one| one.verdict == verdict && one.tool.is_none());
+    let safe = by(Verdict::Safe);
     Overview {
         disk: listing
             .capacity
@@ -204,17 +218,13 @@ pub fn overview(
         kinds: kinds(listing),
         largest: first(listing, listing.highlights.clone(), limit).0,
         clean: Chances {
-            safe: count(Verdict::Safe),
-            frees: weights.map(|weights| weights.back(|i| advice[i].verdict == Verdict::Safe)),
-            unknown: count(Verdict::Unknown),
-            check: count(Verdict::Check),
-            only_copy: count(Verdict::OnlyCopy),
-            groups: groups(
-                listing,
-                advice,
-                weights.unwrap_or(&Weights::default()),
-                |_| true,
-            ),
+            frees: safe.frees,
+            safe,
+            unknown: by(Verdict::Unknown),
+            check: by(Verdict::Check),
+            tools: chance(&|one| one.tool.is_some()),
+            only_copy: by(Verdict::OnlyCopy),
+            groups: groups(listing, advice, weights, |_| true),
         },
         changes: before.map(|before| Since::day(listing, before)),
         trash: Rest {
@@ -421,7 +431,7 @@ impl Sort {
 }
 
 /// Puts everything that `fits` in groups: what is safe first, and what gives back the most first
-/// of each.
+/// of each. What Strata leaves to other commands comes last.
 pub fn groups(
     listing: &Listing,
     advice: &[Advice],
@@ -445,24 +455,37 @@ pub fn groups(
                 members: vec![],
             }),
         };
-        if group.why != one.why {
+        group.count += 1;
+        if group.count > 1 {
             group.why = group.sort.why(group.verdict).into();
         }
-        group.count += 1;
         group.bytes += listing[one.id].bytes;
         group.members.push(i);
     }
     for group in &mut groups {
         group.frees = weights.together(group.members.iter().copied());
-        if let ([one], true) = (&group.members[..], !matches!(group.sort, Sort::Series(_)))
-            && let Some(what) = Item::new(listing, advice[*one].id).what
-        {
-            group.name = what.into();
+        // What a few things are says more than what they have in common.
+        if group.sort == Sort::Tools || group.count == 1 && !matches!(group.sort, Sort::Series(_)) {
+            let mut names = vec![];
+            for &one in &group.members {
+                let what = Item::new(listing, advice[one].id).what;
+                names.extend(what.filter(|what| !names.contains(what)));
+            }
+            match names[..] {
+                [] => {}
+                [one] => group.name = one.into(),
+                [one, other] => group.name = format!("{one} and {other}"),
+                [one, other, ..] => {
+                    let more = names.len() - 2;
+                    group.name = format!("{one}, {other} and {more} more");
+                }
+            }
         }
     }
     groups.sort_by_key(|group| {
         let space = group.frees.unwrap_or(group.bytes);
-        (group.verdict, std::cmp::Reverse(space))
+        let tools = group.sort == Sort::Tools;
+        (group.verdict, tools, std::cmp::Reverse(space))
     });
     groups
 }
@@ -599,6 +622,9 @@ pub struct Why {
     /// What takes the most space in it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub largest: Vec<Item>,
+    /// What in it could go by itself.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<Group>,
 }
 
 #[derive(Debug, Serialize)]
@@ -626,6 +652,7 @@ pub fn why(judge: &Judge, id: u32) -> Why {
         used_by: judge.used_by(id).map(Into::into),
         source: None,
         largest: first(listing, inside, INSIDE).0,
+        groups: vec![],
     }
 }
 
@@ -670,6 +697,7 @@ pub fn why_file(path: &Path, info: &Metadata, busy: &Busy) -> Why {
         used_by: busy.who(path).map(|program| program.name.clone()),
         source: mac::source(path),
         largest: vec![],
+        groups: vec![],
     }
 }
 

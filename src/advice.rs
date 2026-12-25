@@ -329,10 +329,12 @@ impl<'index> Judge<'index> {
         if node.what.checkout() {
             return self.checkout(id);
         }
-        if node.plain() {
-            if let Some(advice) = self.inside(id) {
-                return advice;
-            }
+        if node.plain()
+            && let Some(advice) = self.inside(id)
+        {
+            return advice;
+        }
+        if node.plain() || node.what.app() {
             let older = self.older(node.parent).into_iter();
             let older = older.filter(|older| older.id == id).collect();
             if let Some(older) = self.left_alone(older).pop() {
@@ -745,8 +747,8 @@ impl<'index> Judge<'index> {
         let mut all: HashMap<String, Vec<u32>> = HashMap::new();
         for id in index[folder].children() {
             let node = &index[id];
-            let plain = node.plain() && !node.what.checkout() && !node.incomplete();
-            if plain && node.bytes >= LISTED {
+            let one = (node.plain() || node.what.app()) && !node.what.checkout();
+            if one && node.bytes >= LISTED && !node.incomplete() {
                 let name = index.name(id).to_string_lossy();
                 all.entry(series(&name)).or_default().push(id);
             }
@@ -1206,6 +1208,7 @@ mod tests {
             for (name, file) in [
                 ("builds/App-#-Dev", "app"),
                 ("builds/#", "app"),
+                ("apps/App-#.app", "Contents/MacOS/app"),
                 ("again/part-#", "part"),
                 ("kept/App-#", "app"),
             ] {
@@ -1234,12 +1237,11 @@ mod tests {
         let found = judge(&root, busy);
         let mut names: Vec<_> = found.keys().map(String::as_str).collect();
         names.sort_unstable();
-        let apps = ["builds/App-1.1-Dev", "builds/App-1.5-Dev"];
-        let rest = ["1.1", "1.2", "1.3", "1.4", "1.5"].map(|name| format!("builds/{name}"));
-        assert_eq!(
-            names,
-            [&rest.each_ref().map(|name| &**name)[..], &apps].concat()
-        );
+        let old = 1..=5;
+        let mut expected: Vec<_> = old.clone().map(|n| format!("apps/App-1.{n}.app")).collect();
+        expected.extend(old.map(|n| format!("builds/1.{n}")));
+        expected.extend(["builds/App-1.1-Dev", "builds/App-1.5-Dev"].map(Into::into));
+        assert_eq!(names, expected);
         let app = &found["builds/App-1.5-Dev"];
         assert_eq!(app.verdict, Unknown);
         assert_eq!(app.why, "There are 3 newer ones next to it.");

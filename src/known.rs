@@ -614,6 +614,10 @@ impl What {
         matches!(self, Self::REPOSITORY | Self::WORKTREE)
     }
 
+    pub fn app(self) -> bool {
+        self.known().is_some_and(|known| known.place == "*.app")
+    }
+
     /// Whether what is inside are separate things.
     pub fn each(self) -> bool {
         self.known().is_some_and(|known| known.back == Each)

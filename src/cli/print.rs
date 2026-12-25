@@ -1,11 +1,14 @@
 //! Terminal answers. Keep the path last so pipes can read the same columns at any width.
-use super::terminal::{Ink::*, Page, dumb};
+use super::terminal::{
+    Ink::{self, *},
+    Page, dumb,
+};
 use crate::{
     advice::{Advice, Verdict},
     journal::Trashed,
     report::{
-        Acted, Changes, Clean, Duplicates, Item, List, Overview, Projects, Rest, Scan, Suggestions,
-        Usage, Why,
+        Acted, Chances, Changes, Clean, Duplicates, Group, Item, List, Overview, Projects, Rest,
+        Scan, Sort, Suggestions, Usage, Why,
     },
     text::{age, bytes, count, when},
 };
@@ -168,6 +171,116 @@ fn items(page: &mut Page, heading: &str, items: &[Item], folder: Option<&Path>) 
     }
 }
 
+/// What comes back when something goes. Until that is known, it is no more than its size.
+pub(super) fn back(frees: Option<u64>, size: u64) -> String {
+    match frees {
+        Some(frees) => bytes(frees),
+        None => format!("≤{}", bytes(size)),
+    }
+}
+
+/// What people read above things that were judged alike. Strata leaves those with a command of
+/// their own to that command.
+pub(super) fn standing(verdict: Verdict, tool: bool) -> (Ink, &'static str) {
+    match tool {
+        true => (Plain, "Own command"),
+        false => (verdict.into(), verdict.name()),
+    }
+}
+
+/// One line for each verdict, with as many of its groups as there is room for.
+fn chances(page: &mut Page, clean: &Chances) {
+    page.row()
+        .cell(Bold, "What could go", 13)
+        .add(Quiet, "     Back");
+    for (verdict, tool, chance) in [
+        (Verdict::Safe, false, &clean.safe),
+        (Verdict::Unknown, false, &clean.unknown),
+        (Verdict::Check, false, &clean.check),
+        (Verdict::Check, true, &clean.tools),
+        (Verdict::OnlyCopy, false, &clean.only_copy),
+    ] {
+        if chance.count == 0 {
+            continue;
+        }
+        let (ink, name) = standing(verdict, tool);
+        // Neither of these goes, so there is only what they take.
+        let stays = tool || verdict == Verdict::OnlyCopy;
+        let amount = |frees, size| {
+            if stays {
+                bytes(size)
+            } else {
+                back(frees, size)
+            }
+        };
+        let total = format!("{:>9}  ", amount(chance.frees, chance.bytes));
+        let about = match (tool, stays) {
+            (true, _) => "on disk: ",
+            (_, true) => "has to stay: ",
+            _ => "",
+        };
+        let mut left = if page.pipe { usize::MAX } else { page.width };
+        left = left.saturating_sub(13 + total.width() + about.width());
+        let mut row = page.row();
+        row.cell(ink, name, 13)
+            .add(if stays { Quiet } else { Bold }, &total)
+            .add(Quiet, about);
+        let groups: Vec<_> = clean
+            .groups
+            .iter()
+            .filter(|group| (group.verdict, group.sort == Sort::Tools) == (verdict, tool))
+            .map(|group| (&group.name, amount(group.frees, group.bytes)))
+            .collect();
+        for (i, (name, amount)) in groups.iter().enumerate() {
+            let comma = if i > 0 { ", " } else { "" };
+            let more = format!(", {} more", groups.len() - i);
+            let width = comma.width() + name.width() + 1 + amount.width();
+            let rest = if i + 1 < groups.len() {
+                more.width()
+            } else {
+                0
+            };
+            if i > 0 && width + rest > left {
+                row.add(Quiet, more);
+                break;
+            }
+            row.add(Quiet, comma).text(*name);
+            if groups.len() > 1 {
+                row.add(Quiet, format!(" {amount}"));
+            }
+            left = left.saturating_sub(width);
+        }
+    }
+}
+
+/// A line for each group, with why it can go or has to stay.
+fn groups(page: &mut Page, groups: &[Group]) {
+    let names = groups.iter().map(|group| group.name.width());
+    let name = names.max().unwrap_or(0);
+    let name = if page.pipe {
+        name
+    } else {
+        name.min(page.width / 3)
+    } + 2;
+    let mut before = "";
+    for group in groups {
+        let tool = group.sort == Sort::Tools;
+        let (ink, verdict) = standing(group.verdict, tool);
+        let stays = tool || group.verdict == Verdict::OnlyCopy;
+        let amount = match stays {
+            true => bytes(group.bytes),
+            false => back(group.frees, group.bytes),
+        };
+        let new = page.pipe || std::mem::replace(&mut before, verdict) != verdict;
+        page.row()
+            .cell(ink, if new { verdict } else { "" }, 13)
+            .add(if stays { Quiet } else { Bold }, format!("{amount:>9}"))
+            .add(Quiet, format!("{:>5}  ", group.count))
+            .cell(Plain, &group.name, name)
+            .add(Quiet, &group.why);
+    }
+}
+
 fn delta(by: i64) -> String {
     let sign = match by.cmp(&0) {
         std::cmp::Ordering::Less => "-",
@@ -253,40 +366,26 @@ fn overview_page(page: &mut Page, answer: &Overview) {
     items(page, "Largest", &answer.largest, base(&answer.scan));
     page.row();
     let clean = &answer.clean;
-    let size = |rest: &Rest| format!("{} on disk", bytes(rest.bytes));
-    let safe = match clean.frees {
-        Some(n) => format!("{} back after emptying the Trash", bytes(n)),
-        None => size(&clean.safe) + ", checking takes longer",
-    };
-    for (ink, verdict, rest, about) in [
-        (Good, Verdict::Safe, &clean.safe, safe),
-        (Caution, Verdict::Check, &clean.check, size(&clean.check)),
-        (
-            Danger,
-            Verdict::OnlyCopy,
-            &clean.only_copy,
-            size(&clean.only_copy),
-        ),
-    ] {
-        if rest.count > 0 {
-            page.row()
-                .add(ink, format!("{:<11}  {:>3}", verdict.name(), rest.count))
-                .text(format!("   {about}"));
-        }
+    if !clean.groups.is_empty() {
+        chances(page, clean);
     }
     if answer.trash.count > 0 {
-        page.title("Trash")
-            .text(format!("  {} from Strata   ", bytes(answer.trash.bytes)))
+        page.row()
+            .cell(Bold, "In the Trash", 13)
+            .text(format!("{:>9}  ", bytes(answer.trash.bytes)))
+            .add(Accent, "strata empty")
+            .add(Quiet, " or ")
             .add(Accent, "strata undo");
     }
-    page.row()
-        .add(Accent, "strata browse")
-        .text("  Explore folder by folder");
-    if clean.safe.count + clean.check.count > 0 {
+    page.row();
+    if clean.safe.count + clean.unknown.count + clean.check.count > 0 {
         page.row()
             .add(Accent, "strata clean")
             .text("   Choose what goes to the Trash");
     }
+    page.row()
+        .add(Accent, "strata browse")
+        .text("  Explore folder by folder");
     if !answer.scan.skipped.is_empty() {
         page.note("", "To read more folders, give your terminal Full Disk Access in System Settings > Privacy & Security.", Caution);
     }
@@ -388,13 +487,8 @@ fn instructions(page: &mut Page, advice: &Advice) {
 
 pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
     let mut page = Page::stdout();
-    let groups = [
-        (Verdict::Safe, &answer.safe),
-        (Verdict::Check, &answer.check),
-        (Verdict::OnlyCopy, &answer.only_copy),
-    ];
-    let count = |group: &Suggestions| group.items.len() + group.more.count;
-    if groups.iter().all(|(_, group)| count(group) == 0) {
+    let count = |some: &Suggestions| some.items.len() + some.more.count;
+    if answer.groups.is_empty() {
         page.row().text("Nothing to clean up.");
         return page.write(out);
     }
@@ -413,7 +507,14 @@ pub fn clean(answer: &Clean, out: &mut dyn Write) -> io::Result<()> {
             row.add(Caution, format!("   {} short", bytes(short)));
         }
     }
-    for (verdict, group) in groups {
+    page.row();
+    groups(&mut page, &answer.groups);
+    for (verdict, group) in [
+        (Verdict::Safe, &answer.safe),
+        (Verdict::Unknown, &answer.unknown),
+        (Verdict::Check, &answer.check),
+        (Verdict::OnlyCopy, &answer.only_copy),
+    ] {
         let n = count(group);
         if n == 0 {
             continue;
@@ -502,6 +603,12 @@ pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
     if !answer.largest.is_empty() {
         page.row();
         items(&mut page, "Inside", &answer.largest, Some(&item.path));
+    }
+    if !answer.groups.is_empty() {
+        page.row();
+        page.title("What in it could go");
+        groups(&mut page, &answer.groups);
+        page.row().add(Accent, format!("strata clean {path}"));
     }
     page.write(out)
 }
@@ -688,12 +795,18 @@ fn a_whole_disk_fits_in_narrow_and_wide_terminals() {
     use unicode_width::UnicodeWidthStr;
 
     let listing = Listing::new(demo::disk().0);
-    let mut answer = report::overview(&listing, &[], None, None, &[], 10);
+    let judged = demo::judged(&listing.index);
+    let weights = judged.weights.as_ref().unwrap();
+    let mut answer = report::overview(&listing, &judged.advice, weights, None, &[], 10);
     answer.largest[0].path = format!("/Users/sam/{}/out.zip", "日本語".repeat(100)).into();
     for width in [60, 64, 76, 80, 90, 100, 120, 200] {
         let mut page = Page::plain(width);
         overview_page(&mut page, &answer);
         assert!(page.lines.iter().all(|line| line.width() <= width));
         assert!(page.lines.iter().any(|line| line.ends_with("out.zip")));
+        // Groups that don't fit are counted, not cut.
+        let line = |verdict: &str| page.lines.iter().find(|line| line.starts_with(verdict));
+        assert_eq!(line("Safe").unwrap().ends_with(" more"), width < 90);
+        assert!(line("Up to you").unwrap().contains("Older builds/ember-*"));
     }
 }

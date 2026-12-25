@@ -7,7 +7,7 @@ mod terminal;
 mod why;
 
 use crate::{
-    advice::{Judge, safe},
+    advice::{Judge, Verdict, up_to},
     duplicates::Search,
     engine, git,
     hashes::Hashes,
@@ -104,6 +104,9 @@ enum Command {
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
         paths: Vec<PathBuf>,
+        /// Show this many of the largest things
+        #[arg(short = 'n', long, value_name = "COUNT", default_value_t = 10)]
+        limit: usize,
     },
     /// Explore folders and choose what goes to the Trash
     #[command(
@@ -327,7 +330,7 @@ fn answer(command: Command, how: &How) -> io::Result<bool> {
         Command::Trash { paths, yes } => return act::trash(&paths, yes, how),
         Command::Undo => return act::undo(how),
         Command::Empty { yes } => return act::empty(yes, how),
-        Command::Overview { paths } => overview(&paths, how),
+        Command::Overview { paths, limit } => overview(&paths, limit, how),
         Command::Browse { path } => browse::browse(path.as_slice(), how),
         Command::Why { path } => why::why(&path, how),
         Command::Ls { path, filter } => ls(path, &filter, how),
@@ -402,15 +405,17 @@ fn open(listing: &mut Listing, folder: u32) -> io::Result<()> {
     Ok(())
 }
 
-fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
+fn overview(paths: &[PathBuf], limit: usize, how: &How) -> io::Result<()> {
     let listing = look(paths, how, None)?;
     let judge = Judge::new(&listing, None);
     let advice = judge.all();
-    let until = Instant::now() + PATIENCE;
-    let late = || Instant::now() > until;
     let seen = AtomicU64::default();
+    let weigh = |worst| {
+        let until = Instant::now() + PATIENCE;
+        judge.weigh(up_to(worst, &advice), &seen, &|| Instant::now() > until)
+    };
     let weights = print::waiting("Weighing", &seen, || {
-        judge.weigh(safe(&advice), &seen, &late)
+        weigh(Verdict::Check).or_else(|| weigh(Verdict::Safe))
     });
     let before = history::before(days_ago(BEFORE), &listing);
     let trashed = Journal::open().map(|journal| journal.all());
@@ -418,10 +423,10 @@ fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
     let overview = report::overview(
         &listing,
         &advice,
-        weights.as_ref(),
+        &weights.unwrap_or_default(),
         before.as_ref(),
         &trashed,
-        10,
+        limit,
     );
     show(how, &overview, print::overview)
 }
