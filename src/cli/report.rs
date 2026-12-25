@@ -1,7 +1,9 @@
 //! What every command answers. People and programs get the same facts.
 use crate::{
-    advice::{Advice, Verdict},
+    advice::{Advice, Verdict, installer},
+    history::{Difference, differences},
     index::{Index, Listing, Type},
+    journal::{Outcome, Trashed},
     kind::{KINDS, Kind},
     text::visible,
     weigh::Weights,
@@ -34,15 +36,13 @@ impl Item {
     pub fn new(listing: &Listing, id: u32) -> Self {
         let node = &listing[id];
         let project = listing.projects.get(&id);
-        let checkout = project.map(|project| match project.worktree {
-            true => "Git worktree",
-            false => "Git repository",
-        });
+        let path = listing.path(id);
+        let installer = installer(&path).then_some("Installer");
         Self {
-            path: visible(&listing.path(id)),
+            path: visible(&path),
             folder: node.dir(),
             kind: node.kind,
-            what: checkout.or(node.what.known().map(|known| known.name)),
+            what: node.what.name().or(installer),
             bytes: node.bytes,
             files: node.files(),
             // Someone works on a project, and tools on what is in it.
@@ -130,6 +130,11 @@ pub struct Overview {
     pub kinds: Vec<Usage>,
     pub largest: Vec<Item>,
     pub clean: Chances,
+    /// Compared with a week ago, or with the first day that Strata remembers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes: Option<Since>,
+    /// What Strata moved to the Trash that is still there.
+    pub trash: Rest,
     pub scan: Scan,
 }
 
@@ -166,6 +171,8 @@ pub fn overview(
     listing: &Listing,
     advice: &[Advice],
     frees: Option<u64>,
+    before: Option<&Index>,
+    trashed: &[Trashed],
     limit: usize,
 ) -> Overview {
     let count = |verdict: Verdict| {
@@ -185,6 +192,11 @@ pub fn overview(
             frees,
             check: count(Verdict::Check),
             only_copy: count(Verdict::OnlyCopy),
+        },
+        changes: before.map(|before| Since::day(listing, before)),
+        trash: Rest {
+            count: trashed.len(),
+            bytes: trashed.iter().map(|item| item.frees).sum(),
         },
         scan: Scan::new(listing),
     }
@@ -207,9 +219,9 @@ pub fn list(listing: &Listing, ids: Vec<u32>, limit: usize) -> List {
     }
 }
 
-/// Everything in the folder that was scanned, the largest first.
-pub fn contents(listing: &Listing, fits: impl Fn(u32) -> bool) -> Vec<u32> {
-    let mut ids = listing.contents(listing.roots[0]);
+/// Everything in a folder, the largest first.
+pub fn contents(listing: &Listing, folder: u32, fits: impl Fn(u32) -> bool) -> Vec<u32> {
+    let mut ids = listing.contents(folder);
     ids.retain(|&id| listing[id].ty != Type::Small && fits(id));
     ids.sort_unstable_by_key(|&id| listing[id].rank());
     ids
@@ -218,8 +230,12 @@ pub fn contents(listing: &Listing, fits: impl Fn(u32) -> bool) -> Vec<u32> {
 /// The largest things anywhere, none of which is inside another. With a name, folders and files
 /// that are called that.
 pub fn find(index: &Index, name: Option<&str>, fits: impl Fn(u32) -> bool) -> Vec<u32> {
+    let fits = |id: u32| index[id].bytes > 0 && fits(id);
     let mut found: Vec<u32> = match name {
-        None => index.by_kind.iter().flatten().copied().collect(),
+        None => {
+            let all = index.by_kind.iter().flatten().copied();
+            all.filter(|&id| fits(id)).collect()
+        }
         Some(name) => {
             let matches = matcher(name);
             let mut found = vec![];
@@ -227,7 +243,8 @@ pub fn find(index: &Index, name: Option<&str>, fits: impl Fn(u32) -> bool) -> Ve
             while let Some(id) = pending.pop() {
                 for child in index[id].children() {
                     let node = &index[child];
-                    if node.ty != Type::Small && matches(&index.name(child).to_string_lossy()) {
+                    let called = || matches(&index.name(child).to_string_lossy());
+                    if node.ty != Type::Small && fits(child) && called() {
                         found.push(child);
                     } else if node.dir() {
                         pending.push(child);
@@ -237,7 +254,6 @@ pub fn find(index: &Index, name: Option<&str>, fits: impl Fn(u32) -> bool) -> Ve
             found
         }
     };
-    found.retain(|&id| index[id].bytes > 0 && fits(id));
     found.sort_unstable_by_key(|&id| index[id].rank());
     found
 }
@@ -310,40 +326,207 @@ pub fn projects(
 /// `strata clean`: everything that could go.
 #[derive(Debug, Serialize)]
 pub struct Clean {
-    /// What comes back when everything safe goes.
+    /// What comes back when everything in `safe` goes, which is what `--yes` does.
     pub frees: u64,
-    pub items: Vec<Suggestion>,
+    /// How much someone asked for. Then `safe` only has what that takes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<u64>,
+    pub safe: Suggestions,
+    pub check: Suggestions,
+    pub only_copy: Suggestions,
     pub scan: Scan,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Suggestions {
+    pub items: Vec<Suggestion>,
+    pub more: Rest,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Suggestion {
     #[serde(flatten)]
     pub item: Item,
-    pub verdict: Verdict,
-    pub why: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub back: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool: Option<&'static str>,
+    #[serde(flatten)]
+    pub advice: Advice,
     /// What comes back when only this goes. It shares the rest with something else. This is only
     /// known for what is safe.
     pub frees: Option<u64>,
 }
 
-pub fn suggestions(listing: &Listing, advice: &[Advice], weights: &Weights) -> Vec<Suggestion> {
-    let suggestion = |(i, advice): (usize, &Advice)| Suggestion {
-        item: Item {
-            what: Some(advice.name),
-            ..Item::new(listing, advice.id)
-        },
-        verdict: advice.verdict,
-        why: advice.why.clone(),
-        back: advice.back.clone(),
-        tool: advice.tool,
-        frees: weights.alone(i),
+/// `chosen` are the safe ones that would go.
+pub fn clean(
+    listing: &Listing,
+    advice: &[Advice],
+    weights: &Weights,
+    chosen: &[usize],
+    wanted: Option<u64>,
+    limit: usize,
+) -> Clean {
+    let suggestions = |all: Vec<usize>| {
+        let (shown, rest) = all.split_at(limit.min(all.len()));
+        let suggestion = |&i: &usize| Suggestion {
+            item: Item::new(listing, advice[i].id),
+            advice: advice[i].clone(),
+            frees: weights.alone(i),
+        };
+        Suggestions {
+            items: shown.iter().map(suggestion).collect(),
+            more: Rest {
+                count: rest.len(),
+                bytes: rest.iter().map(|&i| listing[advice[i].id].bytes).sum(),
+            },
+        }
     };
-    advice.iter().enumerate().map(suggestion).collect()
+    let those = |verdict: Verdict| {
+        let all = 0..advice.len();
+        suggestions(all.filter(|&i| advice[i].verdict == verdict).collect())
+    };
+    Clean {
+        frees: weights.back(|i| chosen.contains(&i)),
+        wanted,
+        safe: suggestions(chosen.to_vec()),
+        check: those(Verdict::Check),
+        only_copy: those(Verdict::OnlyCopy),
+        scan: Scan::new(listing),
+    }
+}
+
+/// `strata why`: what something is, and what would happen without it.
+#[derive(Debug, Serialize)]
+pub struct Why {
+    #[serde(flatten)]
+    pub item: Item,
+    #[serde(flatten)]
+    pub advice: Advice,
+    /// What comes back when it goes.
+    pub frees: Option<u64>,
+    /// What the advice is about, when this is only a part of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part_of: Option<Part>,
+    /// The checkout that it is in.
+    #[serde(skip_serializing_if = "Option::is_none", serialize_with = "some_path")]
+    pub project: Option<PathBuf>,
+    /// The program that has it open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub used_by: Option<String>,
+    /// Where it was downloaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// What takes the most space in it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub largest: Vec<Item>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Part {
+    #[serde(serialize_with = "path")]
+    pub path: PathBuf,
+    pub what: Option<&'static str>,
+}
+
+/// `strata changes`: what takes more or less space than before.
+#[derive(Debug, Serialize)]
+pub struct Changes {
+    #[serde(flatten)]
+    pub since: Since,
+    pub items: Vec<Changed>,
+    pub more: Rest,
+    pub scan: Scan,
+}
+
+/// How much more everything takes than before.
+#[derive(Debug, Serialize)]
+pub struct Since {
+    #[serde(serialize_with = "time")]
+    pub since: u32,
+    pub by: i64,
+    /// Strata remembers that day. Otherwise it only sees what was made since.
+    pub remembered: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Changed {
+    #[serde(serialize_with = "path")]
+    pub path: PathBuf,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub what: Option<&'static str>,
+    pub by: i64,
+    pub before: u64,
+    pub after: u64,
+}
+
+pub fn changes(now: &Index, then: Option<&Index>, since: u32, limit: usize) -> Changes {
+    let mut found = differences(now, then, since);
+    let by = found.iter().map(Difference::by).sum();
+    let rest = found.split_off(limit.min(found.len()));
+    let items = found.into_iter().map(|found| Changed {
+        by: found.by(),
+        kind: found.kind,
+        what: found.what.name(),
+        before: found.before,
+        after: found.after,
+        path: found.path,
+    });
+    Changes {
+        since: then.map_or(
+            Since {
+                since,
+                by,
+                remembered: false,
+            },
+            |then| Since::day(now, then),
+        ),
+        items: items.collect(),
+        more: Rest {
+            count: rest.len(),
+            bytes: rest.iter().map(|rest| rest.by().unsigned_abs()).sum(),
+        },
+        scan: Scan::new(now),
+    }
+}
+
+impl Since {
+    /// Compares with a day that Strata remembers.
+    pub fn day(now: &Index, then: &Index) -> Self {
+        let before = |&root: &u32| {
+            let (id, _) = then.locate(&now.path(root)).filter(|&(_, exact)| exact)?;
+            Some(then[id].bytes)
+        };
+        let before: u64 = now.roots.iter().filter_map(before).sum();
+        Self {
+            since: then.scanned.try_into().unwrap_or(0),
+            by: now.total() as i64 - before as i64,
+            remembered: true,
+        }
+    }
+}
+
+/// What became of things that went to the Trash, came back or were deleted.
+#[derive(Debug, Default, Serialize)]
+pub struct Acted {
+    #[serde(serialize_with = "paths")]
+    pub done: Vec<PathBuf>,
+    pub failed: Vec<Skipped>,
+    /// What comes back once the Trash is empty, or what came back when it was emptied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frees: Option<u64>,
+}
+
+impl Acted {
+    pub fn new(outcome: Outcome, frees: Option<u64>) -> Self {
+        let failed = outcome.failed.into_iter().map(|(path, reason)| Skipped {
+            path: visible(&path),
+            reason,
+        });
+        let done = outcome.done.iter().map(|item| visible(&item.from));
+        Self {
+            done: done.collect(),
+            failed: failed.collect(),
+            frees,
+        }
+    }
 }
 
 /// `strata duplicates`.
@@ -367,6 +550,13 @@ pub struct Copies {
 
 fn path<S: Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
     to.serialize_str(&path.to_string_lossy())
+}
+
+fn some_path<S: Serializer>(some: &Option<PathBuf>, to: S) -> Result<S::Ok, S::Error> {
+    match some {
+        Some(some) => path(some, to),
+        None => to.serialize_none(),
+    }
 }
 
 fn paths<S: Serializer>(paths: &[PathBuf], to: S) -> Result<S::Ok, S::Error> {

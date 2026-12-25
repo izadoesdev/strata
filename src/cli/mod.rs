@@ -1,20 +1,26 @@
 //! The command line. Every command answers in text for people, and with --json for programs.
+mod act;
+mod pick;
+mod print;
+mod report;
+mod why;
+
 use crate::{
-    advice::{Judge, enough},
+    advice::{Judge, safe},
     duplicates::Search,
     engine, git,
     hashes::Hashes,
+    history,
     index::Listing,
+    journal::Journal,
     kind::Kind,
-    print,
-    report::{self, Clean, Copies, Duplicates, Rest, Scan},
     scan::{Progress, small_files},
-    text::{parse_ago, parse_bytes},
+    text::{days_ago, parse_ago, parse_bytes, parse_since},
 };
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueHint};
+use report::{Copies, Duplicates, Rest, Scan};
 use serde::Serialize;
 use std::{
-    cmp::Reverse,
     env,
     ffi::{OsStr, OsString},
     io::{self, Write},
@@ -25,15 +31,12 @@ use std::{
 
 /// An overview shouldn't wait longer than this for a better number.
 const PATIENCE: Duration = Duration::from_secs(1);
+/// What the overview compares with, in days.
+const BEFORE: u32 = 7;
 
 /// See what takes the space on your Mac, and what could go.
 #[derive(Parser)]
-#[command(
-    name = "strata",
-    version,
-    max_term_width = 100,
-    infer_subcommands = false
-)]
+#[command(name = "strata", version, max_term_width = 100)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -54,7 +57,6 @@ struct How {
 #[derive(Subcommand)]
 enum Command {
     /// Where the space is. This is what `strata` does by itself
-    #[command(aliases = ["status", "scan"])]
     Overview {
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
@@ -68,10 +70,9 @@ enum Command {
         filter: Filter,
     },
     /// The largest things anywhere, by name, kind, size or age
-    #[command(aliases = ["top", "large"])]
     Find {
         /// Part of a name, or a whole one with `*` for anything
-        name: Option<String>,
+        name: Option<PathBuf>,
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
         paths: Vec<PathBuf>,
@@ -81,8 +82,12 @@ enum Command {
         #[command(flatten)]
         filter: Filter,
     },
-    /// Everything that could go, and what that would mean
-    #[command(alias = "cleanup")]
+    /// What something is, what needs it, and what would happen without it
+    Why {
+        #[arg(default_value = ".", value_hint = ValueHint::AnyPath)]
+        path: PathBuf,
+    },
+    /// Everything that could go, to choose from
     Clean {
         /// How much space you need, such as 20GB, or where to look [default: the whole disk]
         #[arg(value_name = "SIZE|PATH", value_hint = ValueHint::DirPath)]
@@ -93,8 +98,16 @@ enum Command {
         #[command(flatten)]
         filter: Filter,
     },
+    /// What takes more or less space than before
+    Changes {
+        /// Since when, such as 12h, 30d or 2026-12-01, or where to look [default: 7d]
+        #[arg(value_name = "SINCE|PATH", value_hint = ValueHint::DirPath)]
+        since: Vec<PathBuf>,
+        /// Show this many
+        #[arg(short = 'n', long, value_name = "COUNT", default_value_t = 20)]
+        limit: usize,
+    },
     /// Git repositories and worktrees
-    #[command(alias = "worktrees")]
     Projects {
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
@@ -111,11 +124,26 @@ enum Command {
         filter: Filter,
     },
     /// How much each kind of file takes
-    #[command(alias = "categories")]
     Kinds {
         /// Folders or drives [default: the whole disk]
         #[arg(value_hint = ValueHint::DirPath)]
         paths: Vec<PathBuf>,
+    },
+    /// Move files and folders to the Trash
+    Trash {
+        #[arg(required = true, value_hint = ValueHint::AnyPath)]
+        paths: Vec<PathBuf>,
+        /// Even when something in them is nowhere else, or still in use
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Put back what Strata moved to the Trash last
+    Undo,
+    /// Delete for good what Strata moved to the Trash
+    Empty {
+        /// Don't ask first
+        #[arg(short, long)]
+        yes: bool,
     },
     /// Open the app
     Open {
@@ -131,8 +159,8 @@ enum Command {
 #[derive(Args, Default)]
 struct Filter {
     /// Show this many
-    #[arg(short = 'n', long, value_name = "COUNT")]
-    limit: Option<usize>,
+    #[arg(short = 'n', long, value_name = "COUNT", default_value_t = 20)]
+    limit: usize,
     /// Only what takes at least this much, such as 500MB
     #[arg(long, value_name = "SIZE", value_parser = size)]
     min: Option<u64>,
@@ -150,10 +178,6 @@ fn ago(text: &str) -> Result<u32, &'static str> {
 }
 
 impl Filter {
-    fn limit(&self) -> usize {
-        self.limit.unwrap_or(20)
-    }
-
     fn fits<'a>(&'a self, index: &'a Listing) -> impl Fn(u32) -> bool + 'a {
         |id| {
             // A project isn't in use because a tool changed something in it.
@@ -190,10 +214,16 @@ pub fn run() -> Option<Vec<PathBuf>> {
     if let Command::Open { paths } = cli.command {
         return Some(paths.into_iter().map(absolute).collect());
     }
-    if let Err(error) = answer(cli.command, &cli.how)
-        && error.kind() != io::ErrorKind::BrokenPipe
-    {
-        print::failed(&error, cli.how.json);
+    let done = match answer(cli.command, &cli.how) {
+        Ok(done) => done,
+        // Whatever this was printed for has seen enough.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => true,
+        Err(error) => {
+            print::failed(&error, cli.how.json);
+            false
+        }
+    };
+    if !done {
         std::process::exit(1);
     }
     None
@@ -205,11 +235,10 @@ fn absolute(path: PathBuf) -> PathBuf {
 
 fn is_command(word: &OsStr) -> bool {
     let cli = Cli::command();
-    let mut commands = cli.get_subcommands();
     word == "help"
-        || commands.any(|command| {
-            command.get_name() == word || command.get_all_aliases().any(|alias| alias == word)
-        })
+        || cli
+            .get_subcommands()
+            .any(|command| command.get_name() == word)
 }
 
 /// Whether someone left out the command, as in `strata ~/Dev`. Anything that is neither a command
@@ -228,60 +257,44 @@ fn implied(arguments: &[OsString]) -> bool {
     }
 }
 
-fn answer(command: Command, how: &How) -> io::Result<()> {
+/// `false` when some of it went wrong, and the answer says so.
+fn answer(command: Command, how: &How) -> io::Result<bool> {
     match command {
-        Command::Overview { paths } => {
-            let listing = look(&paths, how, None)?;
-            let judge = Judge::new(&listing, None);
-            let advice = judge.all();
-            let until = Instant::now() + PATIENCE;
-            let weights = judge.weigh(&advice, &AtomicU64::default(), Some(until));
-            let frees = weights.map(|weights| weights.back(|_| true));
-            let overview = report::overview(&listing, &advice, frees, 10);
-            show(how, &overview, print::overview)
-        }
-        Command::Ls { path, filter } => {
-            if path.is_file() {
-                return Err(io::Error::other("That is a file. Try strata why with it."));
-            }
-            let mut listing = look(&[path], how, None)?;
-            let folder = listing.roots[0];
-            if listing.outdated(folder) {
-                let small = small_files(&listing, folder)?;
-                let _ = listing.show(small);
-            }
-            let ids = report::contents(&listing, filter.fits(&listing));
-            show(
-                how,
-                &report::list(&listing, ids, filter.limit()),
-                print::list,
-            )
-        }
-        Command::Find {
-            name,
-            paths,
-            kind,
-            filter,
-        } => {
-            let listing = look(&paths, how, None)?;
-            let fits = filter.fits(&listing);
-            let fits = |id: u32| fits(id) && kind.is_none_or(|kind| listing[id].kind == kind);
-            let ids = report::find(&listing, name.as_deref(), fits);
-            show(
-                how,
-                &report::list(&listing, ids, filter.limit()),
-                print::list,
-            )
-        }
         Command::Clean {
             wanted,
             yes,
             filter,
-        } => clean(wanted, yes, &filter, how),
+        } => return act::clean(wanted, yes, &filter, how),
+        Command::Trash { paths, yes } => return act::trash(&paths, yes, how),
+        Command::Undo => return act::undo(how),
+        Command::Empty { yes } => return act::empty(yes, how),
+        Command::Overview { paths } => overview(&paths, how),
+        Command::Why { path } => why::why(&path, how),
+        Command::Ls { path, filter } => ls(path, &filter, how),
+        Command::Find {
+            mut name,
+            mut paths,
+            kind,
+            filter,
+        } => {
+            // Names can't have a slash, so this is where to look.
+            let place = |path: &mut PathBuf| {
+                let slash = path.as_os_str().as_encoded_bytes().contains(&b'/');
+                slash || path.file_name().is_none()
+            };
+            paths.splice(..0, name.take_if(place));
+            let listing = look(&paths, how, None)?;
+            let fits = filter.fits(&listing);
+            let fits = |id: u32| fits(id) && kind.is_none_or(|kind| listing[id].kind == kind);
+            let name = name.as_deref().map(Path::to_string_lossy);
+            let ids = report::find(&listing, name.as_deref(), fits);
+            show(how, &report::list(&listing, ids, filter.limit), print::list)
+        }
+        Command::Changes { since, limit } => changes(since, limit, how),
         Command::Projects { paths, filter } => {
             let listing = look(&paths, how, None)?;
             let fits = filter.fits(&listing);
-            let projects = report::projects(&listing, filter.limit(), git::branch, fits);
+            let projects = report::projects(&listing, filter.limit, git::branch, fits);
             show(how, &projects, print::projects)
         }
         Command::Duplicates { paths, filter } => duplicates(&paths, &filter, how),
@@ -294,7 +307,8 @@ fn answer(command: Command, how: &How) -> io::Result<()> {
             Ok(())
         }
         Command::Open { .. } => unreachable!("a window"),
-    }
+    }?;
+    Ok(true)
 }
 
 /// Reads these places, or the whole disk, and shows how that goes.
@@ -313,27 +327,48 @@ fn look(paths: &[PathBuf], how: &How, shortest: Option<u64>) -> io::Result<Listi
     Ok(Listing::new(Arc::new(index)))
 }
 
-fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> io::Result<()> {
-    // Nobody has a folder called 20GB. If they do, they mean that.
+fn overview(paths: &[PathBuf], how: &How) -> io::Result<()> {
+    let listing = look(paths, how, None)?;
+    let judge = Judge::new(&listing, None);
+    let advice = judge.all();
+    let until = Instant::now() + PATIENCE;
+    let late = || Instant::now() > until;
+    let weights = judge.weigh(safe(&advice), &AtomicU64::default(), &late);
+    let frees = weights.map(|weights| weights.back(|_| true));
+    let before = history::before(days_ago(BEFORE), &listing);
+    let trashed = Journal::open().map(|journal| journal.all());
+    let trashed = trashed.unwrap_or_default();
+    let overview = report::overview(&listing, &advice, frees, before.as_ref(), &trashed, 10);
+    show(how, &overview, print::overview)
+}
+
+fn ls(path: PathBuf, filter: &Filter, how: &How) -> io::Result<()> {
+    if path.is_file() {
+        let path = path.display();
+        let message = format!("{path} is a file. Try: strata why {path}");
+        return Err(io::Error::other(message));
+    }
+    let mut listing = look(&[path], how, None)?;
+    let folder = listing.roots[0];
+    if listing.outdated(folder) {
+        let small = small_files(&listing, folder)?;
+        let _ = listing.show(small);
+    }
+    let ids = report::contents(&listing, folder, filter.fits(&listing));
+    show(how, &report::list(&listing, ids, filter.limit), print::list)
+}
+
+fn changes(mut paths: Vec<PathBuf>, limit: usize, how: &How) -> io::Result<()> {
     let first = paths.first().filter(|path| !path.exists());
-    let wanted = first.and_then(|path| parse_bytes(path.to_str()?));
-    if wanted.is_some() {
+    let since = first.and_then(|text| parse_since(text.to_str()?));
+    if since.is_some() {
         paths.remove(0);
     }
+    let since = since.unwrap_or_else(|| days_ago(BEFORE));
     let listing = look(&paths, how, None)?;
-    let judge = Judge::new(&listing, filter.idle);
-    let mut advice = judge.all();
-    advice.retain(|advice| listing[advice.id].bytes >= filter.min.unwrap_or(0));
-    let seen = AtomicU64::default();
-    let weights = print::waiting("Weighing", &seen, || judge.weigh(&advice, &seen, None));
-    let weights = weights.unwrap_or_default();
-    let _ = (yes, wanted.map(|wanted| enough(&advice, &weights, wanted)));
-    let answer = Clean {
-        frees: weights.back(|_| true),
-        items: report::suggestions(&listing, &advice, &weights),
-        scan: Scan::new(&listing),
-    };
-    show(how, &answer, print::clean)
+    let before = history::before(since, &listing);
+    let changes = report::changes(&listing, before.as_ref(), since, limit);
+    show(how, &changes, print::changes)
 }
 
 fn duplicates(paths: &[PathBuf], filter: &Filter, how: &How) -> io::Result<()> {
@@ -351,19 +386,22 @@ fn duplicates(paths: &[PathBuf], filter: &Filter, how: &How) -> io::Result<()> {
             |group| groups.lock().unwrap().push(group),
         )
     });
-    let mut groups: Vec<_> = groups
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|ids| Copies {
+    let groups = groups.into_inner().unwrap().into_iter();
+    let copies = groups.map(|mut ids| {
+        ids.sort_unstable_by_key(|&id| listing[id].created);
+        Copies {
             bytes: listing[ids[0]].bytes,
-            frees: listing[ids[0]].bytes * (ids.len() as u64 - 1),
-            paths: ids.iter().map(|&id| listing.path(id)).collect(),
-        })
-        .collect();
-    groups.sort_by_key(|copies| Reverse(copies.frees));
+            frees: listing.extra(&ids),
+            paths: ids
+                .iter()
+                .map(|&id| crate::text::visible(&listing.path(id)))
+                .collect(),
+        }
+    });
+    let mut groups: Vec<_> = copies.filter(|copies| copies.frees > 0).collect();
+    groups.sort_unstable_by(|a, b| (b.frees, &a.paths).cmp(&(a.frees, &b.paths)));
     let frees = groups.iter().map(|copies| copies.frees).sum();
-    let rest = groups.split_off(filter.limit().min(groups.len()));
+    let rest = groups.split_off(filter.limit.min(groups.len()));
     let answer = Duplicates {
         more: Rest {
             count: rest.len(),

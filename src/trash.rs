@@ -7,13 +7,22 @@ use crate::{
     kind::Kind,
     mac,
     scan::Change,
-    text::unix_now,
 };
 use std::{
     collections::HashSet,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
+
+/// Something to move, as it was when someone chose it.
+pub struct Chosen {
+    pub path: PathBuf,
+    pub device: u32,
+    pub inode: u64,
+    /// Roughly what comes back when it is deleted.
+    pub frees: u64,
+}
 
 /// Which of `ids` something is, or is inside.
 fn within(listing: &Listing, ids: &[u32]) -> impl Fn(u32) -> Option<u32> {
@@ -87,28 +96,43 @@ pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Outcome {
             }
         }
     }
+    let (last, chosen): (Vec<u32>, Vec<u32>) = plan.iter().partition(|id| last.contains(id));
+    let chosen = chosen.into_iter().map(|id| Chosen {
+        path: listing.path(id),
+        device: listing.device(id),
+        inode: listing[id].inode,
+        frees: listing[id].bytes.saturating_sub(listing[id].copied()),
+    });
+    let mut moved = send(chosen);
+    let last = last.into_iter().map(|id| {
+        let reason = "Another copy changed. Recheck duplicates.";
+        (listing.path(id), reason.into())
+    });
+    moved.failed.extend(last);
+    let changes = folders.into_iter().map(|path| Change { path, deep: false });
+    moved.changes.extend(changes);
+    moved
+}
+
+/// Moves these to the Trash and remembers where they went, so that they can go back.
+pub fn send(chosen: impl IntoIterator<Item = Chosen>) -> Outcome {
     let mut moved = Outcome::default();
-    let time = unix_now();
-    for &id in plan {
-        let path = listing.path(id);
-        let result = if last.contains(&id) {
-            Err("Another copy changed. Recheck duplicates.".into())
-        } else {
-            move_item(&path, listing.device(id), listing[id].inode)
-        };
-        match result {
+    let mut folders = HashSet::new();
+    let time = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
+    for item in chosen {
+        match move_item(&item.path, item.device, item.inode) {
             Ok(to) => {
-                let both = [path.parent(), to.parent()].into_iter().flatten();
+                let both = [item.path.parent(), to.parent()].into_iter().flatten();
                 folders.extend(both.map(Path::to_owned));
                 moved.done.push(Trashed {
                     time,
-                    from: path,
+                    from: item.path,
                     to,
-                    inode: listing[id].inode,
-                    bytes: listing[id].bytes,
+                    inode: item.inode,
+                    frees: item.frees,
                 });
             }
-            Err(reason) => moved.failed.push((path, reason)),
+            Err(reason) => moved.failed.push((item.path, reason)),
         }
     }
     let changes = folders.into_iter().map(|path| Change { path, deep: false });

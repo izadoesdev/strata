@@ -15,7 +15,6 @@ use std::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Instant,
 };
 
 /// More threads only wait for each other when macOS counts who shares a file.
@@ -56,8 +55,12 @@ impl Weights {
 }
 
 /// Weighs all of these, none of which is inside another. `seen` counts the files on the way.
-/// `None` when it takes longer than until then.
-pub fn weigh(items: &[PathBuf], seen: &AtomicU64, until: Option<Instant>) -> Option<Weights> {
+/// `None` when someone wanted to `stop` before the end.
+pub fn weigh(
+    items: &[PathBuf],
+    seen: &AtomicU64,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Option<Weights> {
     let scale = Mutex::new(Scale::new(items.len()));
     let mut files: HashMap<&Path, HashMap<OsString, u32>> = HashMap::new();
     let mut folders = vec![];
@@ -77,7 +80,7 @@ pub fn weigh(items: &[PathBuf], seen: &AtomicU64, until: Option<Instant>) -> Opt
     let visit = Visit {
         scale: &scale,
         seen,
-        until,
+        stop,
     };
     POOL.scope(|scope| {
         for (folder, device, item) in folders {
@@ -89,7 +92,7 @@ pub fn weigh(items: &[PathBuf], seen: &AtomicU64, until: Option<Instant>) -> Opt
             scope.spawn(move |scope| visit.folder(scope, folder, device, Only::Files(names)));
         }
     });
-    (!visit.late()).then(|| scale.into_inner().unwrap().read())
+    (!stop()).then(|| scale.into_inner().unwrap().read())
 }
 
 /// What belongs to which item in a folder.
@@ -248,20 +251,16 @@ impl Sets {
 struct Visit<'a> {
     scale: &'a Mutex<Scale>,
     seen: &'a AtomicU64,
-    until: Option<Instant>,
+    stop: &'a (dyn Fn() -> bool + Sync),
 }
 
 impl<'a> Visit<'a> {
-    fn late(self) -> bool {
-        self.until.is_some_and(|until| Instant::now() > until)
-    }
-
     fn folder(self, scope: &rayon::Scope<'a>, path: PathBuf, device: u64, only: Only) {
         type Shared = Vec<(u64, u32, Copy, u32)>;
         thread_local! {
             static BUFFERS: RefCell<(Reader, Shared)> = RefCell::default();
         }
-        if self.late() {
+        if (self.stop)() {
             return;
         }
         BUFFERS.with_borrow_mut(|(reader, shared)| {
@@ -327,7 +326,7 @@ mod tests {
     use std::fs;
 
     fn weights(items: &[PathBuf]) -> Weights {
-        weigh(items, &AtomicU64::default(), None).unwrap()
+        weigh(items, &AtomicU64::default(), &|| false).unwrap()
     }
 
     #[test]
@@ -353,10 +352,7 @@ mod tests {
         assert_eq!(all.back(|_| true), 57_344);
         // One name of three isn't enough.
         assert_eq!(weights(&[project.join("shared")]).alone(0), Some(0));
-        assert_eq!(
-            weigh(&items, &AtomicU64::default(), Some(Instant::now())),
-            None
-        );
+        assert_eq!(weigh(&items, &AtomicU64::default(), &|| true), None);
         fs::remove_dir_all(root).unwrap();
     }
 

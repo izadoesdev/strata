@@ -114,8 +114,7 @@ pub fn remember(outline: impl FnOnce() -> Index) {
 /// What was known about the whole disk by then, or as soon after as possible.
 pub fn remembered(time: u32) -> Option<Index> {
     let days = days(&support()?);
-    let time = u64::from(time) + 43_200;
-    let day = days.iter().rfind(|&&(day, _)| day <= time);
+    let day = days.iter().rfind(|&&(day, _)| day <= time.into());
     let (_, path) = day.or(days.first())?;
     let data = fs::read(path).ok()?;
     let roots = roots(&["/".into()], &mut vec![]);

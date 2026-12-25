@@ -27,7 +27,7 @@ dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFArray", "CFString", "CFUUID"] }
 objc2-core-services = { version = "0.3", default-features = false, features = ["FSEvents", "dispatch2", "libc"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["alloc", "NSError", "NSFileManager", "NSString", "NSURL", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["alloc", "NSArray", "NSData", "NSEnumerator", "NSError", "NSFileManager", "NSObject", "NSPropertyList", "NSString", "NSURL", "NSUserDefaults"] }
 
 # These draw the window without a screen, in tests only.
 [dev-dependencies]

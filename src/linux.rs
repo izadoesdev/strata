@@ -74,7 +74,10 @@ pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
         return Err("This item changed or is protected. Scan again.".into());
     }
     let trash = std::env::home_dir().ok_or("No home folder")?.join(".Trash");
-    let to = trash.join(path.file_name().ok_or("No name")?);
+    let mut to = trash.join(path.file_name().ok_or("No name")?);
+    if to.exists() {
+        to.as_mut_os_string().push(format!(" {inode}"));
+    }
     fs::create_dir_all(trash)
         .and_then(|()| fs::rename(path, &to))
         .map_err(|e| e.to_string())?;
@@ -86,6 +89,10 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     fs::rename(from, to)
+}
+
+pub fn source(_: &Path) -> Option<String> {
+    None
 }
 
 static AUTO_CHECK: AtomicBool = AtomicBool::new(true);

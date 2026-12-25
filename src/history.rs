@@ -100,35 +100,34 @@ impl Compare<'_> {
             after: now.map_or(0, |id| self.now[id].bytes),
             ..Default::default()
         };
-        change.inside = match (now, self.then.zip(then)) {
+        let inside = match (now, self.then.zip(then)) {
             (Some(now), Some((old, then))) if self.now[now].dir() => self.compared(now, old, then),
+            // It was there already, so only what was made in it since is new. Files that were
+            // unpacked can be older, but not their folder.
             (Some(id), None) if self.then.is_none() && self.now[id].created < self.since => {
-                let mut children = self.now[id].children();
-                let inside = if self.now[id].changed < self.since {
-                    vec![]
-                } else {
-                    children
-                        .by_ref()
-                        .map(|id| self.change(Some(id), None))
-                        .collect()
-                };
-                let made: u64 = inside
-                    .iter()
-                    .map(|inside| inside.after - inside.before)
-                    .sum();
-                change.before = change.after.saturating_sub(made);
-                inside
+                let inside = self.now[id].children().map(|id| (Some(id), None));
+                change.before = change.after;
+                inside.collect()
             }
             _ => vec![],
         };
-        change.inside.retain(|inside| inside.turnover > 0);
+        let inside = inside.into_iter().map(|(now, then)| self.change(now, then));
+        change.inside = inside.filter(|inside| inside.turnover > 0).collect();
+        if self.then.is_none() {
+            let made: u64 = change
+                .inside
+                .iter()
+                .map(|inside| inside.after - inside.before)
+                .sum();
+            change.before = change.before.saturating_sub(made);
+        }
         let inside: u64 = change.inside.iter().map(|inside| inside.turnover).sum();
         change.turnover = inside.max(change.before.abs_diff(change.after));
         change
     }
 
-    /// What is in a folder now, and what was.
-    fn compared(&self, now: u32, old: &Index, then: u32) -> Vec<Change> {
+    /// Everything in a folder, with what it was then.
+    fn compared(&self, now: u32, old: &Index, then: u32) -> Vec<(Option<u32>, Option<u32>)> {
         let index = self.now;
         let was = old[then].children().filter(|&id| old[id].ty != Type::Small);
         let mut was: HashMap<&OsStr, u32> = was.map(|id| (old.name(id), id)).collect();
@@ -140,10 +139,10 @@ impl Compare<'_> {
             let before = was.remove(index.name(id));
             // Smaller things weren't remembered, so they may not be new.
             if before.is_some() || index[id].bytes >= LARGE {
-                inside.push(self.change(Some(id), before));
+                inside.push((Some(id), before));
             }
         }
-        inside.extend(was.into_values().map(|gone| self.change(None, Some(gone))));
+        inside.extend(was.into_values().map(|gone| (None, Some(gone))));
         inside
     }
 

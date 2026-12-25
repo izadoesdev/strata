@@ -30,8 +30,6 @@ pub struct State {
     pub untracked: u64,
     /// Files and folders that Git was told to leave alone.
     pub ignored: Vec<PathBuf>,
-    /// Commits that aren't on any server.
-    pub unpushed: u64,
     /// Changes that were put aside. All checkouts of a repository share them.
     pub stashed: u64,
     /// Whether the last commit is on a branch or a tag, so that it outlives this checkout.
@@ -83,7 +81,6 @@ pub fn state(folder: &Path) -> Result<State, &'static str> {
     );
     let mut state = parse(&status.ok_or(unclear)?);
     if !state.empty {
-        state.unpushed = count(folder, &["HEAD", "--not", "--remotes"]).ok_or(unclear)?;
         let elsewhere = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
         state.kept = state.branch.is_some() || count(folder, &elsewhere) == Some(0);
     }
@@ -330,26 +327,22 @@ pub(crate) mod tests {
         assert_eq!(main_checkout(&tree), Some(main.clone()));
         assert_eq!(branch(&tree).as_deref(), Some("tree"));
         let before = stamp(&tree);
-        let counts = |state: &State| (state.changed, state.untracked, state.unpushed);
-        assert_eq!(counts(&clean), (0, 0, 0));
+        let counts = |state: &State| (state.changed, state.untracked);
+        assert_eq!((counts(&clean), unpushed(&main)), ((0, 0), Some(0)));
 
         fs::write(tree.join("main.js"), "22").unwrap();
         fs::write(tree.join("new.js"), "3").unwrap();
         fs::write(tree.join(".env"), "KEY=1").unwrap();
         let dirty = state(&tree).unwrap();
-        assert_eq!(counts(&dirty), (1, 1, 0));
+        assert_eq!(counts(&dirty), (1, 1));
         assert_eq!(dirty.ignored, [Path::new(".env")]);
 
         git(&tree, &["add", "new.js"]);
         git(&tree, &["commit", "-am", "Second"]);
         let ahead = state(&tree).unwrap();
         assert!(before.is_some() && stamp(&tree) != before);
-        assert_eq!(counts(&ahead), (0, 0, 1));
+        assert_eq!((counts(&ahead), unpushed(&main)), ((0, 0), Some(1)));
         assert!(ahead.kept);
-        assert_eq!(
-            (unpushed(&main), state(&main).unwrap().unpushed),
-            (Some(1), 0)
-        );
 
         // Without a branch, nothing keeps the last commit.
         git(&tree, &["checkout", "--detach"]);

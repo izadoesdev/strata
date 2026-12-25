@@ -1,5 +1,6 @@
 //! Keeps the results for a set of places up to date, so that nobody has to wait for a scan twice.
 use crate::{
+    advice::{self, Advice, Judge},
     duplicates::Search,
     hashes::Hashes,
     history,
@@ -8,6 +9,7 @@ use crate::{
     saved,
     scan::{self, Change, Progress},
     text::unix_now,
+    weigh::Weights,
 };
 use std::{
     collections::HashMap,
@@ -15,7 +17,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::Ordering::Relaxed,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -41,6 +43,8 @@ pub enum Order {
     /// Look for files of at least this length with the same contents.
     Search(u64),
     StopSearch,
+    /// Find out again what could go.
+    Judge,
     /// Whether to show changes as they happen. Turn it off while nobody is looking, and while
     /// someone is choosing files, so that nothing moves under the pointer.
     Live(bool),
@@ -56,8 +60,10 @@ pub enum Event {
         /// same.
         moved: Vec<u32>,
         matches: Arc<Matches>,
+        judged: Arc<Judged>,
     },
     Matches(Arc<Matches>),
+    Judged(Arc<Judged>),
     Status(Status),
     Failed(String),
 }
@@ -73,6 +79,25 @@ pub struct Status {
     pub updating: bool,
     /// Comparing this many files.
     pub search: Option<(Arc<Search>, u64)>,
+    /// Finding out what could go.
+    pub judging: bool,
+}
+
+/// What could go, with what is safe first.
+#[derive(Clone, Default)]
+pub struct Judged {
+    /// The id of something that is gone since is `GONE`.
+    pub advice: Vec<Advice>,
+    /// What comes back for any choice from what is safe. This takes longer to find out.
+    pub weights: Option<Weights>,
+}
+
+impl Judged {
+    fn follow(&mut self, moved: &[u32]) {
+        for advice in self.advice.iter_mut().filter(|advice| advice.id != GONE) {
+            advice.id = moved[advice.id as usize];
+        }
+    }
 }
 
 /// Groups of files with the same contents.
@@ -96,7 +121,7 @@ pub struct Matches {
 impl Matches {
     fn add(&mut self, index: &Index, files: Vec<u32>) {
         if files.len() > 1 {
-            self.extra += index[files[0]].length() * (files.len() as u64 - 1);
+            self.extra += index.extra(&files);
             self.groups.insert(files[0], files);
         }
     }
@@ -227,6 +252,17 @@ pub enum News {
     Lost,
 }
 
+/// Follows ids through another index. No ids at first means that they were still the same.
+fn further(ids: &mut Vec<u32>, moved: &[u32]) {
+    if ids.is_empty() {
+        ids.extend(moved);
+        return;
+    }
+    for id in ids.iter_mut().filter(|id| **id != GONE) {
+        *id = moved[*id as usize];
+    }
+}
+
 type Changes = HashMap<PathBuf, bool>;
 
 fn note(changes: &mut Changes, more: impl IntoIterator<Item = Change>) {
@@ -254,6 +290,7 @@ enum Message {
     Scanned(Arc<Progress>, Result<Index, String>),
     Found(Arc<Search>, Vec<u32>),
     Searched(Arc<Search>, u64),
+    Judged(Arc<AtomicBool>, Judged),
     Quit,
 }
 
@@ -279,6 +316,8 @@ impl Engine {
             shortest: AUTO_MIN,
             search: None,
             untold: None,
+            judged: Arc::default(),
+            judging: None,
         };
         thread::spawn(move || worker.run(&inbox));
         Self(sender)
@@ -319,6 +358,10 @@ struct Worker {
     search: Option<Running>,
     /// When to show what the search has found since the last time.
     untold: Option<Instant>,
+    judged: Arc<Judged>,
+    /// How to stop finding out what could go, and where everything in the index that this is
+    /// about is now. That is empty when ids are the same.
+    judging: Option<(Arc<AtomicBool>, Vec<u32>)>,
 }
 
 /// A search in progress. It works on the index as it was, whatever happens in the meantime.
@@ -403,6 +446,10 @@ impl Worker {
                 self.end_search(true);
                 self.tell_status();
             }
+            Message::Order(Order::Judge) => {
+                self.judge();
+                self.tell_status();
+            }
             Message::Order(Order::Live(live)) => {
                 self.live = live;
                 if live && self.watcher.is_none() && self.status.scan.is_none() {
@@ -428,6 +475,7 @@ impl Worker {
                     self.tell_status();
                 }
             }
+            Message::Judged(run, judged) => self.show_judged(&run, judged),
             _ => {}
         }
     }
@@ -460,6 +508,7 @@ impl Worker {
     fn open(&mut self) {
         self.index = Arc::default();
         self.matches = Arc::default();
+        self.judged = Arc::default();
         self.shortest = AUTO_MIN;
         (self.tell)(Event::Opened(self.paths.clone()));
         if let Some(index) = saved(&self.paths) {
@@ -471,6 +520,7 @@ impl Worker {
             if let Some(index) = updated {
                 self.replace(index);
                 self.watch();
+                self.judge();
                 return self.search_unasked();
             }
         }
@@ -483,6 +533,7 @@ impl Worker {
             progress.cancel.store(true, Relaxed);
         }
         self.end_search(true);
+        self.stop_judging();
         if self.unsaved {
             self.save();
         }
@@ -520,6 +571,7 @@ impl Worker {
             index: self.index.clone(),
             moved,
             matches: self.matches.clone(),
+            judged: self.judged.clone(),
         });
     }
 
@@ -529,13 +581,11 @@ impl Worker {
         self.matches = Arc::new(self.matches.follow(&self.index, &index, &moved));
         if let Some(search) = &mut self.search {
             search.matches = search.matches.follow(&self.index, &index, &moved);
-            if search.moved.is_empty() {
-                search.moved.clone_from(&moved);
-            } else {
-                for id in search.moved.iter_mut().filter(|id| **id != GONE) {
-                    *id = moved[*id as usize];
-                }
-            }
+            further(&mut search.moved, &moved);
+        }
+        Arc::make_mut(&mut self.judged).follow(&moved);
+        if let Some((_, before)) = &mut self.judging {
+            further(before, &moved);
         }
         self.show(index, moved);
     }
@@ -595,6 +645,7 @@ impl Worker {
                 self.next = Instant::now();
                 self.watch();
                 self.save();
+                self.judge();
                 self.search_unasked();
             }
             Err(reason) => {
@@ -604,6 +655,59 @@ impl Worker {
                 self.tell_status();
                 (self.tell)(Event::Failed(reason));
             }
+        }
+    }
+
+    /// Finds out what could go, and then what that gives back.
+    fn judge(&mut self) {
+        self.stop_judging();
+        if self.status.partial || self.index.is_empty() {
+            return;
+        }
+        let run = Arc::<AtomicBool>::default();
+        self.judging = Some((run.clone(), vec![]));
+        self.status.judging = true;
+        let (index, sender) = (self.index.clone(), self.sender.clone());
+        thread::spawn(move || {
+            let judge = Judge::new(&index, None);
+            let mut judged = Judged {
+                advice: judge.all(),
+                weights: None,
+            };
+            let first = Message::Judged(run.clone(), judged.clone());
+            sender.send(first).ok();
+            let stop = || run.load(Relaxed);
+            let safe = advice::safe(&judged.advice);
+            judged.weights = judge.weigh(safe, &AtomicU64::default(), &stop);
+            sender.send(Message::Judged(run, judged)).ok();
+        });
+    }
+
+    fn stop_judging(&mut self) {
+        if let Some((run, _)) = self.judging.take() {
+            run.store(true, Relaxed);
+        }
+        self.status.judging = false;
+    }
+
+    fn show_judged(&mut self, run: &Arc<AtomicBool>, mut judged: Judged) {
+        let current = self.judging.as_ref();
+        let Some((_, moved)) = current.filter(|(current, _)| Arc::ptr_eq(current, run)) else {
+            return;
+        };
+        if !moved.is_empty() {
+            judged.follow(moved);
+        }
+        let done = judged.weights.is_some();
+        // What was known before is better than nothing.
+        if !done && self.judged.weights.is_some() {
+            return;
+        }
+        self.judged = Arc::new(judged);
+        (self.tell)(Event::Judged(self.judged.clone()));
+        if done {
+            self.stop_judging();
+            self.tell_status();
         }
     }
 
@@ -708,6 +812,7 @@ mod tests {
         events: Receiver<Event>,
         index: Arc<Index>,
         matches: Arc<Matches>,
+        judged: Arc<Judged>,
         status: Status,
         /// Something the user is looking at.
         open: Option<u32>,
@@ -725,6 +830,7 @@ mod tests {
                 events,
                 index: Arc::default(),
                 matches: Arc::default(),
+                judged: Arc::default(),
                 status: Status::default(),
                 open: None,
                 failed: None,
@@ -749,6 +855,7 @@ mod tests {
                         index,
                         moved,
                         matches,
+                        judged,
                     } => {
                         let now = |id: u32| match moved.get(id as usize) {
                             Some(&id) => Some(id).filter(|&id| id != GONE),
@@ -756,8 +863,10 @@ mod tests {
                         };
                         self.open = self.open.and_then(now);
                         (self.index, self.matches) = (index, matches);
+                        self.judged = judged;
                     }
                     Event::Matches(matches) => self.matches = matches,
+                    Event::Judged(judged) => self.judged = judged,
                     Event::Status(status) => self.status = status,
                     Event::Failed(reason) => self.failed = Some(reason),
                 }
@@ -860,6 +969,46 @@ mod tests {
         assert!(screen.open.is_none() && screen.copies().is_empty());
         assert_eq!(screen.index.files, 0);
         assert!(screen.failed.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn says_what_could_go_while_things_move() {
+        let root = testing::folder("engine-judged");
+        let caches = root.join("Library/Caches");
+        let [one, two] = ["one", "two"].map(|name| caches.join(name));
+        for (cache, size) in [(&one, 2_000_000), (&two, 3_000_000)] {
+            fs::create_dir_all(cache).unwrap();
+            fs::write(cache.join("data"), vec![1; size]).unwrap();
+        }
+        let mut screen = Screen::new(&root);
+        screen.until(|s| s.judged.weights.is_some() && !s.status.judging);
+        let paths = |screen: &Screen| {
+            let left = screen.judged.advice.iter().filter(|a| a.id != GONE);
+            left.map(|advice| screen.index.path(advice.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths(&screen), [two.clone(), one.clone()]);
+
+        fs::remove_dir_all(&two).unwrap();
+        fs::write(caches.join("a file that comes first"), "").unwrap();
+        let change = |path: &PathBuf| Change {
+            path: path.clone(),
+            deep: false,
+        };
+        screen
+            .engine
+            .order(Order::Refresh(vec![change(&caches), change(&two)]));
+        screen.until(|s| !s.has(&two));
+        assert_eq!(paths(&screen), [one]);
+        let (advice, weights) = (&screen.judged.advice, screen.judged.weights.as_ref());
+        let left = weights.unwrap().back(|i| advice[i].id != GONE);
+        assert!((2_000_000..2_010_000).contains(&left), "{left}");
+
+        screen.engine.order(Order::Judge);
+        screen.until(|s| s.status.judging);
+        screen.until(|s| !s.status.judging);
+        assert_eq!(screen.judged.advice.len(), 1);
         fs::remove_dir_all(root).unwrap();
     }
 

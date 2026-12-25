@@ -100,6 +100,7 @@ impl Screen {
                         index,
                         moved: vec![],
                         matches,
+                        judged: Arc::default(),
                     },
                 ],
                 cx,
@@ -200,7 +201,7 @@ fn every_page() {
             from: "/Users/sam/Downloads/old.dmg".into(),
             to: "/Users/sam/.Trash/old.dmg".into(),
             inode: 1,
-            bytes: 1,
+            frees: 1,
         };
         s.update(|s, _| {
             s.panel = Some(Panel::Failed(crate::journal::Outcome {
@@ -534,6 +535,7 @@ fn update_and_draw() {
             index: Arc::new(new),
             moved,
             matches: Arc::default(),
+            judged: Arc::default(),
         };
         let start = Instant::now();
         s.window
@@ -571,6 +573,7 @@ fn an_open_group_follows_a_surviving_copy() {
                 index: disk,
                 moved,
                 matches: Arc::new(next),
+                judged: Arc::default(),
             }],
             cx,
         )
@@ -611,6 +614,7 @@ fn small_files_in_an_open_folder() {
                 index: after,
                 moved,
                 matches: Arc::default(),
+                judged: Arc::default(),
             }],
             cx,
         )

@@ -4,7 +4,9 @@ use crate::{
     scan::start_of,
 };
 use Back::*;
-use std::{collections::HashMap, ffi::OsStr, path::Path, sync::LazyLock};
+use std::{
+    collections::HashMap, ffi::OsStr, fs, os::unix::ffi::OsStrExt, path::Path, sync::LazyLock,
+};
 
 /// Something that Strata recognises.
 pub struct Known {
@@ -197,7 +199,7 @@ static KNOWN: &[Known] = &[
     project(".ruff_cache", "Ruff’s cache", Caches, Itself),
     project(".tox", "tox environments", Packages, Run("tox")),
     project(".nox", "Nox environments", Packages, Run("nox")),
-    known(".git", "Git history", Git, Keep),
+    known(".git", "Git history", Git, Keep).note("It has every commit that isn’t on a server."),
     // Packages that tools keep for every project.
     known(
         ".bun/install/cache",
@@ -223,8 +225,8 @@ static KNOWN: &[Known] = &[
         Caches,
         Download,
     ),
-    // Some projects keep these in Git.
-    known(".yarn/cache", "Yarn’s offline packages", Caches, Keep),
+    known(".yarn/cache", "Yarn’s offline packages", Caches, Keep)
+        .note("Some projects keep these in Git."),
     known(".cargo/registry", "Rust packages", Caches, Download),
     known(".cargo/git", "Rust packages from Git", Packages, Download),
     known(
@@ -293,6 +295,13 @@ static KNOWN: &[Known] = &[
         "Tools Homebrew installed",
         Packages,
         Keep,
+    )
+    .note("“brew uninstall” removes one, and “brew autoremove” what nothing needs."),
+    known(
+        "Library/Caches/Homebrew",
+        "Homebrew’s downloads",
+        Caches,
+        Download,
     ),
     known(".rustup/toolchains", "Rust versions", Packages, Each),
     known(
@@ -470,11 +479,12 @@ static KNOWN: &[Known] = &[
     known("Library/Logs", "Logs of apps", Logs, Each),
     known("Library/Logs/*", "Logs of an app", Logs, Itself)
         .note("Nothing needs old logs, unless you are looking into a problem."),
-    known(".Trash", "Trash", Trash, Never),
-    known(".Trashes", "Trash", Trash, Never),
+    known(".Trash", "Trash", Trash, Keep).note(EMPTY),
+    known(".Trashes", "Trash", Trash, Keep).note(EMPTY),
     known("*", "Cache of a tool", Caches, Itself).holding(TAGGED),
 ];
 
+const EMPTY: &str = "Its space comes back when you empty it.";
 const PNPM: &str = "pnpm’s package store";
 const PRUNE: Back = Tool("pnpm store prune");
 const SYMBOLS: &str = "Debug symbols of a device";
@@ -562,6 +572,15 @@ impl What {
     pub const REPOSITORY: Self = Self(1);
     pub const WORKTREE: Self = Self(2);
 
+    /// In words, if there is something to say.
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::REPOSITORY => Some("Git repository"),
+            Self::WORKTREE => Some("Git worktree"),
+            _ => self.known().map(|known| known.name),
+        }
+    }
+
     pub fn known(self) -> Option<&'static Known> {
         KNOWN.get(usize::from(self.0).checked_sub(3)?)
     }
@@ -578,6 +597,18 @@ impl What {
     /// The number as it was saved, unless there is nothing with it.
     pub fn from_number(number: u8) -> Option<Self> {
         (usize::from(number) < KNOWN.len() + 3).then_some(Self(number))
+    }
+
+    /// What a folder is, without having read the one around it.
+    pub fn of(path: &Path) -> Self {
+        let mut signs = Signs::default();
+        if let Some(items) = path.parent().and_then(|parent| fs::read_dir(parent).ok()) {
+            for item in items.flatten() {
+                let folder = item.file_type().is_ok_and(|kind| kind.is_dir());
+                signs.note(item.file_name().as_bytes(), folder);
+            }
+        }
+        Self::at(path, signs)
     }
 
     /// What a folder at this path is, going by its name and what is next to it.

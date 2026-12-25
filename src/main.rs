@@ -21,8 +21,6 @@ mod mac;
 #[path = "linux.rs"]
 mod mac;
 mod memory;
-mod print;
-mod report;
 mod saved;
 mod scan;
 #[cfg(test)]

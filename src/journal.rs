@@ -13,12 +13,13 @@ use std::{
 /// Something that Strata moved to the Trash.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Trashed {
-    /// When, in Unix seconds. Things that went together have the same.
+    /// When, in milliseconds since 1970. Things that went together have the same.
     pub time: u64,
     pub from: PathBuf,
     pub to: PathBuf,
     pub inode: u64,
-    pub bytes: u64,
+    /// Roughly what comes back when it is deleted.
+    pub frees: u64,
 }
 
 /// What became of some of them.
@@ -209,7 +210,7 @@ mod tests {
             from,
             to,
             inode,
-            bytes: 4096,
+            frees: 4096,
         }
     }
 

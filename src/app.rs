@@ -1,7 +1,7 @@
 //! Window state. Only the visible rows are drawn. A pending query leaves the old rows usable.
 use crate::{
     commands::*,
-    engine::{Engine, Event, Matches, Order, Status},
+    engine::{Engine, Event, Judged, Matches, Order, Status},
     field::TextField,
     index::{Listing, Type},
     journal::Outcome,
@@ -126,7 +126,11 @@ impl Query {
                 .filter(|(_, p)| p.worktree == (self.page == Worktrees))
                 .map(|(&id, _)| id)
                 .collect(),
-            Duplicates => copies.groups.keys().copied().collect(),
+            Duplicates => {
+                let groups = copies.groups.iter();
+                let groups = groups.filter(|(_, files)| disk.extra(files) > 0);
+                groups.map(|(&id, _)| id).collect()
+            }
             Group(id) => copies.groups.get(&id).cloned().unwrap_or_default(),
             Skipped => (0..disk.errors.len() as u32).collect(),
         };
@@ -140,7 +144,7 @@ impl Query {
         } else {
             let size = |id| {
                 if self.page == Duplicates {
-                    disk[id].length() * (copies.groups[&id].len() - 1) as u64
+                    disk.extra(&copies.groups[&id])
                 } else {
                     disk[id].bytes
                 }
@@ -228,6 +232,7 @@ pub struct Strata {
     pub paths: Vec<PathBuf>,
     pub disk: Arc<Listing>,
     pub copies: Arc<Matches>,
+    pub judged: Arc<Judged>,
     pub status: Status,
     live: bool,
     pub auto: bool,
@@ -319,6 +324,7 @@ impl Strata {
                     self.paths = paths;
                     self.disk = Arc::new(Listing::new(Arc::default()));
                     self.copies = Arc::default();
+                    self.judged = Arc::default();
                     self.status = Default::default();
                     self.failure = None;
                     self.threshold = 0;
@@ -342,6 +348,7 @@ impl Strata {
                     index,
                     moved,
                     matches,
+                    judged,
                 } => {
                     let before = self.disk.index.clone();
                     let empty = index.is_empty();
@@ -352,6 +359,7 @@ impl Strata {
                         true,
                         |id| if empty { None } else { map(id) },
                     );
+                    self.judged = judged;
                     self.failure = None;
                     rebuild = true;
                 }
@@ -360,6 +368,7 @@ impl Strata {
                     self.follow(&before, matches, false, Some);
                     rebuild |= matches!(self.query.page, Page::Group(_) | Page::Duplicates);
                 }
+                Event::Judged(judged) => self.judged = judged,
                 Event::Status(status) => {
                     if status.scan.is_some() {
                         self.failure = None;

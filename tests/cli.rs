@@ -1,0 +1,240 @@
+//! Runs the command line the way people and programs do, with a home folder of its own.
+use serde_json::Value;
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{Duration, SystemTime},
+};
+
+const SIZE: usize = 2_000_000;
+
+struct Home(PathBuf);
+
+impl Home {
+    fn new(name: &str) -> Self {
+        let folder = format!("strata-cli-{name}-{}", std::process::id());
+        let home = std::env::temp_dir().canonicalize().unwrap().join(folder);
+        fs::create_dir_all(home.join("Library/Caches")).unwrap();
+        Self(home)
+    }
+
+    fn write(&self, path: &str, length: usize) -> PathBuf {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![1; length]).unwrap();
+        path
+    }
+
+    /// As if nobody had touched anything in this folder for so long.
+    fn rest(&self, folder: &str, days: u64) {
+        let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+        let mut pending = vec![self.0.join(folder)];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(
+                    fs::read_dir(&path)
+                        .unwrap()
+                        .map(|item| item.unwrap().path()),
+                );
+            }
+            File::open(path).unwrap().set_modified(time).unwrap();
+        }
+    }
+
+    fn run(&self, arguments: &[&str]) -> Output {
+        let mut strata = Command::new(env!("CARGO_BIN_EXE_strata"));
+        let strata = strata
+            .args(arguments)
+            .current_dir(&self.0)
+            .env("HOME", &self.0);
+        strata.output().unwrap()
+    }
+
+    fn json(&self, arguments: &[&str]) -> Value {
+        let output = self.run(&[arguments, &["--json"]].concat());
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn path(&self, path: &str) -> String {
+        self.0.join(path).to_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn paths(items: &Value) -> Vec<&str> {
+    let items = items.as_array().unwrap().iter();
+    items.map(|item| item["path"].as_str().unwrap()).collect()
+}
+
+fn text(bytes: &[u8]) -> &str {
+    str::from_utf8(bytes).unwrap()
+}
+
+#[test]
+fn answers_about_what_is_there() {
+    let home = Home::new("answers");
+    home.write("work/film.mov", 3 * SIZE);
+    home.write("work/notes.txt", 10);
+    home.write("work/app/Cargo.toml", 10);
+    home.write("work/app/target/debug/app", SIZE);
+    home.rest("work", 30);
+
+    let list = home.json(&["ls", "work"]);
+    let expected = ["work/film.mov", "work/app", "work/notes.txt"];
+    assert_eq!(paths(&list["items"]), expected.map(|path| home.path(path)));
+    assert_eq!(list["scan"]["complete"], true);
+    let one = home.json(&["ls", "work", "-n", "1"]);
+    assert_eq!(
+        (paths(&one["items"]).len(), &one["more"]["count"]),
+        (1, &2.into())
+    );
+
+    for (arguments, found) in [
+        (vec!["find", "*.mov", "work"], "work/film.mov"),
+        (vec!["find", "TARG", "work"], "work/app/target"),
+        (
+            vec!["find", "a", "work", "--kind", "builds"],
+            "work/app/target",
+        ),
+        (vec!["find", "./work", "--min", "5MB"], "work/film.mov"),
+    ] {
+        let list = home.json(&arguments);
+        assert_eq!(paths(&list["items"]), [home.path(found)], "{arguments:?}");
+    }
+    assert!(paths(&home.json(&["find", "work/", "--idle", "6w"])["items"]).is_empty());
+
+    let target = home.json(&["why", "work/app/target"]);
+    assert_eq!(
+        [&target["verdict"], &target["what"], &target["back"]],
+        ["safe", "Rust build output", "cargo build"]
+    );
+    assert!(target["frees"].as_u64().unwrap() >= SIZE as u64);
+    let inside = home.json(&["why", "work/app/target/debug"]);
+    assert_eq!(inside["part_of"]["path"], home.path("work/app/target"));
+    let film = home.json(&["why", "work/film.mov"]);
+    assert_eq!([&film["verdict"], &film["kind"]], ["unknown", "media"]);
+
+    let changes = home.json(&["changes", "1d", "work"]);
+    assert_eq!(changes["remembered"], false);
+    let made = paths(&changes["items"]);
+    assert!(made.contains(&&*home.path("work/film.mov")), "{changes}");
+}
+
+#[test]
+fn fails_the_way_programs_expect() {
+    let home = Home::new("fails");
+    home.write("file", 10);
+    for (arguments, code, message) in [
+        (vec!["claen"], 2, "'clean'"),
+        (vec!["ls", "--min", "many"], 2, "500MB"),
+        (vec!["ls", "missing"], 1, "missing"),
+        (vec!["ls", "file"], 1, "strata why file"),
+        (vec!["trash", "missing"], 1, "missing"),
+    ] {
+        let output = home.run(&arguments);
+        let error = text(&output.stderr);
+        assert!(
+            output.status.code() == Some(code) && error.contains(message),
+            "{arguments:?}: {error}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+    let output = home.run(&["ls", "missing", "--json"]);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(answer["error"].as_str().unwrap().contains("missing"));
+}
+
+/// On a Mac, this would use the real Trash.
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "Moves files to the real Trash and back")]
+fn cleans_puts_back_and_empties() {
+    let home = Home::new("cleans");
+    for site in ["one", "two"] {
+        home.write(&format!("work/{site}/bun.lock"), 10);
+    }
+    home.write("work/one/node_modules/package/index.js", SIZE);
+    home.write("work/two/node_modules/package/index.js", 2 * SIZE);
+    home.rest("work", 60);
+    let [one, two] = ["one", "two"].map(|site| home.0.join("work").join(site).join("node_modules"));
+
+    let plan = home.json(&["clean", "work"]);
+    assert_eq!(
+        paths(&plan["safe"]["items"]),
+        [two.to_str(), one.to_str()].map(Option::unwrap)
+    );
+    let enough = home.json(&["clean", "3MB", "work"]);
+    assert_eq!(paths(&enough["safe"]["items"]), [two.to_str().unwrap()]);
+    assert!(one.exists() && two.exists());
+    assert_eq!(home.run(&["empty"]).status.code(), Some(0));
+
+    let moved = home.json(&["clean", "work", "--yes"]);
+    assert_eq!(moved["done"].as_array().unwrap().len(), 2);
+    assert_eq!(moved["frees"], plan["frees"]);
+    assert!(!one.exists() && !two.exists());
+    let unsure = home.run(&["empty"]);
+    assert!(unsure.status.code() == Some(1) && text(&unsure.stderr).contains("--yes"));
+
+    // The last things to go come back first.
+    let film = home.write("work/film.mov", SIZE);
+    home.json(&["trash", "work/film.mov"]);
+    assert!(!film.exists());
+    assert_eq!(home.json(&["undo"])["done"][0], film.to_str().unwrap());
+    assert!(film.exists() && !one.exists());
+    home.json(&["undo"]);
+    assert!(one.join("package/index.js").exists() && two.exists());
+    assert!(home.json(&["undo"])["done"].as_array().unwrap().is_empty());
+
+    home.json(&["clean", "work", "--yes"]);
+    let emptied = home.json(&["empty", "--yes"]);
+    assert_eq!(emptied["done"].as_array().unwrap().len(), 2);
+    assert!(
+        fs::read_dir(home.0.join(".Trash"))
+            .unwrap()
+            .next()
+            .is_none()
+    );
+    assert!(home.json(&["undo"])["done"].as_array().unwrap().is_empty());
+}
+
+#[test]
+#[cfg_attr(target_os = "macos", ignore = "Moves files to the real Trash and back")]
+fn keeps_unsaved_work_unless_told_otherwise() {
+    let home = Home::new("unsaved");
+    let main = home.write("work/main.js", SIZE);
+    let made = Command::new("git")
+        .args(["init", "work"])
+        .current_dir(&home.0)
+        .output();
+    assert!(made.unwrap().status.success());
+    let refused = home.run(&["trash", "work"]);
+    let error = text(&refused.stderr);
+    assert!(
+        refused.status.code() == Some(1) && error.contains("isn’t committed"),
+        "{error}"
+    );
+    assert!(main.exists());
+    let moved = home.json(&["trash", "work", "work/main.js", "--yes"]);
+    assert_eq!(moved["done"].as_array().unwrap().len(), 1);
+    assert!(!main.exists());
+    home.json(&["undo"]);
+    assert!(main.exists() && home.0.join("work/.git").exists());
+}
+
+#[test]
+fn overview_is_what_a_place_alone_means() {
+    let home = Home::new("overview");
+    home.write("work/film.mov", 3 * SIZE);
+    let [short, long] =
+        [vec!["./work"], vec!["overview", "work"]].map(|arguments| home.json(&arguments));
+    assert_eq!(short["largest"], long["largest"]);
+    assert_eq!(short["kinds"][0]["kind"], "media");
+    let place = Path::new(short["scan"]["places"][0].as_str().unwrap());
+    assert_eq!(place, home.0.join("work"));
+}

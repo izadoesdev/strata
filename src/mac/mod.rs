@@ -4,9 +4,12 @@ pub mod running;
 pub mod watch;
 
 use libc::{attribute_set_t, attrlist};
-use objc2_foundation::{NSFileManager, NSString, NSURL, NSUserDefaults, ns_string};
+use objc2_foundation::{
+    NSArray, NSData, NSFileManager, NSPropertyListMutabilityOptions, NSPropertyListSerialization,
+    NSString, NSURL, NSUserDefaults, ns_string,
+};
 use std::{
-    ffi::{CString, OsString, c_int, c_void},
+    ffi::{CStr, CString, OsString, c_int, c_void},
     fs::File,
     io,
     mem::MaybeUninit,
@@ -240,6 +243,45 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
         0 => Ok(()),
         _ => Err(io::Error::last_os_error()),
     }
+}
+
+/// The page that a file was downloaded from, if a browser said so. Without what comes after `?`,
+/// which can have someone's key in it.
+pub fn source(path: &Path) -> Option<String> {
+    const NAME: &CStr = c"com.apple.metadata:kMDItemWhereFroms";
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut data = vec![0u8; 16 * 1024];
+    // SAFETY: `data` has room for that many bytes, and everything outlives the call.
+    let length = unsafe {
+        let (data, size) = (data.as_mut_ptr().cast(), data.len());
+        libc::getxattr(
+            path.as_ptr(),
+            NAME.as_ptr(),
+            data,
+            size,
+            0,
+            libc::XATTR_NOFOLLOW,
+        )
+    };
+    data.truncate(length.try_into().ok()?);
+    let data = NSData::with_bytes(&data);
+    let options = NSPropertyListMutabilityOptions(0);
+    // SAFETY: Nobody needs to know the format, so that can be null.
+    let list = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &data,
+            options,
+            std::ptr::null_mut(),
+        )
+    };
+    let places = list.ok()?.downcast::<NSArray>().ok()?;
+    let places = places
+        .iter()
+        .filter_map(|place| place.downcast::<NSString>().ok());
+    // The file itself comes first, and then the page with the link to it.
+    let places = places.map(|place| place.to_string());
+    let page = places.filter(|place| place.starts_with("http")).last()?;
+    Some(page.split(['?', '#']).next()?.to_owned())
 }
 
 /// Whether to look for duplicates after each scan.

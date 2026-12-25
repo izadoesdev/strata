@@ -106,7 +106,7 @@ pub fn scan(
             device,
             inode,
         } = root;
-        let what = root_is(&path);
+        let what = What::of(&path);
         let id = index.nodes.len() as u32;
         if mac::watch::log_id(device).is_none() {
             index.event = 0;
@@ -135,18 +135,6 @@ pub fn scan(
     let mut index = walk(index, jobs, room, progress, publish)?;
     index.elapsed = start.elapsed();
     Ok(index)
-}
-
-/// What a folder that someone chose is, without having read the one around it.
-fn root_is(path: &Path) -> What {
-    let mut signs = Signs::default();
-    if let Some(items) = path.parent().and_then(|parent| fs::read_dir(parent).ok()) {
-        for item in items.flatten() {
-            let folder = item.file_type().is_ok_and(|kind| kind.is_dir());
-            signs.note(item.file_name().as_bytes(), folder);
-        }
-    }
-    What::at(path, signs)
 }
 
 /// Brings `old` up to date by reading only the folders that changed. `None` when none of them
@@ -1360,14 +1348,28 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Changes files at random and checks that reading only what changed gives the same results as
-    /// reading everything.
     #[test]
     fn refreshing_matches_a_new_scan() {
+        refresh_at_random("refresh", 0, false);
+    }
+
+    #[test]
+    fn refreshing_matches_a_new_scan_that_counts_small_files_together() {
+        refresh_at_random("refresh-small", 6000, false);
+    }
+
+    #[test]
+    fn refreshing_matches_a_new_scan_of_files_with_several_names() {
+        refresh_at_random("refresh-links", 0, true);
+    }
+
+    /// Changes files at random and checks that reading only what changed gives the same results as
+    /// reading everything.
+    fn refresh_at_random(name: &str, keep: u64, links: bool) {
         // As in the app, reading a file doesn't count as using it.
         mac::prepare().unwrap();
-        let root = testing::folder("refresh");
-        let mut seed = 7_u64;
+        let root = testing::folder(name);
+        let mut seed = 7 + keep + u64::from(links);
         let mut random = |n: usize| {
             seed = seed
                 .wrapping_mul(6364136223846793005)
@@ -1392,93 +1394,89 @@ mod tests {
         // Linux gives a new folder the number of a deleted one unless it is still open. APFS never
         // uses a number twice.
         let mut held = vec![];
-        for (keep, links) in [(0, false), (6000, false), (0, true)] {
-            let mut folders = vec![root.clone()];
-            let mut index = read(std::slice::from_ref(&root), keep);
-            for round in 0..150 {
-                let mut changed = HashSet::new();
-                for _ in 0..1 + random(6) {
-                    let folder = folders[random(folders.len())].clone();
-                    let path = folder.join(names[random(names.len())]);
-                    let exists = path.symlink_metadata().is_ok();
-                    match random(if links { 12 } else { 10 }) {
-                        0..4 if !exists => {
-                            fs::create_dir(&path).unwrap();
-                            held.push(fs::File::open(&path).unwrap());
-                            folders.push(path.clone());
+        let mut folders = vec![root.clone()];
+        let mut index = read(std::slice::from_ref(&root), keep);
+        for round in 0..150 {
+            let mut changed = HashSet::new();
+            for _ in 0..1 + random(6) {
+                let folder = folders[random(folders.len())].clone();
+                let path = folder.join(names[random(names.len())]);
+                let exists = path.symlink_metadata().is_ok();
+                match random(if links { 12 } else { 10 }) {
+                    0..4 if !exists => {
+                        fs::create_dir(&path).unwrap();
+                        held.push(fs::File::open(&path).unwrap());
+                        folders.push(path.clone());
+                    }
+                    0..6 if !path.is_dir() => {
+                        // Most programs replace a file instead of changing what is in it.
+                        if links && exists {
+                            fs::remove_file(&path).unwrap();
                         }
-                        0..6 if !path.is_dir() => {
-                            // Most programs replace a file instead of changing what is in it.
-                            if links && exists {
-                                fs::remove_file(&path).unwrap();
-                            }
-                            fs::write(&path, vec![1; random(4) * 5000]).unwrap();
-                        }
-                        6 if path.is_dir() => fs::remove_dir_all(&path).unwrap(),
-                        7 | 8 if exists => {
-                            let to =
-                                folders[random(folders.len())].join(names[random(names.len())]);
-                            if to.symlink_metadata().is_ok() || to.starts_with(&path) {
-                                continue;
-                            }
-                            fs::rename(&path, &to).unwrap();
-                            changed.insert(to.parent().unwrap().to_owned());
-                        }
-                        9 if exists && !path.is_dir() => fs::remove_file(&path).unwrap(),
-                        10.. if exists && !path.is_dir() => {
-                            let to = folders[random(folders.len())].clone();
-                            // Nothing says that the folder with the other name changed.
-                            if fs::hard_link(&path, to.join(names[random(names.len())])).is_ok() {
-                                changed.insert(to);
-                            }
+                        fs::write(&path, vec![1; random(4) * 5000]).unwrap();
+                    }
+                    6 if path.is_dir() => fs::remove_dir_all(&path).unwrap(),
+                    7 | 8 if exists => {
+                        let to = folders[random(folders.len())].join(names[random(names.len())]);
+                        if to.symlink_metadata().is_ok() || to.starts_with(&path) {
                             continue;
                         }
-                        _ => continue,
+                        fs::rename(&path, &to).unwrap();
+                        changed.insert(to.parent().unwrap().to_owned());
                     }
-                    changed.insert(folder);
-                    folders.retain(|folder| folder.is_dir());
-                    let mut inside = vec![root.clone()];
-                    while let Some(folder) = inside.pop() {
-                        if !folders.contains(&folder) {
-                            folders.push(folder.clone());
+                    9 if exists && !path.is_dir() => fs::remove_file(&path).unwrap(),
+                    10.. if exists && !path.is_dir() => {
+                        let to = folders[random(folders.len())].clone();
+                        // Nothing says that the folder with the other name changed.
+                        if fs::hard_link(&path, to.join(names[random(names.len())])).is_ok() {
+                            changed.insert(to);
                         }
-                        let items = fs::read_dir(folder)
-                            .unwrap()
-                            .map(|item| item.unwrap().path());
-                        inside.extend(items.filter(|path| path.is_dir()));
+                        continue;
                     }
+                    _ => continue,
                 }
-                let deep = random(5) == 0;
-                let changes = changed.into_iter().map(|path| Change { path, deep });
-                if let Some(newer) = refresh(&index, changes, &Arc::default()).unwrap() {
-                    let moved = newer.follow(&index);
-                    for (before, &after) in moved.iter().enumerate().filter(|(_, id)| **id != GONE)
-                    {
-                        assert_eq!(index.path(before as u32), newer.path(after));
+                changed.insert(folder);
+                folders.retain(|folder| folder.is_dir());
+                let mut inside = vec![root.clone()];
+                while let Some(folder) = inside.pop() {
+                    if !folders.contains(&folder) {
+                        folders.push(folder.clone());
                     }
-                    index = newer;
+                    let items = fs::read_dir(folder)
+                        .unwrap()
+                        .map(|item| item.unwrap().path());
+                    inside.extend(items.filter(|path| path.is_dir()));
                 }
-                let sums = |index: &Index| (index.files, index.total());
-                // What is known about one folder is also what a scan of only that one finds.
-                let part = &folders[random(folders.len())];
-                if let Some((id, true)) = index.locate(part) {
-                    let (only, again) = index.only(id, part);
-                    let again = refresh(&only, again, &Arc::default()).unwrap();
-                    let only = again.unwrap_or_else(|| only.finish());
-                    let fresh = read(std::slice::from_ref(part), keep);
-                    assert_eq!(sums(&only), sums(&fresh), "round {round}, only {part:?}");
-                }
-                let fresh = read(std::slice::from_ref(&root), keep);
-                if links {
-                    // Which of its names a file counts for depends on what is read first.
-                    assert_eq!(sums(&index), sums(&fresh), "round {round}, with links");
-                    continue;
-                }
-                let (now, expected) = (everything(&index), everything(&fresh));
-                let difference = now.iter().zip(&expected).find(|(a, b)| a != b);
-                assert_eq!(difference, None, "round {round}, listing from {keep} bytes");
-                assert_eq!(now.len(), expected.len());
             }
+            let deep = random(5) == 0;
+            let changes = changed.into_iter().map(|path| Change { path, deep });
+            if let Some(newer) = refresh(&index, changes, &Arc::default()).unwrap() {
+                let moved = newer.follow(&index);
+                for (before, &after) in moved.iter().enumerate().filter(|(_, id)| **id != GONE) {
+                    assert_eq!(index.path(before as u32), newer.path(after));
+                }
+                index = newer;
+            }
+            let sums = |index: &Index| (index.files, index.total());
+            // What is known about one folder is also what a scan of only that one finds.
+            let part = &folders[random(folders.len())];
+            if let Some((id, true)) = index.locate(part) {
+                let (only, again) = index.only(id, part);
+                let again = refresh(&only, again, &Arc::default()).unwrap();
+                let only = again.unwrap_or_else(|| only.finish());
+                let fresh = read(std::slice::from_ref(part), keep);
+                assert_eq!(sums(&only), sums(&fresh), "round {round}, only {part:?}");
+            }
+            let fresh = read(std::slice::from_ref(&root), keep);
+            if links {
+                // Which of its names a file counts for depends on what is read first.
+                assert_eq!(sums(&index), sums(&fresh), "round {round}, with links");
+                continue;
+            }
+            let (now, expected) = (everything(&index), everything(&fresh));
+            let difference = now.iter().zip(&expected).find(|(a, b)| a != b);
+            assert_eq!(difference, None, "round {round}, listing from {keep} bytes");
+            assert_eq!(now.len(), expected.len());
         }
         fs::remove_dir_all(root).unwrap();
     }

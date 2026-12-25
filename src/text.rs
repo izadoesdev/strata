@@ -53,6 +53,21 @@ pub fn parse_ago(text: &str) -> Option<u32> {
     Some(time.min(u32::MAX.into()) as u32)
 }
 
+/// The same, or the start of a day: today, yesterday or 2026-12-01.
+pub fn parse_since(text: &str) -> Option<u32> {
+    let today = jiff::Zoned::now().date();
+    let day = match text.to_ascii_lowercase().as_str() {
+        "today" => today,
+        "yesterday" => today.yesterday().ok()?,
+        text => match text.parse() {
+            Ok(day) => day,
+            Err(_) => return parse_ago(text),
+        },
+    };
+    let start = day.to_zoned(jiff::tz::TimeZone::system()).ok()?;
+    start.timestamp().as_second().try_into().ok()
+}
+
 fn split(text: &str) -> Option<(f64, String)> {
     let text = text.trim();
     let end = text.find(|c: char| !c.is_ascii_digit() && c != '.');
@@ -178,5 +193,10 @@ mod tests {
             [Some(1), Some(14), Some(365)]
         );
         assert_eq!([days("3"), days("3m"), days("d")], [None; 3]);
+        let day = parse_since("2026-12-01").unwrap();
+        let next = parse_since("2026-12-02").unwrap();
+        assert!((82_800..=90_000).contains(&(next - day)));
+        assert!(parse_since("Yesterday") < parse_since("today"));
+        assert_eq!([parse_since("Downloads"), parse_since("2026")], [None; 2]);
     }
 }

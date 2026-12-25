@@ -181,7 +181,7 @@ pub fn disk() -> (Arc<Index>, Arc<Matches>) {
     for copies in COPIES {
         let place = |copy: &&str| find(&index, &Path::new("/Users/sam").join(copy));
         let ids: Vec<_> = copies.iter().map(place).collect();
-        matches.extra += index[ids[0]].length() * (ids.len() as u64 - 1);
+        matches.extra += index.extra(&ids);
         matches.groups.insert(ids[0], ids);
     }
     (Arc::new(index), Arc::new(matches))

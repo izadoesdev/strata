@@ -248,6 +248,13 @@ impl Index {
             .collect()
     }
 
+    /// What all but one of these files with the same contents take. Copies that Finder and some
+    /// tools make share their space until one of them changes, so losing one gives nothing back.
+    pub fn extra(&self, files: &[u32]) -> u64 {
+        let own = files.iter().filter(|&&id| self[id].copied == 0).count() as u64;
+        self[files[0]].length() * own.saturating_sub(1)
+    }
+
     /// Folders that couldn't be read, or not completely.
     pub fn unread(&self) -> impl Iterator<Item = Change> {
         let ids = 0..self.nodes.len() as u32;
