@@ -7,6 +7,7 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::UNIX_EPOCH,
 };
 
 /// Reading doesn't change when a file was last used either, as `prepare` ensures on a Mac.
@@ -91,6 +92,12 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+pub fn added(path: &Path) -> Option<u32> {
+    let made = path.symlink_metadata().ok()?.created().ok()?;
+    let time = made.duration_since(UNIX_EPOCH).ok()?;
+    time.as_secs().try_into().ok()
+}
+
 pub fn source(_: &Path) -> Option<String> {
     None
 }
@@ -107,7 +114,7 @@ pub fn set_auto_check(on: bool) {
 
 pub mod bulk {
     use crate::scan::Entry;
-    use std::{fs, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
+    use std::{fs, io, os::unix::fs::MetadataExt, path::Path};
 
     #[derive(Default)]
     pub struct Reader(());
@@ -128,8 +135,6 @@ pub mod bulk {
                     continue;
                 };
                 if (info.is_dir() || info.is_file()) && info.dev() == device {
-                    let created = info.created().ok();
-                    let created = created.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
                     visit(Entry {
                         name: &item.file_name(),
                         dir: info.is_dir(),
@@ -141,7 +146,7 @@ pub mod bulk {
                         } else {
                             info.nlink() as u32
                         },
-                        created: created.map_or(0, |time| time.as_secs() as i64),
+                        created: super::added(&item.path()).unwrap_or(0).into(),
                         modified: info.mtime(),
                         offline: false,
                         clone: info.ino(),

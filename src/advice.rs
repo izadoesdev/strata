@@ -5,6 +5,7 @@ use crate::{
     git::{self, State},
     index::{Index, LISTED},
     known::{Back, What},
+    mac,
     memory::Memory,
     text::{days_ago, place, span, unix_now, when},
     weigh::{Weights, weigh},
@@ -216,8 +217,10 @@ impl<'index> Judge<'index> {
 
     /// What there is to say about one thing, whatever it is.
     pub fn one(&self, id: u32) -> Advice {
-        if !self.index[id].dir() && installer(&self.index.path(id)) {
-            return installed(id, self.index[id].created);
+        if !self.index[id].dir()
+            && let Some(advice) = installer(id, &self.index.path(id))
+        {
+            return advice;
         }
         let what = self.index[id].what;
         if what.checkout() {
@@ -517,24 +520,24 @@ impl<'index> Judge<'index> {
 
     fn installers(&self) -> impl Iterator<Item = Advice> {
         let found = self.index.large.iter().copied();
-        let found = found.filter(|&id| installer(&self.index.path(id)));
-        found.map(|id| installed(id, self.index[id].created))
+        found.filter_map(|id| installer(id, &self.index.path(id)))
     }
 }
 
 /// Whether this is a disk image or a package that someone downloaded to install something.
-pub fn installer(path: &Path) -> bool {
+pub fn installs(path: &Path) -> bool {
     let extension = path.extension().and_then(OsStr::to_str);
-    matches!(extension, Some("dmg" | "pkg" | "xip"))
-        && path
-            .parent()
-            .is_some_and(|folder| folder.ends_with("Downloads"))
+    let folder = path
+        .parent()
+        .is_some_and(|folder| folder.ends_with("Downloads"));
+    folder && matches!(extension, Some("dmg" | "pkg" | "xip"))
 }
 
-/// What there is to say about an installer that was downloaded then.
-pub fn installed(id: u32, downloaded: u32) -> Advice {
+/// What there is to say about something that was downloaded to install something, if it was.
+pub fn installer(id: u32, path: &Path) -> Option<Advice> {
+    let downloaded = installs(path).then(|| mac::added(path).unwrap_or(0))?;
     let why = format!("You downloaded it {}.", when(downloaded));
-    Advice::new(id, Verdict::Check, &why)
+    Some(Advice::new(id, Verdict::Check, &why))
 }
 
 /// The command for the first of these files that is around something, up to its project.

@@ -1,10 +1,11 @@
 //! What every command answers. People and programs get the same facts.
 use crate::{
-    advice::{Advice, Verdict, installer},
+    advice::{Advice, Verdict, installs},
     history::{Difference, differences},
     index::{Index, Listing, Type},
     journal::{Outcome, Trashed},
     kind::{KINDS, Kind},
+    mac,
     text::visible,
     weigh::Weights,
 };
@@ -25,8 +26,9 @@ pub struct Item {
     pub files: u64,
     #[serde(serialize_with = "time")]
     pub changed: u32,
+    /// When it was put there.
     #[serde(serialize_with = "time")]
-    pub created: u32,
+    pub added: u32,
     /// Some of it couldn't be read, so it takes more than this says.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub incomplete: bool,
@@ -37,7 +39,7 @@ impl Item {
         let node = &listing[id];
         let project = listing.projects.get(&id);
         let path = listing.path(id);
-        let installer = installer(&path).then_some("Installer");
+        let installer = installs(&path).then_some("Installer");
         Self {
             path: visible(&path),
             folder: node.dir(),
@@ -47,7 +49,7 @@ impl Item {
             files: node.files(),
             // Someone works on a project, and tools on what is in it.
             changed: project.map_or(node.changed, |project| project.changed),
-            created: node.created,
+            added: mac::added(&path).unwrap_or(node.created),
             incomplete: node.incomplete(),
         }
     }

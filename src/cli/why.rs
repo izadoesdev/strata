@@ -1,13 +1,14 @@
 //! Looks closely at one thing: what it is, what needs it, and what would happen without it.
 use super::{How, look};
 use crate::{
-    advice::{Advice, Judge, Verdict, installed, installer},
+    advice::{Advice, Judge, Verdict, installer, installs},
     cli::{
         print,
         report::{Item, Part, Why, contents},
     },
     git, kind,
     known::What,
+    mac,
     text::visible,
     trash::Chosen,
     weigh::weigh,
@@ -122,9 +123,6 @@ fn folder(path: &Path, checkout: Option<&Path>, how: &How) -> io::Result<Why> {
 }
 
 fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
-    let created = info.created().ok();
-    let created = created.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
-    let created = created.map_or(0, |time| time.as_secs() as u32);
     let whole = whole(path.parent().unwrap_or(path));
     let tracked = |checkout: &Path| {
         let tracked = git::tracked(checkout, &[path.to_owned()]);
@@ -137,24 +135,19 @@ fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
     } else {
         "Only you know whether you still need it."
     };
-    let advice = if installer(path) {
-        installed(0, created)
-    } else {
-        Advice::new(0, Verdict::Unknown, why)
-    };
     Why {
         item: Item {
             path: visible(path),
             folder: false,
             kind: kind::file(path.file_name().unwrap_or_default()),
-            what: installer(path).then_some("Installer"),
+            what: installs(path).then_some("Installer"),
             bytes: info.blocks() * 512,
             files: 1,
             changed: info.mtime().try_into().unwrap_or(0),
-            created,
+            added: mac::added(path).unwrap_or(0),
             incomplete: false,
         },
-        advice,
+        advice: installer(0, path).unwrap_or_else(|| Advice::new(0, Verdict::Unknown, why)),
         frees: None,
         part_of: whole.map(|(whole, what)| Part {
             path: visible(whole),
@@ -162,7 +155,7 @@ fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
         }),
         project: checkout.map(visible),
         used_by: None,
-        source: crate::mac::source(path),
+        source: mac::source(path),
         largest: vec![],
     }
 }

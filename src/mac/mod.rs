@@ -245,6 +245,18 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// When something was put where it is, or else when it was made. An archive or a copy often sets
+/// its other dates back.
+pub fn added(path: &Path) -> Option<u32> {
+    let wanted = attribute_set_t {
+        commonattr: libc::ATTR_CMN_ADDEDTIME,
+        ..NONE
+    };
+    let added = ask_path::<libc::timespec>(path, wanted, 0).map(|time| time.tv_sec);
+    let made = || Some(path.symlink_metadata().ok()?.st_birthtime());
+    added.or_else(made)?.try_into().ok()
+}
+
 /// The page that a file was downloaded from, if a browser said so. Without what comes after `?`,
 /// which can have someone's key in it.
 pub fn source(path: &Path) -> Option<String> {

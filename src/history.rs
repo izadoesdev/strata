@@ -1,10 +1,10 @@
 //! What takes more or less space than before: compared with what Strata remembers from an earlier
-//! day, or else going by when things were made.
+//! day, or else going by when things came.
 use crate::{
     index::{DATA, Index, LARGE, Type},
     kind::Kind,
     known::What,
-    saved,
+    mac, saved,
     text::visible,
 };
 use std::{
@@ -50,7 +50,7 @@ impl Difference {
     }
 }
 
-/// What changed, the most first. Without a `then`, this only knows about what was made since that
+/// What changed, the most first. Without a `then`, this only knows about what came since that
 /// time.
 pub fn differences(now: &Index, then: Option<&Index>, since: u32) -> Vec<Difference> {
     let compare = Compare { now, then, since };
@@ -102,9 +102,8 @@ impl Compare<'_> {
         };
         let inside = match (now, self.then.zip(then)) {
             (Some(now), Some((old, then))) if self.now[now].dir() => self.compared(now, old, then),
-            // It was there already, so only what was made in it since is new. Files that were
-            // unpacked can be older, but not their folder.
-            (Some(id), None) if self.then.is_none() && self.now[id].created < self.since => {
+            // It was there already, so only what came into it since is new.
+            (Some(id), None) if self.then.is_none() && !self.came(id) => {
                 let inside = self.now[id].children().map(|id| (Some(id), None));
                 change.before = change.after;
                 inside.collect()
@@ -124,6 +123,22 @@ impl Compare<'_> {
         let inside: u64 = change.inside.iter().map(|inside| inside.turnover).sum();
         change.turnover = inside.max(change.before.abs_diff(change.after));
         change
+    }
+
+    /// Whether something in here wasn't on the disk before, going by its dates.
+    fn came(&self, id: u32) -> bool {
+        let index = self.now;
+        let node = &index[id];
+        if node.parent == id {
+            return false;
+        }
+        let since = |id: u32| {
+            let added = || mac::added(&index.path(id));
+            index[id].created >= self.since || added().is_some_and(|time| time >= self.since)
+        };
+        // A folder that was only moved still has what came into it before.
+        let mut inside = node.children().filter(|&id| index[id].ty != Type::Small);
+        node.created >= self.since || node.bytes >= LEAST && since(id) && inside.all(since)
     }
 
     /// Everything in a folder, with what it was then.
@@ -253,13 +268,19 @@ mod tests {
         fs::create_dir_all(root.join("app/node_modules")).unwrap();
         fs::write(root.join("app/node_modules/old"), vec![1; SIZE]).unwrap();
         fs::write(root.join("old"), vec![1; SIZE]).unwrap();
+        fs::create_dir_all(root.join("from/moved")).unwrap();
+        fs::write(root.join("from/moved/file"), vec![1; SIZE]).unwrap();
         thread::sleep(Duration::from_millis(1100));
         let since = unix_now() as u32;
         fs::write(root.join("app/node_modules/new"), vec![1; SIZE]).unwrap();
         fs::create_dir_all(root.join("work/inside")).unwrap();
         fs::write(root.join("work/inside/file"), vec![1; 2 * SIZE]).unwrap();
+        fs::rename(root.join("from/moved"), root.join("moved")).unwrap();
+        fs::create_dir(root.join("unpacked")).unwrap();
+        fs::write(root.join("unpacked/file"), vec![1; 3 * SIZE]).unwrap();
+        testing::rest(&root.join("unpacked"), 400);
         let found = differences(&read(&root), None, since);
-        let expected = [("app/node_modules", 1), ("work", 2)];
+        let expected = [("app/node_modules", 1), ("unpacked", 3), ("work", 2)];
         let expected = expected.map(|(path, by)| (path.to_owned(), by));
         assert_eq!(shown(&root, found), expected);
         fs::remove_dir_all(root).unwrap();

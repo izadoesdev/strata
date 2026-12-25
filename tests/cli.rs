@@ -192,14 +192,11 @@ fn cleans_puts_back_and_empties() {
     assert!(home.json(&["undo"])["done"].as_array().unwrap().is_empty());
 
     home.json(&["clean", "work", "--yes"]);
+    let trash = || home.json(&["./work"])["trash"]["count"].clone();
+    assert_eq!(trash(), 2);
     let emptied = home.json(&["empty", "--yes"]);
     assert_eq!(emptied["done"].as_array().unwrap().len(), 2);
-    assert!(
-        fs::read_dir(home.0.join(".Trash"))
-            .unwrap()
-            .next()
-            .is_none()
-    );
+    assert_eq!(trash(), 0);
     assert!(home.json(&["undo"])["done"].as_array().unwrap().is_empty());
 }
 

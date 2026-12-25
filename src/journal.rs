@@ -148,7 +148,9 @@ fn still(item: &Trashed) -> io::Result<()> {
 
 fn reason(error: &io::Error) -> String {
     match error.kind() {
-        ErrorKind::PermissionDenied => "macOS doesn’t let this app into the Trash.".into(),
+        ErrorKind::PermissionDenied => "macOS only lets apps with Full Disk Access do this. \
+             Allow it in System Settings, or do it in Finder."
+            .into(),
         ErrorKind::AlreadyExists => "Something else is there now.".into(),
         ErrorKind::NotFound => "It isn’t in the Trash any more.".into(),
         _ => error.to_string(),

@@ -14,6 +14,7 @@ use crate::{
     index::Listing,
     journal::Journal,
     kind::Kind,
+    mac,
     scan::{Progress, small_files},
     text::{days_ago, parse_ago, parse_bytes, parse_since},
 };
@@ -388,7 +389,7 @@ fn duplicates(paths: &[PathBuf], filter: &Filter, how: &How) -> io::Result<()> {
     });
     let groups = groups.into_inner().unwrap().into_iter();
     let copies = groups.map(|mut ids| {
-        ids.sort_unstable_by_key(|&id| listing[id].created);
+        ids.sort_by_cached_key(|&id| mac::added(&listing.path(id)));
         Copies {
             bytes: listing[ids[0]].bytes,
             frees: listing.extra(&ids),
