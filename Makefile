@@ -33,6 +33,9 @@ bundle:
 	plutil -replace CFBundleVersion -string "$(VERSION)" "$(APP)/Contents/Info.plist"
 	cp Strata.icns "$(APP)/Contents/Resources/"
 	install -m 0755 target/release/strata "$(APP)/Contents/MacOS/Strata"
+	target/release/strata completions zsh > "$(APP)/Contents/Resources/_strata"
+	target/release/strata completions bash > "$(APP)/Contents/Resources/strata.bash"
+	target/release/strata completions fish > "$(APP)/Contents/Resources/strata.fish"
 	$(NOTICES)
 	codesign --force --sign - "$(APP)"
 	codesign --verify --strict --deep "$(APP)"

@@ -1,5 +1,5 @@
-//! How much space really comes back when something goes. Files can share theirs: Bun and Finder
-//! make copies that take no space of their own, and pnpm gives one file several names.
+//! How much space really comes back when something goes. Files can share theirs: Finder, Bun and
+//! pnpm make copies that take no space of their own, and a file can have several names.
 use crate::{
     mac::{self, bulk::Reader},
     scan::Entry,
