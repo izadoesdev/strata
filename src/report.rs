@@ -4,7 +4,7 @@ use crate::{
     busy::Busy,
     git,
     history::{Difference, differences},
-    index::{Index, Listing, Type},
+    index::{GONE, Index, Listing, Type},
     journal::{Outcome, Trashed},
     kind::{self, KINDS, Kind},
     known::{Back, What},
@@ -477,7 +477,8 @@ pub fn inside(
     worst: Verdict,
 ) -> HashMap<u32, u64> {
     let mut inside = HashMap::<u32, Vec<usize>>::new();
-    for (i, one) in up_to(worst, advice).iter().enumerate() {
+    let known = up_to(worst, advice).iter().enumerate();
+    for (i, one) in known.filter(|(_, one)| one.id != GONE) {
         let mut id = one.id;
         loop {
             inside.entry(id).or_default().push(i);
@@ -489,7 +490,8 @@ pub fn inside(
         }
     }
     // The first volume stands for the whole startup disk.
-    if let [disk, data] = listing.volumes(listing.roots[0])[..]
+    if let Some(&disk) = listing.roots.first()
+        && let [_, data] = listing.volumes(disk)[..]
         && let Some(more) = inside.get(&data).cloned()
     {
         inside.entry(disk).or_default().extend(more);
@@ -836,6 +838,12 @@ mod tests {
         let safe = inside(&listing, &judged.advice, weights, Verdict::Safe);
         let all = advice::safe(&judged.advice).len();
         assert_eq!(safe.get(&disk).copied(), weights.together(0..all));
-        assert!(safe[&disk] > 0);
+        // The window keeps what just went in its place, and starts without a disk.
+        let mut advice = judged.advice.clone();
+        advice[0].id = GONE;
+        let rest = inside(&listing, &advice, weights, Verdict::Safe);
+        assert_eq!(rest.get(&disk).copied(), weights.together(1..all));
+        assert!(rest[&disk] < safe[&disk]);
+        assert!(inside(&Listing::default(), &[], weights, Verdict::Check).is_empty());
     }
 }
