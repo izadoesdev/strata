@@ -231,6 +231,17 @@ pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     })
 }
 
+/// Moves something, unless there is already something else with that name.
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let [from, to] = [from, to].map(|path| CString::new(path.as_os_str().as_bytes()));
+    let (from, to) = (from?, to?);
+    // SAFETY: Both are strings that outlive the call.
+    match unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 /// Whether to look for duplicates after each scan.
 pub fn auto_check() -> bool {
     !NSUserDefaults::standardUserDefaults().boolForKey(ns_string!("DisableAutoCheck"))

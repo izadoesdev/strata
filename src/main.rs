@@ -10,7 +10,9 @@ mod engine;
 mod field;
 mod git;
 mod hashes;
+mod history;
 mod index;
+mod journal;
 mod kind;
 mod known;
 #[cfg(target_os = "macos")]

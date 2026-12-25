@@ -2,6 +2,7 @@
 use crate::{
     duplicates::Search,
     hashes::Hashes,
+    history,
     index::{GONE, Index, Node},
     mac::{self, watch::Watcher},
     saved,
@@ -142,6 +143,7 @@ pub fn save(paths: &[PathBuf], index: &Index) {
         && let Some(folder) = saved::folder()
     {
         saved::save(&folder, paths, index).ok();
+        history::remember(index);
     }
 }
 

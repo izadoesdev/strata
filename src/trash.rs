@@ -3,24 +3,17 @@ use crate::{
     duplicates,
     engine::Matches,
     index::{DATA, Listing},
+    journal::{Journal, Outcome, Trashed},
     kind::Kind,
     mac,
     scan::Change,
+    text::unix_now,
 };
 use std::{
     collections::HashSet,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
-
-/// What happened to a selection.
-#[derive(Default)]
-pub struct Moved {
-    pub count: usize,
-    /// The folders that are different now.
-    pub changes: Vec<Change>,
-    pub failed: Vec<(PathBuf, String)>,
-}
 
 /// Which of `ids` something is, or is inside.
 fn within(listing: &Listing, ids: &[u32]) -> impl Fn(u32) -> Option<u32> {
@@ -69,7 +62,7 @@ pub fn plan(listing: &Listing, matches: &Matches, ids: &[u32]) -> Result<Vec<u32
 
 /// Moves what was planned, except for the last copy of anything. The one to keep may have changed
 /// or gone since the files were compared.
-pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Moved {
+pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Outcome {
     let item = within(listing, plan);
     let groups = matches.groups.values();
     let groups: Vec<_> = groups
@@ -94,7 +87,8 @@ pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Moved {
             }
         }
     }
-    let mut moved = Moved::default();
+    let mut moved = Outcome::default();
+    let time = unix_now();
     for &id in plan {
         let path = listing.path(id);
         let result = if last.contains(&id) {
@@ -103,16 +97,25 @@ pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Moved {
             move_item(&path, listing.device(id), listing[id].inode)
         };
         match result {
-            Ok(now) => {
-                moved.count += 1;
-                let both = [path.parent(), now.parent()].into_iter().flatten();
+            Ok(to) => {
+                let both = [path.parent(), to.parent()].into_iter().flatten();
                 folders.extend(both.map(Path::to_owned));
+                moved.done.push(Trashed {
+                    time,
+                    from: path,
+                    to,
+                    inode: listing[id].inode,
+                    bytes: listing[id].bytes,
+                });
             }
             Err(reason) => moved.failed.push((path, reason)),
         }
     }
     let changes = folders.into_iter().map(|path| Change { path, deep: false });
     moved.changes = changes.collect();
+    if let Some(journal) = Journal::open() {
+        journal.add(&moved.done).ok();
+    }
     moved
 }
 
@@ -227,7 +230,7 @@ mod tests {
         fs::write(root.join("dir/source"), b"diff").unwrap();
         for item in [copy, dir] {
             let moved = move_all(&listing, &matches, &[item]);
-            assert_eq!((moved.count, moved.failed.len()), (0, 1));
+            assert_eq!((moved.done.len(), moved.failed.len()), (0, 1));
             let folders: HashSet<_> = moved.changes.into_iter().map(|c| c.path).collect();
             assert_eq!(folders, [root.clone(), root.join("dir")].into());
         }

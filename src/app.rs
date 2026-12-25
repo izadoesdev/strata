@@ -4,10 +4,10 @@ use crate::{
     engine::{Engine, Event, Matches, Order, Status},
     field::TextField,
     index::{Listing, Type},
+    journal::Outcome,
     kind::Kind,
     mac, scan,
     text::{days_ago, place},
-    trash,
 };
 use gpui::{prelude::*, *};
 use std::{cmp::Reverse, collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
@@ -219,7 +219,7 @@ pub enum Panel {
     Confirm(Vec<u32>, u64),
     Moving,
     Error(String),
-    Failed(trash::Moved),
+    Failed(Outcome),
 }
 
 #[derive(Default)]

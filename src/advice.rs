@@ -161,6 +161,31 @@ impl<'index> Judge<'index> {
         memory.ask(question, || weigh(&paths, seen, until))
     }
 
+    /// Why some of these aren't safe any more, looking at everything again. A program may have
+    /// started, or someone may have changed something.
+    pub fn doubts(&self, advice: &[&Advice]) -> HashMap<u32, String> {
+        let now = Judge {
+            index: self.index,
+            busy: Busy::now(),
+            memory: Memory::default(),
+            before: self.before,
+        };
+        let doubt = |advice: &&&Advice| {
+            let again = now.one(advice.id);
+            let safe = again
+                .as_ref()
+                .is_some_and(|again| again.verdict == Verdict::Safe);
+            let why =
+                again.map_or_else(|| "It is part of a project now.".into(), |again| again.why);
+            (!safe).then_some((advice.id, why))
+        };
+        let safe = advice
+            .iter()
+            .filter(|advice| advice.verdict == Verdict::Safe);
+        let safe: Vec<_> = safe.collect();
+        POOL.install(|| safe.par_iter().filter_map(doubt).collect())
+    }
+
     /// Everything there is to say about one thing. `None` when it is someone's own.
     pub fn one(&self, id: u32) -> Option<Advice> {
         if self.index[id].what.checkout() {

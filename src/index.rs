@@ -342,6 +342,61 @@ impl Index {
         (only, again)
     }
 
+    /// Only folders and files from this size, and in every folder one group of everything smaller.
+    /// That is enough to compare a later scan with.
+    pub fn outline(&self, least: u64) -> Self {
+        let mut outline = Self {
+            roots: (0..self.roots.len() as u32).collect(),
+            devices: self.devices.clone(),
+            keep: least,
+            scanned: self.scanned,
+            ..Default::default()
+        };
+        let roots = self.roots.iter().zip(0..);
+        let root = |(&id, parent): (&u32, u32)| (Some(id), Node { parent, ..self[id] });
+        let mut order: Vec<(Option<u32>, Node)> = roots.map(root).collect();
+        let mut i = 0;
+        while let Some(&(id, node)) = order.get(i) {
+            let first = order.len() as u32;
+            if let Some(id) = id.filter(|_| node.dir()) {
+                let mut rest = Node {
+                    parent: i as u32,
+                    kind: Kind::Other,
+                    ty: Type::Small,
+                    inode: 0,
+                    bytes: 0,
+                    amount: 0,
+                    copied: 0,
+                    ..node
+                };
+                for child in self[id].children() {
+                    let mut node = self[child];
+                    if node.bytes < least || node.ty == Type::Small {
+                        rest.add(&node);
+                    } else {
+                        node.parent = i as u32;
+                        order.push((Some(child), node));
+                    }
+                }
+                if rest.bytes > 0 {
+                    order.push((None, rest));
+                }
+            }
+            outline.nodes.push(Node {
+                name: outline.names.len() as u32,
+                children: (first, order.len() as u32),
+                // The numbers for these can change with every version.
+                what: What::NOTHING,
+                unread: 0,
+                ..node
+            });
+            let name = id.map_or(OsStr::new(""), |id| self.name(id));
+            outline.names.extend_from_slice(name.as_bytes());
+            i += 1;
+        }
+        outline.finish()
+    }
+
     /// Tells something apart from the rest of its folder, and from anything that takes its name
     /// later.
     fn key(&self, id: u32) -> (u64, Option<Kind>, &OsStr) {

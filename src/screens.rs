@@ -195,9 +195,16 @@ fn every_page() {
         s.command(Usage);
         s.save("usage");
         s.page(Large);
+        let moved = crate::journal::Trashed {
+            time: 0,
+            from: "/Users/sam/Downloads/old.dmg".into(),
+            to: "/Users/sam/.Trash/old.dmg".into(),
+            inode: 1,
+            bytes: 1,
+        };
         s.update(|s, _| {
-            s.panel = Some(Panel::Failed(crate::trash::Moved {
-                count: 2,
+            s.panel = Some(Panel::Failed(crate::journal::Outcome {
+                done: vec![moved.clone(), moved],
                 failed: vec![
                     (
                         "/Users/sam/Movies/Screen recordings/Product tour 2026-09-14.mov".into(),
@@ -430,7 +437,7 @@ fn trash_from_window() {
     fs::write(&paths[0], b"replacement").unwrap();
     s.keys("enter");
     s.until(|s| {
-        matches!(&s.panel,Some(Panel::Failed(m)) if m.count==2&&m.failed.len()==1)
+        matches!(&s.panel,Some(Panel::Failed(m)) if m.done.len()==2&&m.failed.len()==1)
             && s.rows.len() == 2
             && s.work.is_none()
     });

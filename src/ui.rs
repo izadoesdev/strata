@@ -373,7 +373,7 @@ impl Strata {
                 ids.len(),
             ),
             Panel::Failed(m) => (
-                format!("{} moved · {} failed", m.count, m.failed.len()),
+                format!("{} moved · {} failed", m.done.len(), m.failed.len()),
                 "These items couldn’t be moved.".into(),
                 m.failed.len(),
             ),

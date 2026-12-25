@@ -2,6 +2,7 @@
 use crate::{index::short, mac::running};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     path::{Path, PathBuf},
 };
 
@@ -68,11 +69,14 @@ fn named(id: i32, path: &Path) -> Program {
     let app = path
         .iter()
         .find_map(|part| part.to_str()?.strip_suffix(".app"));
-    let file = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = app.map_or_else(|| file.into_owned(), str::to_owned);
+    // Some tools are in a folder with all of their versions, and only called 2.1.3 there.
+    let number = |part: &&str| part.starts_with(|c: char| c.is_ascii_digit());
+    let mut parts = path.iter().rev().filter_map(OsStr::to_str);
+    let tool = parts.find(|part| !number(part) && !matches!(*part, "versions" | "bin"));
+    let name = app.or(tool).unwrap_or_default().to_owned();
     let shell = matches!(
         name.as_str(),
-        "zsh" | "bash" | "fish" | "sh" | "nu" | "tmux" | "login" | "screen" | "zellij"
+        "zsh" | "bash" | "fish" | "sh" | "nu" | "tmux" | "login" | "screen" | "zellij" | "sleep"
     );
     Program { name, id, shell }
 }
@@ -89,32 +93,29 @@ mod tests {
         let (work, idle) = (root.join("work/inner"), root.join("idle"));
         fs::create_dir_all(&work).unwrap();
         fs::create_dir(&idle).unwrap();
-        let sleep = Command::new("/bin/sleep")
-            .arg("20")
+        let tail = Command::new("/usr/bin/tail")
+            .args(["-f", "/dev/null"])
             .current_dir(&work)
             .spawn();
-        let mut sleep = sleep.unwrap();
+        let mut tail = tail.unwrap();
         // It takes a moment until it is the program it was started as.
         let mut found = None;
         for _ in 0..100 {
             found = Busy::now().who(&root.join("work")).cloned();
-            if found
-                .as_ref()
-                .is_some_and(|program| program.name == "sleep")
-            {
+            if found.as_ref().is_some_and(|program| program.name == "tail") {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         let expected = Program {
-            name: "sleep".into(),
-            id: sleep.id() as i32,
+            name: "tail".into(),
+            id: tail.id() as i32,
             shell: false,
         };
         assert_eq!(found, Some(expected));
         assert_eq!(Busy::now().who(&idle), None);
-        sleep.kill().unwrap();
-        sleep.wait().unwrap();
+        tail.kill().unwrap();
+        tail.wait().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -123,6 +124,8 @@ mod tests {
         let app = "/Applications/Code.app/Contents/Frameworks/Code Helper.app/Contents/Code Helper";
         let (shell, editor) = (named(1, Path::new("/bin/zsh")), named(2, Path::new(app)));
         assert_eq!((shell.shell, editor.name.as_str()), (true, "Code"));
+        let version = named(1, Path::new("/home/.local/share/claude/versions/2.1.3"));
+        assert_eq!(version.name, "claude");
         for order in [[&shell, &editor], [&editor, &shell]] {
             let mut busy = Busy::default();
             for program in order {

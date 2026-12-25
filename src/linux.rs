@@ -81,6 +81,13 @@ pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     Ok(to)
 }
 
+pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    if to.symlink_metadata().is_ok() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    fs::rename(from, to)
+}
+
 static AUTO_CHECK: AtomicBool = AtomicBool::new(true);
 
 pub fn auto_check() -> bool {

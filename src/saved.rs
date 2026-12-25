@@ -5,6 +5,7 @@ use crate::{
     known::What,
     mac::watch::log_id,
     scan::{Change, Root, roots},
+    text::unix_now,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,14 +23,28 @@ use std::{
 const FORMAT: &[u8] = concat!("strata scan ", env!("CARGO_PKG_VERSION"), "\n").as_bytes();
 /// How many places to remember.
 const PLACES: usize = 8;
+/// What was remembered about earlier days is worth something to later versions too.
+const DAY_FORMAT: &[u8] = b"strata day 1\n";
+/// How many days to remember.
+const DAYS: usize = 60;
 
-/// The folder for what Strata keeps, if nobody else can read or change it.
+/// The folder for what Strata can find out again, if nobody else can read or change it.
 pub fn folder() -> Option<PathBuf> {
-    let folder = if cfg!(test) {
-        std::env::temp_dir().join(format!("strata-caches-{}", std::process::id()))
+    own("Caches")
+}
+
+/// The folder for what it can't.
+pub fn support() -> Option<PathBuf> {
+    own("Application Support")
+}
+
+fn own(place: &str) -> Option<PathBuf> {
+    let library = if cfg!(test) {
+        std::env::temp_dir().join(format!("strata-library-{}", std::process::id()))
     } else {
-        std::env::home_dir()?.join("Library/Caches/dev.izadoes.strata")
+        std::env::home_dir()?.join("Library")
     };
+    let folder = library.join(place).join("dev.izadoes.strata");
     private(&folder).then_some(folder)
 }
 
@@ -73,9 +88,50 @@ fn read(folder: &Path, paths: &[PathBuf]) -> Option<Index> {
 }
 
 pub fn save(folder: &Path, paths: &[PathBuf], index: &Index) -> io::Result<()> {
-    let written = replace(&folder.join(file_name(paths)), &encode(index));
+    let written = replace(&folder.join(file_name(paths)), &encode(FORMAT, index));
     tidy(folder);
     written
+}
+
+/// Keeps what is known about the whole disk, if that hasn't been done today.
+pub fn remember(outline: impl FnOnce() -> Index) {
+    let Some(folder) = support() else {
+        return;
+    };
+    let mut days = days(&folder);
+    let today = unix_now() / 86_400;
+    if days.last().is_some_and(|&(time, _)| time / 86_400 == today) {
+        return;
+    }
+    let name = format!("{}.day", unix_now());
+    replace(&folder.join(name), &encode(DAY_FORMAT, &outline())).ok();
+    days.truncate((days.len() + 1).saturating_sub(DAYS));
+    for (_, old) in days {
+        fs::remove_file(old).ok();
+    }
+}
+
+/// What was known about the whole disk by then, or as soon after as possible.
+pub fn remembered(time: u32) -> Option<Index> {
+    let days = days(&support()?);
+    let time = u64::from(time) + 43_200;
+    let day = days.iter().rfind(|&&(day, _)| day <= time);
+    let (_, path) = day.or(days.first())?;
+    let data = fs::read(path).ok()?;
+    let roots = roots(&["/".into()], &mut vec![]);
+    decode(Bytes(data.strip_prefix(DAY_FORMAT)?), &roots).map(Index::finish)
+}
+
+/// Every day that was remembered, by its time.
+fn days(folder: &Path) -> Vec<(u64, PathBuf)> {
+    let items = fs::read_dir(folder).into_iter().flatten().flatten();
+    let day = |path: PathBuf| {
+        let name = path.file_name()?.to_str()?.strip_suffix(".day")?;
+        Some((name.parse().ok()?, path))
+    };
+    let mut days: Vec<_> = items.filter_map(|item| day(item.path())).collect();
+    days.sort_unstable();
+    days
 }
 
 /// Writes a new file next to this one and then puts it in its place, so that nobody ever reads
@@ -141,7 +197,7 @@ fn file_name(paths: &[PathBuf]) -> String {
 }
 
 /// Writes folders before what's in them, level by level, so that nothing needs an id.
-fn encode(index: &Index) -> Vec<u8> {
+fn encode(format: &[u8], index: &Index) -> Vec<u8> {
     let mut order = index.roots.clone();
     let mut i = 0;
     while let Some(&id) = order.get(i) {
@@ -149,7 +205,7 @@ fn encode(index: &Index) -> Vec<u8> {
         i += 1;
     }
     let mut out = Vec::with_capacity(order.len() * 16);
-    out.extend_from_slice(FORMAT);
+    out.extend_from_slice(format);
     for n in [
         index.event,
         index.scanned,
