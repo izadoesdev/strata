@@ -714,7 +714,14 @@ impl Strata {
                 )
             });
         } else {
-            entry = entry.child(icon(glyph, 16., SUB));
+            // As wide as the box that others have to select them.
+            entry = entry.child(
+                row()
+                    .size(px(20.))
+                    .flex_none()
+                    .justify_center()
+                    .child(icon(glyph, 17., SUB)),
+            );
         }
         if cleanup {
             let Some(advice) = self.advice(id) else {
