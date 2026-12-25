@@ -149,7 +149,7 @@ impl Plan {
     pub fn new(index: &Arc<Index>, marks: Marks, cancel: &AtomicBool) -> io::Result<Self> {
         let stopped = || cancel.load(Relaxed);
         let listing = Listing::new(index.clone());
-        let judge = Judge::new(index, None);
+        let judge = Judge::new(&listing, None);
         let entry = |(path, mark): (PathBuf, Mark)| -> io::Result<_> {
             if stopped() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -207,11 +207,12 @@ impl Plan {
     }
 
     /// Moves everything but what has more against it than when someone agreed.
-    pub fn send(self, index: &Index) -> Outcome {
+    pub fn send(self, index: &Arc<Index>) -> Outcome {
+        let listing = Listing::new(index.clone());
         let all = self.choice.advice.iter().zip(&self.choice.items);
         let folders = all.filter(|(_, item)| item.folder);
         let folders: Vec<_> = folders.map(|(advice, _)| advice).collect();
-        let doubts = Judge::new(index, None).doubts(&folders).into_iter();
+        let doubts = Judge::new(&listing, None).doubts(&folders).into_iter();
         let doubts: Vec<_> = doubts.map(|(id, why)| (index.path(id), why)).collect();
         let mut stays = vec![];
         let mut goes = self.chosen;

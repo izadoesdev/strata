@@ -4,7 +4,7 @@ use crate::{
     duplicates::Search,
     hashes::Hashes,
     history,
-    index::{GONE, Index, Node},
+    index::{GONE, Index, Listing, Node},
     mac::{self, watch::Watcher},
     saved,
     scan::{self, Change, Progress},
@@ -667,9 +667,9 @@ impl Worker {
         let run = Arc::<AtomicBool>::default();
         self.judging = Some((run.clone(), vec![]));
         self.status.judging = true;
-        let (index, sender) = (self.index.clone(), self.sender.clone());
+        let (listing, sender) = (Listing::new(self.index.clone()), self.sender.clone());
         thread::spawn(move || {
-            let judge = Judge::new(&index, None);
+            let judge = Judge::new(&listing, None);
             let mut judged = Judged {
                 advice: judge.all(),
                 weights: None,

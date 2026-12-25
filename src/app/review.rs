@@ -22,7 +22,7 @@ use std::{
 /// Everything about one thing, with what comes back.
 fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result<Why, String> {
     let mut found = if disk[id].dir() {
-        report::why(disk, id)
+        report::why(&Judge::new(disk, None), id)
     } else {
         let info = path.symlink_metadata();
         let info = info.map_err(|e| format!("{} · {e}", place(&path)))?;

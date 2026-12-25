@@ -38,6 +38,15 @@ pub struct Weights {
 }
 
 impl Weights {
+    /// Whether these can be about this many things.
+    pub fn fit(&self, items: usize) -> bool {
+        let known = |item: &u32| (*item as usize) < items;
+        self.own.len() == items
+            && self.around.len() == items
+            && self.around.iter().flatten().all(known)
+            && self.together.iter().flat_map(|(items, _)| items).all(known)
+    }
+
     /// What this one gives back by itself, if it was weighed.
     pub fn alone(&self, item: usize) -> Option<u64> {
         (item < self.own.len()).then(|| self.back(|chosen| chosen == item))

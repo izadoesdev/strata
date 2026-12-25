@@ -68,8 +68,8 @@ fn finished<T>(job: &mut Option<JoinHandle<T>>) -> Option<T> {
 
 /// Weigh the safe items together. Two folders may share files that only
 /// come back when both go, so adding their individual totals would be wrong.
-fn savings(index: &Index) -> HashMap<u32, u64> {
-    let judge = Judge::new(index, None);
+fn savings(listing: &Listing) -> HashMap<u32, u64> {
+    let judge = Judge::new(listing, None);
     let all = judge.all();
     let safe = safe(&all);
     let weights = judge.weigh(safe, &AtomicU64::default(), &|| false).unwrap();
@@ -78,15 +78,15 @@ fn savings(index: &Index) -> HashMap<u32, u64> {
         let mut id = item.id;
         loop {
             inside.entry(id).or_default().push(i);
-            let parent = index[id].parent;
+            let parent = listing[id].parent;
             if parent == id {
                 break;
             }
             id = parent;
         }
     }
-    if index.roots.len() > 1 {
-        inside.insert(index.roots[0], (0..safe.len()).collect());
+    if listing.roots.len() > 1 {
+        inside.insert(listing.roots[0], (0..safe.len()).collect());
     }
     inside
         .into_iter()
@@ -280,8 +280,8 @@ impl Browser {
 
     fn judge(&mut self) {
         self.safe.clear();
-        let index = self.index.clone();
-        self.judging = Some(thread::spawn(move || savings(&index)));
+        let listing = Listing::new(self.index.clone());
+        self.judging = Some(thread::spawn(move || savings(&listing)));
     }
 
     fn open(&mut self, focus: Option<PathBuf>) {
@@ -397,7 +397,7 @@ impl Browser {
             let listing = self.rows.listing.clone();
             self.explaining = Some(thread::spawn(move || {
                 if listing[id].dir() {
-                    Ok(report::why(&listing, id))
+                    Ok(report::why(&Judge::new(&listing, None), id))
                 } else {
                     let path = listing.path(id);
                     let info = path.symlink_metadata()?;

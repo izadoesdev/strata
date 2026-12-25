@@ -17,6 +17,8 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const NO_ATTRIBUTES: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 /// The first version that can, and that never downloads what a partial clone left out.
 const CAREFUL: Version = (2, 45);
+/// Git makes this for a worktree that should stay.
+const LOCKED: &str = "locked";
 
 type Version = (u32, u32);
 
@@ -24,6 +26,8 @@ type Version = (u32, u32);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State {
     pub branch: Option<String>,
+    /// The last commit.
+    pub commit: String,
     /// Files that were changed, added or deleted since the last commit.
     pub changed: u64,
     /// Files that Git was never told about.
@@ -43,11 +47,8 @@ pub fn state(folder: &Path) -> Result<State, &'static str> {
     if GIT.as_ref().is_none_or(|&(_, version)| version < CAREFUL) {
         return Err("Strata needs Git 2.45 or later to check it for unsaved work");
     }
-    if folder.join(".gitmodules").exists() {
-        return Err("It has submodules, which Strata doesn’t check");
-    }
     let admin = admin(folder).ok_or("Its repository is gone, so this is the only copy")?;
-    if admin.join("locked").exists() {
+    if admin.join(LOCKED).exists() {
         return Err("Someone locked it in Git");
     }
     let half_done = [
@@ -80,11 +81,29 @@ pub fn state(folder: &Path) -> Result<State, &'static str> {
         ],
     );
     let mut state = parse(&status.ok_or(unclear)?);
+    let files = run(folder, &["ls-files", "-v", "--stage", "-z"]);
+    if let Some(reason) = overlooked(folder, &files.ok_or(unclear)?) {
+        return Err(reason);
+    }
     if !state.empty {
         let elsewhere = ["HEAD", "--not", "--branches", "--tags", "--remotes"];
         state.kept = state.branch.is_some() || count(folder, &elsewhere) == Some(0);
     }
     Ok(state)
+}
+
+/// Why the status of these files leaves something out, if it does.
+fn overlooked(folder: &Path, files: &[u8]) -> Option<&'static str> {
+    files.split(|&byte| byte == 0).find_map(|file| {
+        let tab = file.iter().position(|&byte| byte == b'\t')?;
+        let (about, name) = (&file[..tab], &file[tab + 1..]);
+        if about.get(2..)?.starts_with(b"160000") {
+            return Some("It has submodules, which Strata doesn’t check");
+        }
+        let told = about[0] == b'S' || about[0].is_ascii_lowercase();
+        let here = || folder.join(OsStr::from_bytes(name)).symlink_metadata();
+        (told && here().is_ok()).then_some("Git was told to overlook changes in some of its files")
+    })
 }
 
 /// Commits on any branch or tag that no server has.
@@ -104,13 +123,20 @@ fn count(folder: &Path, commits: &[&str]) -> Option<u64> {
 }
 
 /// Different after anything that Git does to a checkout, even when no file changes.
-pub fn stamp(folder: &Path) -> Option<[(i64, i64); 2]> {
+pub fn stamp(folder: &Path) -> Option<[(i64, i64); 3]> {
     let admin = admin(folder)?;
     let time = |name: &str| {
         let info = admin.join(name).metadata();
         info.map_or((0, 0), |info| (info.mtime(), info.mtime_nsec()))
     };
-    Some(["index", "logs/HEAD"].map(time))
+    Some(["index", "logs/HEAD", LOCKED].map(time))
+}
+
+/// When Git last did something to a checkout, in Unix seconds. Zero for any other folder.
+pub fn touched(folder: &Path) -> u32 {
+    let times = stamp(folder).into_iter().flatten().map(|(time, _)| time);
+    let last = times.max().and_then(|time| time.try_into().ok());
+    last.unwrap_or(0)
 }
 
 /// The branch that a checkout is on, without asking Git.
@@ -143,11 +169,13 @@ pub fn checkout(path: &Path) -> Option<&Path> {
     })
 }
 
-/// The checkout that a worktree belongs to.
+/// The checkout that a worktree belongs to, or the repository itself if that has none.
 pub fn main_checkout(folder: &Path) -> Option<PathBuf> {
     let git = shared(&admin(folder)?).canonicalize().ok()?;
-    git.ends_with(".git")
-        .then(|| git.parent().map(Path::to_owned))?
+    match git.parent() {
+        Some(main) if git.ends_with(".git") => Some(main.to_owned()),
+        _ => Some(git),
+    }
 }
 
 /// Which of these folders have files that Git keeps. Someone decided to, so they weren't only made
@@ -204,7 +232,10 @@ fn parse(status: &[u8]) -> State {
                     Some(("branch.head", name)) if name != "(detached)" => {
                         state.branch = Some(name.to_owned());
                     }
-                    Some(("branch.oid", id)) => state.empty = id == "(initial)",
+                    Some(("branch.oid", id)) => {
+                        state.empty = id == "(initial)";
+                        state.commit = id.to_owned();
+                    }
                     Some(("stash", count)) => state.stashed = count.parse().unwrap_or(1),
                     _ => {}
                 }
@@ -366,10 +397,36 @@ pub(crate) mod tests {
         assert_eq!(state(&main).unwrap().stashed, 1);
         assert!(has_worktrees(&main) && !has_worktrees(&tree));
 
+        let before = stamp(&tree);
         git(&main, &["worktree", "lock", tree.to_str().unwrap()]);
         assert!(state(&tree).unwrap_err().contains("locked"));
+        assert!(stamp(&tree) != before);
         fs::rename(&main, root.join("moved")).unwrap();
         assert!(state(&tree).unwrap_err().contains("only copy"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sees_what_git_was_told_to_overlook() {
+        let root = testing::folder("git-overlooked");
+        let (repo, inner) = (root.join("repo"), root.join("repo/inner"));
+        repository(&repo);
+        for bit in ["assume-unchanged", "skip-worktree"] {
+            git(&repo, &["update-index", &format!("--{bit}"), "main.js"]);
+            assert!(state(&repo).unwrap_err().contains("overlook"), "{bit}");
+            git(&repo, &["update-index", &format!("--no-{bit}"), "main.js"]);
+            assert!(state(&repo).is_ok(), "{bit}");
+        }
+        // Without a file, there is nothing to overlook.
+        git(&repo, &["update-index", "--skip-worktree", "main.js"]);
+        fs::remove_file(repo.join("main.js")).unwrap();
+        assert!(state(&repo).is_ok());
+
+        // One repository in another, without the file that says where it is from.
+        repository(&inner);
+        git(&repo, &["add", "inner"]);
+        git(&repo, &["commit", "-m", "Inner"]);
+        assert!(state(&repo).unwrap_err().contains("submodules"));
         fs::remove_dir_all(root).unwrap();
     }
 

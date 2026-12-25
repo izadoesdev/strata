@@ -1,6 +1,7 @@
 //! Looks closely at one thing: what it is, what needs it, and what would happen without it.
 use super::{How, look, print};
 use crate::{
+    advice::Judge,
     busy::Busy,
     git,
     index::Listing,
@@ -17,7 +18,7 @@ use std::{
 };
 
 pub fn why(path: &Path, how: &How) -> io::Result<()> {
-    let (mut found, chosen) = examine(path, how)?;
+    let (mut found, chosen) = examine(path, how, |listing| Judge::new(listing, None))?;
     let seen = AtomicU64::default();
     let paths = [chosen.path];
     let weights = print::waiting("Weighing", &seen, || weigh(&paths, &seen, &|| false));
@@ -25,12 +26,14 @@ pub fn why(path: &Path, how: &How) -> io::Result<()> {
     super::show(how, &found, print::why)
 }
 
+type Judging = fn(&Listing) -> Judge<'_>;
+
 /// Finds out everything about something but what comes back.
-pub fn examine(path: &Path, how: &How) -> io::Result<(Why, Chosen)> {
+pub fn examine(path: &Path, how: &How, judge: Judging) -> io::Result<(Why, Chosen)> {
     let path = own(path)?;
     let info = path.symlink_metadata()?;
     let why = if info.is_dir() {
-        folder(&path, how)?
+        folder(&path, how, judge)?
     } else {
         report::why_file(&path, &info, &Busy::now())
     };
@@ -45,6 +48,8 @@ pub fn examine(path: &Path, how: &How) -> io::Result<(Why, Chosen)> {
 
 /// The path without links to other folders. If it is a link itself, that is what it is about.
 fn own(path: &Path) -> io::Result<PathBuf> {
+    // With a slash after it, which shells add, the system would follow the link.
+    let path = &path.components().collect::<PathBuf>();
     let named =
         |error: io::Error| io::Error::new(error.kind(), format!("{}: {error}", path.display()));
     match (path.parent(), path.file_name()) {
@@ -60,7 +65,7 @@ fn own(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-fn folder(path: &Path, how: &How) -> io::Result<Why> {
+fn folder(path: &Path, how: &How, judge: Judging) -> io::Result<Why> {
     // What is around it can say what it is, and who needs it.
     let around = match (git::checkout(path), What::around(path)) {
         (Some(checkout), _) => checkout,
@@ -76,8 +81,8 @@ fn folder(path: &Path, how: &How) -> io::Result<Why> {
         found.map(|(id, _)| id)
     };
     if let Some(id) = find(&listing) {
-        return Ok(report::why(&listing, id));
+        return Ok(report::why(&judge(&listing), id));
     }
     let listing = look(&[path.to_owned()], how, None)?;
-    Ok(report::why(&listing, listing.roots[0]))
+    Ok(report::why(&judge(&listing), listing.roots[0]))
 }

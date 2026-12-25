@@ -371,6 +371,9 @@ fn answer(command: Command, how: &How) -> io::Result<bool> {
 fn look(paths: &[PathBuf], how: &How, shortest: Option<u64>) -> io::Result<Listing> {
     let whole = [PathBuf::from("/")];
     let paths = if paths.is_empty() { &whole } else { paths };
+    if how.fresh {
+        Judge::forget();
+    }
     let progress = Arc::<Progress>::default();
     let index = print::waiting("Reading", &progress.items, || {
         engine::look(paths, how.fresh, shortest, &progress)
@@ -440,10 +443,13 @@ fn duplicates(paths: &[PathBuf], filter: &Filter, how: &How) -> io::Result<()> {
         hashes: Hashes::open(),
         ..Default::default()
     };
+    let mut files = listing.candidates(min..u64::MAX);
+    let fits = filter.fits(&listing);
+    files.retain(|&(_, id)| fits(id));
     let groups = Mutex::new(vec![]);
     print::waiting("Comparing", &search.checked, || {
         search.run(
-            listing.candidates(min..u64::MAX),
+            files,
             |id| listing.path(id),
             |group| groups.lock().unwrap().push(group),
         )

@@ -150,6 +150,21 @@ pub fn place(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// A path or a name for a command that someone pastes into a shell.
+pub fn argument(text: &str) -> String {
+    let (home, rest) = match text.strip_prefix("~/") {
+        Some(rest) => ("~/", rest),
+        None => ("", text),
+    };
+    if rest
+        .chars()
+        .all(|c| c.is_alphanumeric() || "/._-+:@,".contains(c))
+    {
+        return text.to_owned();
+    }
+    format!("{home}'{}'", rest.replace('\'', r"'\''"))
+}
+
 /// Why the files found don't add up to the space macOS says is used.
 pub fn usage_note(index: &Index, used: u64) -> String {
     let mut note = format!("macOS reports {} used. ", bytes(used));
@@ -198,5 +213,22 @@ mod tests {
         assert!((82_800..=90_000).contains(&(next - day)));
         assert!(parse_since("Yesterday") < parse_since("today"));
         assert_eq!([parse_since("Downloads"), parse_since("2026")], [None; 2]);
+    }
+
+    #[test]
+    fn a_shell_reads_arguments_as_they_are() {
+        for text in [
+            "/a/b-c",
+            "~/it's $(here); & \"there\"",
+            "git@example.com:a/b.git",
+        ] {
+            let print = format!("printf %s {}", argument(text));
+            let shell = std::process::Command::new("sh")
+                .args(["-c", &print])
+                .env("HOME", "/home/sam")
+                .output();
+            let heard = String::from_utf8(shell.unwrap().stdout).unwrap();
+            assert_eq!(heard, text.replace('~', "/home/sam"));
+        }
     }
 }

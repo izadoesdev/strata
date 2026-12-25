@@ -23,9 +23,14 @@ struct Answer {
     new: bool,
 }
 
+fn file(name: &str) -> Option<PathBuf> {
+    let folder = saved::folder()?;
+    Some(folder.join(name).with_extension("json"))
+}
+
 impl Memory {
     pub fn open(name: &str) -> Self {
-        let file = saved::folder().map(|folder| folder.join(name).with_extension("json"));
+        let file = file(name);
         let data = file.as_ref().and_then(|file| fs::read(file).ok());
         let answers = data.and_then(|data| serde_json::from_slice(&data).ok());
         let mut answers: HashMap<String, Answer> = answers.unwrap_or_default();
@@ -34,6 +39,13 @@ impl Memory {
         Self {
             file,
             answers: Mutex::new(answers),
+        }
+    }
+
+    /// As if nothing was ever asked under this name.
+    pub fn forget(name: &str) {
+        if let Some(file) = file(name) {
+            fs::remove_file(file).ok();
         }
     }
 
@@ -107,5 +119,8 @@ mod tests {
         // Not knowing isn't an answer.
         assert_eq!(memory.ask::<u32>("new".into(), || None), None);
         assert_eq!(memory.ask("new".into(), || Some(3)), Some(3));
+        drop(memory);
+        Memory::forget("test-memory");
+        assert_eq!(ask("changed again", 4), 4);
     }
 }

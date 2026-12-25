@@ -438,9 +438,9 @@ pub struct Part {
 }
 
 /// Everything about a folder but what comes back.
-pub fn why(listing: &Listing, id: u32) -> Why {
+pub fn why(judge: &Judge, id: u32) -> Why {
+    let listing = judge.index;
     let path = listing.path(id);
-    let judge = Judge::new(listing, None);
     let whole = judge.whole(id);
     let inside = contents(listing, id, |id| listing[id].bytes > 0);
     Why {

@@ -754,6 +754,8 @@ fn small_files_in_an_open_folder() {
         assert_eq!(s.disk.path(s.current().unwrap()), root.join("letter"));
         assert!(s.picked.ids.contains(&s.current().unwrap()));
     });
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 1));
     fs::remove_dir_all(root).unwrap();
 }
 

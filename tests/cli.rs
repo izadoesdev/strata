@@ -42,6 +42,16 @@ impl Home {
         }
     }
 
+    fn git(&self, folder: &str, arguments: &[&str]) {
+        let done = Command::new("git")
+            .args(["-c", "user.name=Sam", "-c", "user.email=sam@example.com"])
+            .args(arguments)
+            .current_dir(self.0.join(folder))
+            .output();
+        let done = done.unwrap();
+        assert!(done.status.success(), "{done:?}");
+    }
+
     fn run(&self, arguments: &[&str]) -> Output {
         let mut strata = Command::new(env!("CARGO_BIN_EXE_strata"));
         let strata = strata
@@ -210,11 +220,7 @@ fn cleans_puts_back_and_empties() {
 fn keeps_unsaved_work_unless_told_otherwise() {
     let home = Home::new("unsaved");
     let main = home.write("work/main.js", SIZE);
-    let made = Command::new("git")
-        .args(["init", "work"])
-        .current_dir(&home.0)
-        .output();
-    assert!(made.unwrap().status.success());
+    home.git("work", &["init"]);
     let refused = home.run(&["trash", "work"]);
     let error = text(&refused.stderr);
     assert!(
@@ -227,6 +233,59 @@ fn keeps_unsaved_work_unless_told_otherwise() {
     assert!(!main.exists());
     home.json(&["undo"]);
     assert!(main.exists() && home.0.join("work/.git").exists());
+}
+
+#[test]
+fn asks_git_again_before_anything_goes() {
+    let home = Home::new("again");
+    home.write("work/main.js", SIZE);
+    home.git("work", &["init"]);
+    home.git("work", &["add", "."]);
+    home.git("work", &["commit", "-m", "First"]);
+    home.git("work", &["worktree", "add", "../tree"]);
+    home.rest("tree", 30);
+    let verdict = |arguments: &[&str]| home.json(arguments)["verdict"].clone();
+    assert_eq!(verdict(&["why", "tree"]), "safe");
+    // The size and the time still say that nothing changed.
+    fs::write(home.0.join("tree/main.js"), vec![2; SIZE]).unwrap();
+    home.rest("tree", 30);
+    assert_eq!(verdict(&["why", "tree"]), "safe");
+    let refused = home.run(&["trash", "tree"]);
+    assert!(refused.status.code() == Some(1) && home.0.join("tree").exists());
+    assert_eq!(verdict(&["why", "tree", "--fresh"]), "only_copy");
+    assert_eq!(verdict(&["why", "tree"]), "only_copy");
+}
+
+#[test]
+fn a_link_never_stands_for_what_it_leads_to() {
+    let home = Home::new("links");
+    let film = home.write("work/film.mov", SIZE);
+    std::os::unix::fs::symlink(home.0.join("work"), home.0.join("shortcut")).unwrap();
+    // Shells add the slash when they complete a name.
+    for name in ["shortcut", "shortcut/"] {
+        let refused = home.run(&["trash", name]);
+        assert_eq!(refused.status.code(), Some(1));
+        assert!(text(&refused.stdout).contains("a link"), "{refused:?}");
+        assert_eq!(home.json(&["why", name])["path"], home.path("shortcut"));
+    }
+    assert!(film.exists());
+}
+
+#[test]
+fn idle_leaves_out_everything_that_changed_since() {
+    let home = Home::new("idle");
+    for name in ["Library/Caches/one/data", "Library/Caches/two/data"] {
+        home.write(name, SIZE);
+    }
+    home.rest("Library", 60);
+    let caches = home.json(&["clean", "Library", "--idle", "30d"]);
+    assert_eq!(paths(&caches["safe"]["items"]).len(), 2);
+    let caches = home.json(&["clean", "Library", "--idle", "90d"]);
+    assert!(paths(&caches["safe"]["items"]).is_empty());
+    for (idle, groups) in [("30d", 1), ("90d", 0)] {
+        let found = home.json(&["duplicates", "Library", "--idle", idle]);
+        assert_eq!(found["groups"].as_array().unwrap().len(), groups, "{idle}");
+    }
 }
 
 #[test]

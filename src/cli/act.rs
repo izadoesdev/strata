@@ -33,7 +33,8 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
     let listing = look(&paths, how, None)?;
     let judge = Judge::new(&listing, filter.idle);
     let mut advice = judge.all();
-    advice.retain(|advice| listing[advice.id].bytes >= filter.min.unwrap_or(0));
+    let fits = filter.fits(&listing);
+    advice.retain(|advice| fits(advice.id));
     let seen = AtomicU64::default();
     let safe = safe(&advice);
     let weights = print::waiting("Weighing", &seen, || judge.weigh(safe, &seen, &|| false));
@@ -71,7 +72,9 @@ pub fn clean(mut paths: Vec<PathBuf>, yes: bool, filter: &Filter, how: &How) -> 
 }
 
 pub fn trash(paths: &[PathBuf], yes: bool, how: &How) -> io::Result<bool> {
-    let found = paths.iter().map(|path| examine(path, how));
+    let found = paths
+        .iter()
+        .map(|path| examine(path, how, |listing| Judge::again(listing, None)));
     let (found, mut chosen): (Vec<_>, Vec<_>) =
         found.collect::<io::Result<Vec<_>>>()?.into_iter().unzip();
     // Strata can't tell about someone's own things, but they can, and `undo` puts them back.

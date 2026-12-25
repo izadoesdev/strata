@@ -2,12 +2,15 @@
 //! still needs it, what would be lost with it, and how it comes back.
 use crate::{
     busy::Busy,
+    engine,
     git::{self, State},
-    index::{Index, LISTED},
+    index::{GONE, Index, LARGE, LISTED, Listing},
+    kind::Kind,
     known::{Back, Known, What},
     mac,
     memory::Memory,
-    text::{days_ago, place, span, unix_now, when},
+    scan::{self, Change},
+    text::{argument, days_ago, place, span, unix_now, when},
     weigh::{Weights, weigh},
 };
 use rayon::prelude::*;
@@ -17,8 +20,9 @@ use std::{
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
-    sync::{LazyLock, atomic::AtomicU64},
+    sync::{Arc, LazyLock, atomic::AtomicU64},
 };
 
 /// Days without a change before what a project's tools made counts as left behind.
@@ -27,6 +31,9 @@ const RESTING: u32 = 14;
 const TREE_RESTING: u32 = 7;
 /// The same for a repository that is on a server too.
 const FORGOTTEN: u32 = 180;
+
+/// Where answers that take a while are kept.
+const MEMORY: &str = "judged";
 
 /// How many checkouts to ask Git about at once. More of them only wait for each other.
 const GITS: usize = 6;
@@ -96,11 +103,13 @@ pub fn safe(advice: &[Advice]) -> &[Advice] {
 
 /// What a judgement goes by.
 pub struct Judge<'index> {
-    index: &'index Index,
+    pub index: &'index Listing,
     pub busy: Busy,
     /// What Git said about checkouts that haven't changed since, for example.
     memory: Memory,
     before: Option<u32>,
+    /// The checkout around a place that was scanned, by the id of that place.
+    outside: HashMap<u32, PathBuf>,
 }
 
 /// What Git says about a checkout.
@@ -109,19 +118,39 @@ struct Checked {
     /// Something that nothing else has.
     lost: Option<String>,
     branch: Option<String>,
-    /// Where a repository can be cloned from again.
-    remote: Option<String>,
+    /// The command that makes it again.
+    back: Option<String>,
 }
 
 impl<'index> Judge<'index> {
     /// Judges by what is running now. Things count as left behind when they haven't changed since
     /// `before`. Without a time, that depends on what they are.
-    pub fn new(index: &'index Index, before: Option<u32>) -> Self {
+    pub fn new(index: &'index Listing, before: Option<u32>) -> Self {
+        Self::by(index, before, Busy::now(), Memory::open(MEMORY))
+    }
+
+    /// The same, but asks everything again. Nothing should go because of what was true before.
+    pub fn again(index: &'index Listing, before: Option<u32>) -> Self {
+        Self::by(index, before, Busy::now(), Memory::default())
+    }
+
+    /// Forgets what every judgement so far found out.
+    pub fn forget() {
+        Memory::forget(MEMORY);
+    }
+
+    fn by(index: &'index Listing, before: Option<u32>, busy: Busy, memory: Memory) -> Self {
+        let outside = |&root: &u32| {
+            let checkout = git::checkout(index.path(root).parent()?)?.to_owned();
+            Some((root, checkout))
+        };
+        let outside = index.roots.iter().filter_map(outside).collect();
         Self {
             index,
-            busy: Busy::now(),
-            memory: Memory::open("judged"),
+            busy,
+            memory,
             before,
+            outside,
         }
     }
 
@@ -161,11 +190,12 @@ impl<'index> Judge<'index> {
         let ids: Vec<_> = ids
             .filter(|&id| worth(id) && tree(id) != Some(Verdict::Safe))
             .collect();
-        let known = ids.iter().copied().filter(|&id| {
-            let known = index[id].what.known();
-            known.is_some_and(|known| known.project)
-        });
-        let kept = self.kept(&known.collect::<Vec<_>>());
+        let comes_back = |id: &u32| {
+            let known = index[*id].what.known();
+            known.is_some_and(|known| known.back != Back::Never)
+        };
+        let made: Vec<_> = ids.iter().copied().filter(comes_back).collect();
+        let kept = self.kept(&made);
         let rest = ids.par_iter().filter(|id| !kept.contains(id));
         let rest: Vec<_> = rest
             .map(|&id| self.made(id))
@@ -195,24 +225,62 @@ impl<'index> Judge<'index> {
         let today = unix_now() / 86_400;
         let question = format!("weights {today} {about:?}");
         let paths: Vec<_> = ids.iter().map(|&id| self.index.path(id)).collect();
-        let memory = &self.memory;
-        memory.ask(question, || weigh(&paths, seen, stop))
+        let weigh = || weigh(&paths, seen, stop);
+        let known = self.memory.ask(question, weigh)?;
+        // Anyone can change the file that this may be from.
+        if known.fit(paths.len()) {
+            return Some(known);
+        }
+        weigh()
     }
 
     /// Why more speaks against some of these than before, looking at everything again. A program
     /// may have started, or someone may have changed something.
     pub fn doubts(&self, advice: &[&Advice]) -> HashMap<u32, String> {
-        let now = Judge {
-            index: self.index,
-            busy: Busy::now(),
-            memory: Memory::default(),
-            before: self.before,
-        };
+        let newer = self.newer(advice);
+        let moved = newer.as_ref().map(|newer| newer.follow(self.index));
+        let newer = newer.map(|newer| Listing::new(newer.into()));
+        let index = newer.as_ref().unwrap_or(self.index);
+        let now = Judge::again(index, self.before);
         let doubt = |advice: &&Advice| {
-            let again = now.one(advice.id);
-            (again.verdict > advice.verdict).then_some((again.id, again.why))
+            let id = advice.id;
+            let again = if self.index[id].dir() {
+                match moved.as_ref().map_or(id, |moved| moved[id as usize]) {
+                    GONE => return Some((id, "It isn’t there any more.".into())),
+                    id => now.one(id),
+                }
+            } else {
+                file(id, &self.index.path(id), &now.busy)?
+            };
+            (again.verdict > advice.verdict).then_some((id, again.why))
         };
         POOL.install(|| advice.par_iter().filter_map(doubt).collect())
+    }
+
+    /// The index with everything that changed since it was made, and that these depend on.
+    fn newer(&self, advice: &[&Advice]) -> Option<Index> {
+        let ids = advice.iter().map(|advice| advice.id);
+        let folders = ids.filter(|&id| self.index[id].dir());
+        let around = |id: u32| match self.index[id].what.known() {
+            Some(known) if known.project => self.project(id).1,
+            _ => id,
+        };
+        // The folder that something is in says whether it is still there.
+        let changes = folders
+            .map(around)
+            .flat_map(|id| [(id, true), (self.index[id].parent, false)]);
+        let changes: Vec<_> = changes
+            .map(|(id, deep)| Change {
+                path: self.index.path(id),
+                deep,
+            })
+            .collect();
+        if changes.is_empty() {
+            return None;
+        }
+        let progress = Arc::default();
+        engine::catch_up(self.index, vec![], &progress)
+            .or_else(|| scan::refresh(self.index, changes, &progress).ok()?)
     }
 
     /// What there is to say about each of these, or about what they are only a part of.
@@ -228,6 +296,14 @@ impl<'index> Judge<'index> {
 
     /// What there is to say about something with everything in it, whatever it is.
     pub fn one(&self, id: u32) -> Advice {
+        let advice = self.about(id);
+        if advice.verdict < Verdict::Check && self.index[id].incomplete() {
+            return Advice::new(id, Verdict::Check, "Strata couldn’t read all of it.");
+        }
+        advice
+    }
+
+    fn about(&self, id: u32) -> Advice {
         let node = &self.index[id];
         let someones = "Only you know whether you still need it.";
         if !node.dir() {
@@ -247,9 +323,8 @@ impl<'index> Judge<'index> {
                 "It holds separate things, so look at them one by one."
             }
             Some(known) if known.back == Back::Keep && !known.note.is_empty() => known.note,
-            known if known.is_none_or(|known| known.project) && !self.kept(&[id]).is_empty() => {
-                "Git keeps files in it."
-            }
+            Some(known) if known.back == Back::Never => return irreplaceable(id, known),
+            _ if !self.kept(&[id]).is_empty() => "Git keeps files in it.",
             Some(known) if known.back != Back::Keep => return self.made(id),
             _ => someones,
         };
@@ -331,19 +406,23 @@ impl<'index> Judge<'index> {
         if let Some(lost) = &checked.lost {
             return Advice::new(id, Verdict::OnlyCopy, lost);
         }
+        // Git says nothing about what is in the folders that it ignores.
+        let inside = self.inside(id);
+        if let Some(inside) = inside.filter(|inside| inside.verdict == Verdict::OnlyCopy) {
+            return inside;
+        }
         let project = &self.index.projects[&id];
-        let (usual, kept, back) = if project.worktree {
+        let (usual, kept) = if project.worktree {
             let kept = match &checked.branch {
                 Some(branch) => format!("“{branch}” stays in the repository"),
                 None => "other branches have its last commit".into(),
             };
-            let start = checked.branch.as_deref().unwrap_or("--detach");
-            let back = format!("git worktree add {} {start}", place(&path));
-            let kept = format!("Everything is committed, and {kept}.");
-            (TREE_RESTING, kept, Some(back))
+            (
+                TREE_RESTING,
+                format!("Everything is committed, and {kept}."),
+            )
         } else {
-            let back = checked.remote.map(|remote| format!("git clone {remote}"));
-            (FORGOTTEN, "All of it is pushed.".into(), back)
+            (FORGOTTEN, "All of it is pushed.".into())
         };
         let rested = self.rested(project.changed, usual);
         let who = self.busy.who(&path);
@@ -358,7 +437,7 @@ impl<'index> Judge<'index> {
             _ => Verdict::Check,
         };
         Advice {
-            back,
+            back: checked.back,
             ..Advice::new(id, verdict, &format!("{since} {kept}"))
         }
     }
@@ -368,26 +447,44 @@ impl<'index> Judge<'index> {
         let files = (node.inode, node.changed, node.bytes, node.amount);
         // This changes with anything that Git would answer differently about.
         let question = format!("{} {files:?} {:?}", path.display(), git::stamp(path));
-        let mut problem = None;
+        let mut problem = "Git couldn’t check it.".to_owned();
         let checked = self.memory.ask(question, || {
-            let state = git::state(path).map_err(|reason| problem = Some(format!("{reason}.")));
+            let state = git::state(path).map_err(|reason| problem = format!("{reason}."));
             let state = state.ok()?;
-            let remote = || git::remote(path);
-            let remote = (node.what == What::REPOSITORY).then(remote).flatten();
-            Some(Checked {
-                lost: self.lost(id, path, &state, remote.is_some()),
-                branch: state.branch,
-                remote,
-            })
+            let here = argument(&place(path));
+            let mut checked = Checked::default();
+            if node.what == What::WORKTREE {
+                let main = git::main_checkout(path)?;
+                checked.lost = self.lost(id, path, &state, Some(&main), false);
+                let commit = state.commit.get(..12).unwrap_or(&state.commit);
+                let start = argument(state.branch.as_deref().unwrap_or(commit));
+                let main = argument(&place(&main));
+                // Without -f, Git refuses because it remembers the folder.
+                checked.back = Some(format!("git -C {main} worktree add -f {here} {start}"));
+            } else {
+                let remote = git::remote(path);
+                checked.lost = self.lost(id, path, &state, None, remote.is_some());
+                checked.back =
+                    remote.map(|remote| format!("git clone {} {here}", argument(&remote)));
+            }
+            checked.branch = state.branch;
+            Some(checked)
         });
         checked.unwrap_or_else(|| Checked {
-            lost: problem,
+            lost: Some(problem),
             ..Default::default()
         })
     }
 
-    /// What nothing but this checkout has.
-    fn lost(&self, id: u32, path: &Path, state: &State, remote: bool) -> Option<String> {
+    /// What nothing but this checkout has. Only a worktree has a `main` one.
+    fn lost(
+        &self,
+        id: u32,
+        path: &Path,
+        state: &State,
+        main: Option<&Path>,
+        remote: bool,
+    ) -> Option<String> {
         let not = |count: u64, what: &str, how: &str| {
             let (s, are) = if count == 1 {
                 ("", "isn’t")
@@ -400,8 +497,7 @@ impl<'index> Judge<'index> {
         if changes > 0 {
             return not(changes, "change", "committed");
         }
-        let worktree = self.index[id].what == What::WORKTREE;
-        if !worktree {
+        if main.is_none() {
             match git::unpushed(path) {
                 _ if state.empty => return Some("Nothing in it was ever committed.".into()),
                 _ if !remote => return Some("It isn’t on any server.".into()),
@@ -419,8 +515,7 @@ impl<'index> Judge<'index> {
         if !state.kept {
             return Some("Its last commit isn’t on any branch.".into());
         }
-        let main = worktree.then(|| git::main_checkout(path)).flatten();
-        let only = self.only_here(id, path, main.as_deref(), &state.ignored);
+        let only = self.only_here(id, path, main, &state.ignored);
         let first = only.first()?.to_string_lossy();
         let first = first.trim_end_matches('/');
         Some(match only.len() - 1 {
@@ -437,51 +532,55 @@ impl<'index> Judge<'index> {
         main: Option<&Path>,
         ignored: &'a [PathBuf],
     ) -> Vec<&'a Path> {
-        let same = |file: &Path| {
-            let here = path.join(file);
-            let Ok(info) = here.symlink_metadata() else {
-                return true;
-            };
-            info.is_symlink()
-                || info.is_file()
-                    && info.len() < 1 << 20
-                    && main.is_some_and(|main| {
-                        let there = main.join(file).symlink_metadata();
-                        there.is_ok_and(|there| there.is_file() && there.len() == info.len())
-                            && fs::read(main.join(file)).ok() == fs::read(&here).ok()
-                    })
-        };
-        let made = |file: &Path| {
-            let mut folder = id;
-            for part in file {
-                let mut inside = self.index[folder].children();
-                let next = inside.find(|&id| self.index[id].dir() && self.index.name(id) == part);
-                let Some(next) = next else { return false };
-                folder = next;
-                let known = self.index[folder].what.known();
-                if known.is_some_and(|known| !matches!(known.back, Back::Keep | Back::Never)) {
-                    return true;
-                }
-            }
-            false
+        let another = |file: &Path| {
+            let there = main.map(|main| main.join(file));
+            copied(&path.join(file), there.as_deref())
         };
         let ignored = ignored.iter().map(PathBuf::as_path);
         ignored
-            .filter(|file| !output(file) && !made(file) && !same(file))
+            .filter(|file| !self.output(id, file) && !another(file))
             .collect()
+    }
+
+    /// Whether tools made this, going by its name and what is in it. Git ignores it too.
+    fn output(&self, checkout: u32, file: &Path) -> bool {
+        let mut folder = checkout;
+        for part in file {
+            let mut inside = self.index[folder].children();
+            let next = inside.find(|&id| self.index[id].dir() && self.index.name(id) == part);
+            let Some(next) = next else {
+                return output(file);
+            };
+            folder = next;
+            let known = self.index[folder].what.known();
+            if known.is_some_and(|known| !matches!(known.back, Back::Keep | Back::Never)) {
+                return true;
+            }
+        }
+        output(file) && !self.someones(folder)
+    }
+
+    /// Whether there is something large in a folder that people make, and tools rarely do.
+    fn someones(&self, folder: u32) -> bool {
+        use Kind::{Databases, Documents, Media, Models};
+        let mut inside = self.index[folder].children();
+        inside.any(|id| {
+            let node = &self.index[id];
+            let theirs = matches!(node.kind, Media | Models | Databases | Documents);
+            node.bytes >= LARGE && (theirs || node.dir() && self.someones(id))
+        })
     }
 
     /// Folders with files that Git keeps, or might. They are more than what a tool made.
     fn kept(&self, ids: &[u32]) -> HashSet<u32> {
-        let mut checkouts: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut checkouts: HashMap<PathBuf, Vec<u32>> = HashMap::new();
         for &id in ids {
-            if let Some(checkout) = self.around(id) {
+            if let Some((checkout, _)) = self.around(id) {
                 checkouts.entry(checkout).or_default().push(id);
             }
         }
         let kept = checkouts.into_par_iter().flat_map_iter(|(checkout, ids)| {
             let paths: Vec<_> = ids.iter().map(|&id| self.index.path(id)).collect();
-            let checkout = self.index.path(checkout);
             let question = format!("tracked {paths:?} {:?}", git::stamp(&checkout));
             let kept: Option<Vec<PathBuf>> = self
                 .memory
@@ -493,15 +592,22 @@ impl<'index> Judge<'index> {
         kept.collect()
     }
 
-    /// The checkout that something is in.
-    pub fn around(&self, mut id: u32) -> Option<u32> {
+    /// The checkout that something is in, and the id of that or of the part that was scanned.
+    fn around(&self, mut id: u32) -> Option<(PathBuf, u32)> {
         while self.index[id].parent != id {
             id = self.index[id].parent;
             if self.index[id].what.checkout() {
-                return Some(id);
+                return Some((self.index.path(id), id));
             }
         }
-        None
+        Some((self.outside.get(&id)?.clone(), id))
+    }
+
+    /// The same, or the folder that something is in when nobody uses Git there.
+    fn project(&self, id: u32) -> (PathBuf, u32) {
+        let parent = self.index[id].parent;
+        self.around(id)
+            .unwrap_or_else(|| (self.index.path(parent), parent))
     }
 
     /// Something that a tool made.
@@ -535,9 +641,9 @@ impl<'index> Judge<'index> {
         advice.verdict = verdict;
         advice.why = match (who, known.note) {
             (Some(_), _) | (_, "") => why,
-            // A note says more than what goes for everything like it.
-            (None, note) if verdict == Safe => note.into(),
-            (None, note) => format!("{why} {note}"),
+            (None, note) if advice.tool.is_some() => format!("{why} {note}"),
+            // It says more than what goes for everything like it.
+            (None, note) => note.into(),
         };
         advice
     }
@@ -545,8 +651,7 @@ impl<'index> Judge<'index> {
     fn part_of_project(&self, advice: &mut Advice, back: Back) {
         let id = advice.id;
         let path = self.index.path(id);
-        let around = self.around(id).unwrap_or(self.index[id].parent);
-        let project = self.index.path(around);
+        let (project, scanned) = self.project(id);
         let used = self.busy.who(&project).filter(|program| !program.shell);
         let mut listed = true;
         advice.back = match back {
@@ -558,9 +663,13 @@ impl<'index> Judge<'index> {
             }
             _ => None,
         };
-        let newest = match self.index.projects.get(&around) {
+        let newest = match self.index.projects.get(&scanned) {
             Some(project) => project.changed,
-            None => self.index.project(around).changed,
+            // Only Git can say something about the parts that weren't scanned.
+            None => {
+                let changed = self.index.project(scanned).changed;
+                changed.max(git::touched(&project))
+            }
         };
         let changed = newest.max(self.index[id].changed);
         let rested = self.rested(changed, RESTING);
@@ -624,6 +733,22 @@ fn listed_by(files: &[(&str, &'static str)], path: &Path, project: &Path) -> Opt
     })
 }
 
+/// Whether nothing is lost with a file, because the other one has the same contents.
+fn copied(here: &Path, there: Option<&Path>) -> bool {
+    let info = match here.symlink_metadata() {
+        Ok(info) => info,
+        Err(error) => return error.kind() == ErrorKind::NotFound,
+    };
+    // Comparing a large one takes too long.
+    let small = info.is_file() && info.len() < 1 << 20;
+    let there = there.filter(|there| {
+        let there = there.symlink_metadata();
+        small && there.is_ok_and(|there| there.is_file() && there.len() == info.len())
+    });
+    let same = |there| matches!((fs::read(here), fs::read(there)), (Ok(a), Ok(b)) if a == b);
+    info.is_symlink() || there.is_some_and(same)
+}
+
 /// Whether tools use this name for what they make, when Git ignores it too.
 fn output(path: &Path) -> bool {
     let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
@@ -679,7 +804,7 @@ mod tests {
         scan::scan,
         testing,
     };
-    use std::sync::Arc;
+    use std::os::unix::fs::PermissionsExt;
 
     const LARGE: usize = 1_100_000;
 
@@ -688,22 +813,30 @@ mod tests {
         fs::write(path, vec![1; length]).unwrap();
     }
 
+    fn look(root: &Path) -> Listing {
+        let index = scan(&[root.to_owned()], None, &Arc::default(), None).unwrap();
+        Listing::new(Arc::new(index))
+    }
+
     /// What Strata says about everything in a folder, by path.
     fn judge(root: &Path, busy: Busy) -> HashMap<String, Advice> {
-        let index = scan(&[root.to_owned()], None, &Arc::default(), None).unwrap();
-        let judge = Judge {
-            index: &index,
-            busy,
-            memory: Memory::default(),
-            before: None,
-        };
+        let listing = look(root);
+        let judge = Judge::by(&listing, None, busy, Memory::default());
         let advice = judge.all().into_iter();
         let named = advice.map(|advice| {
-            let path = index.path(advice.id);
+            let path = listing.path(advice.id);
             let path = path.strip_prefix(root).unwrap();
             (path.display().to_string(), advice)
         });
         named.collect()
+    }
+
+    /// Deletes a checkout, and makes it again the way the advice says.
+    fn comes_back(checkout: &Path, advice: &Advice) {
+        fs::remove_dir_all(checkout).unwrap();
+        let back = advice.back.as_deref().unwrap();
+        let made = std::process::Command::new("sh").args(["-c", back]).output();
+        assert!(checkout.join("art.bin").exists(), "{back}: {made:?}");
     }
 
     #[test]
@@ -756,8 +889,8 @@ mod tests {
     fn an_unchanged_installer_passes_the_second_check() {
         let root = testing::folder("installer");
         write(root.join("Downloads/App.dmg"), 12_000_000);
-        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
-        let judge = Judge::new(&index, None);
+        let listing = look(&root);
+        let judge = Judge::new(&listing, None);
         let advice = judge.all();
         assert_eq!(advice[0].verdict, Check);
         assert!(judge.doubts(&[&advice[0]]).is_empty());
@@ -801,17 +934,28 @@ mod tests {
         write(main.join("art.bin"), LARGE);
         write(main.join("vendor/bundle/kept.rb"), LARGE);
         fs::write(main.join(".env"), "KEY=1").unwrap();
+        fs::write(main.join(".env.local"), "KEY=3").unwrap();
+        fs::write(main.join(".gitignore"), ".env*\nnode_modules\nout\ntmp\n").unwrap();
         git(&main, &["add", "."]);
         git(&main, &["commit", "-m", "Art"]);
         let trees = [
-            "clean", "same", "secret", "changed", "built", "recent", "open",
+            "clean", "same", "secret", "closed", "film", "nested", "changed", "built", "recent",
+            "open",
         ];
         for name in trees {
             let tree = root.join(name);
             git(&main, &["worktree", "add", tree.to_str().unwrap()]);
         }
+        let alone = root.join("it's alone");
+        let alone = alone.to_str().unwrap();
+        git(&main, &["worktree", "add", "--detach", alone]);
         fs::write(root.join("same/.env"), "KEY=1").unwrap();
         fs::write(root.join("secret/.env"), "KEY=2").unwrap();
+        fs::write(root.join("closed/.env.local"), "KEY=4").unwrap();
+        write(root.join("same/out/app.js"), LARGE);
+        write(root.join("film/out/cut.mov"), 12_000_000);
+        repository(&root.join("nested/tmp/try"));
+        fs::write(root.join("nested/tmp/try/main.js"), "22").unwrap();
         fs::write(root.join("changed/main.js"), "22").unwrap();
         write(root.join("built/node_modules/package/index.js"), LARGE);
         // The lockfile of a workspace is further up.
@@ -822,6 +966,10 @@ mod tests {
         write(root.join("changed/package-lock.json"), 10);
         testing::rest(&root, 30);
         fs::write(root.join("recent/main.js"), "1").unwrap();
+        for tree in ["closed", "main"] {
+            let secret = root.join(tree).join(".env.local");
+            fs::set_permissions(secret, fs::Permissions::from_mode(0o000)).unwrap();
+        }
 
         let mut busy = Busy::default();
         busy.note("/bin/zsh", &root.join("open"));
@@ -830,7 +978,11 @@ mod tests {
             ("clean", Safe, "Everything is committed, and “clean” stays"),
             ("same", Safe, "Everything is committed"),
             ("built", Safe, "Everything is committed"),
+            ("it's alone", Safe, "other branches have its last commit"),
             ("secret", OnlyCopy, ".env is only here"),
+            ("closed", OnlyCopy, ".env.local is only here"),
+            ("film", OnlyCopy, "out is only here"),
+            ("nested", OnlyCopy, "tmp/try: 1 change isn’t committed."),
             ("changed", OnlyCopy, "2 changes aren’t committed"),
             ("recent", Check, "You changed it today"),
             ("open", Check, "A terminal is open in it"),
@@ -841,13 +993,10 @@ mod tests {
                 "{name}: {tree:?}"
             );
         }
-        assert!(
-            found["clean"]
-                .back
-                .as_deref()
-                .unwrap()
-                .ends_with("clean clean")
-        );
+        for name in ["clean", "it's alone"] {
+            comes_back(&root.join(name), &found[name]);
+        }
+        assert_eq!(git::branch(&root.join("clean")).as_deref(), Some("clean"));
         // This goes with its worktree. The other one is worth it by itself.
         assert!(!found.contains_key("built/node_modules"));
         assert_eq!(found["changed/app/node_modules"].verdict, Safe);
@@ -876,10 +1025,8 @@ mod tests {
         fs::write(root.join("recent/main.js"), "1").unwrap();
         let found = judge(&root, Busy::default());
         assert_eq!(found.keys().collect::<Vec<_>>(), ["pushed"]);
-        let pushed = &found["pushed"];
-        assert!(
-            pushed.verdict == Check && pushed.back.as_deref().unwrap().starts_with("git clone ")
-        );
+        assert_eq!(found["pushed"].verdict, Check);
+        comes_back(&root.join("pushed"), &found["pushed"]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -895,19 +1042,14 @@ mod tests {
         write(root.join("home/.cache/uv/wheel"), 10);
         write(root.join("letters/one"), LARGE);
         write(root.join("letters/two"), LARGE);
-        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
+        let listing = look(&root);
         let mut busy = Busy::default();
         busy.note("/usr/bin/tail", &root.join("home/.codex/sessions"));
         busy.note("/usr/bin/tail", &root.join("letters/one"));
         busy.note("/bin/zsh", &root.join("work/pushed"));
-        let judge = Judge {
-            index: &index,
-            busy,
-            memory: Memory::default(),
-            before: None,
-        };
+        let judge = Judge::by(&listing, None, busy, Memory::default());
         let ids = |names: &[&str]| -> Vec<u32> {
-            let find = |name| testing::find(&index, &root.join(name));
+            let find = |name| testing::find(&listing, &root.join(name));
             names.iter().map(find).collect()
         };
         let expected = [
@@ -939,15 +1081,84 @@ mod tests {
             assert_eq!((advice.verdict, &*advice.why), (verdict, why), "{name}");
         }
 
-        // Someone who gave up these letters may not know about what came later.
+        // Someone who gave up these letters doesn't know about what came later.
+        let [letters, work] = ids(&["letters", "work"])[..] else {
+            unreachable!()
+        };
         repository(&root.join("letters"));
         write(root.join("letters/three"), 10);
-        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
-        let judge = Judge::new(&index, None);
-        let letters = testing::find(&index, &root.join("letters"));
-        let before = Advice::new(letters, Unknown, "");
-        let doubts = judge.doubts(&[&before]);
+        fs::rename(root.join("work"), root.join("elsewhere")).unwrap();
+        let before = [letters, work].map(|id| Advice::new(id, Unknown, ""));
+        let doubts = judge.doubts(&before.each_ref());
         assert_eq!(doubts[&letters], "1 change isn’t committed.");
+        assert_eq!(doubts[&work], "It isn’t there any more.");
+
+        // Strata doesn't know what is in the rest of a folder.
+        let closed = root.join("home/closed");
+        fs::create_dir(&closed).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::remove_dir_all(root.join("home/.codex")).unwrap();
+        fs::remove_dir_all(root.join("home/.cache")).unwrap();
+        let listing = look(&root);
+        let home = Judge::again(&listing, None).one(testing::find(&listing, &root.join("home")));
+        assert_eq!(home.why, "Strata couldn’t read all of it.");
+        fs::remove_dir(closed).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn what_was_safe_has_to_be_safe_when_it_goes() {
+        let root = testing::folder("advice-again");
+        for name in ["old", "used"] {
+            write(root.join(name).join("Cargo.toml"), 10);
+            write(root.join(name).join("target/debug/app"), LARGE);
+        }
+        testing::rest(&root, 60);
+        let listing = look(&root);
+        let judge = Judge::new(&listing, None);
+        let advice = judge.all();
+        assert_eq!([advice[0].verdict, advice[1].verdict], [Safe, Safe]);
+        write(root.join("used/src/main.rs"), 10);
+        let doubts = judge.doubts(&[&advice[0], &advice[1]]);
+        let used = testing::find(&listing, &root.join("used/target"));
+        assert_eq!(doubts.len(), 1);
+        assert_eq!(doubts[&used], "You worked on this project today.");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn knows_the_repository_around_a_scan() {
+        let root = testing::folder("advice-below");
+        let repo = root.join("repo");
+        repository(&repo);
+        write(repo.join("bun.lock"), 10);
+        let web = repo.join("packages/web");
+        write(web.join("vendor/bundle/kept.rb"), LARGE);
+        write(web.join(".cache/kept/data"), LARGE);
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-m", "Web"]);
+        write(web.join("node_modules/package/index.js"), LARGE);
+        testing::rest(&repo, 60);
+        let found = judge(&web, Busy::default());
+        let packages = &found["node_modules"];
+        assert_eq!(packages.verdict, Safe, "{packages:?}");
+        assert_eq!(packages.back.as_deref(), Some("bun install"));
+        // Someone put the others in Git.
+        assert_eq!(found.len(), 1);
+
+        let mut busy = Busy::default();
+        busy.note("/usr/local/bin/node", &repo.join("packages/server"));
+        let found = judge(&web, busy);
+        assert_eq!(
+            found["node_modules"].why,
+            "node is running in this project."
+        );
+        git(&repo, &["commit", "--allow-empty", "-m", "Elsewhere"]);
+        let found = judge(&web, Busy::default());
+        assert_eq!(
+            found["node_modules"].why,
+            "You worked on this project today."
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -959,15 +1170,11 @@ mod tests {
         write(root.join("Library/Caches/one/data"), LARGE);
         write(root.join("Library/Caches/two/data"), 2 * LARGE);
         testing::rest(&root, 60);
-        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
-        let judge = Judge {
-            index: &index,
-            busy: Busy::default(),
-            memory: Memory::default(),
-            before: None,
-        };
+        let listing = look(&root);
+        let judge = Judge::by(&listing, None, Busy::default(), Memory::default());
         let advice = judge.all();
-        let paths: Vec<_> = advice.iter().map(|advice| index.path(advice.id)).collect();
+        let paths = advice.iter().map(|advice| listing.path(advice.id));
+        let paths: Vec<_> = paths.collect();
         let weights = judge.weigh(&advice, &AtomicU64::default(), &|| false);
         let weights = weights.unwrap();
         let names = |wanted| {

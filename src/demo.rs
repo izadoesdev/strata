@@ -2,7 +2,7 @@
 use crate::{
     advice::{Advice, Judge, Verdict, safe},
     engine::{Judged, Matches},
-    index::{BLOCK, DATA, Index, LISTED, Node, Type},
+    index::{BLOCK, DATA, Index, LISTED, Listing, Node, Type},
     kind::{self, Kind},
     known::{Signs, What},
     testing::find,
@@ -284,9 +284,10 @@ pub fn earlier() -> Arc<Index> {
 }
 
 /// Two checkouts with different Git histories, plus ordinary caches and tools.
-pub fn judged(index: &Index) -> Arc<Judged> {
+pub fn judged(index: &Arc<Index>) -> Arc<Judged> {
     let id = |name: &str| find(index, &Path::new("/Users/sam").join(name));
-    let judge = Judge::new(index, None);
+    let listing = Listing::new(index.clone());
+    let judge = Judge::new(&listing, None);
     let mut advice = [
         "Library/Caches/Google",
         ".cargo/registry",
@@ -306,7 +307,10 @@ pub fn judged(index: &Index) -> Arc<Judged> {
         )
     });
     advice.push(Advice {
-        back: Some("git worktree add ../billing-fix billing-fix".into()),
+        back: Some(
+            "git -C ~/Dev/atlas worktree add -f ~/Dev/atlas.worktrees/billing-fix billing-fix"
+                .into(),
+        ),
         ..Advice::new(id("Dev/atlas.worktrees/billing-fix"), Verdict::Safe,
             "Unchanged for 47 days. Everything is committed, and “billing-fix” stays in the repository.")
     });
