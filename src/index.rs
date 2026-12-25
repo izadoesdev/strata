@@ -598,6 +598,27 @@ impl Index {
             .collect();
     }
 
+    /// Whether a folder is there for the worktrees in it. Tools that make those give each project
+    /// such a folder, with every worktree right in it or in one more folder of its own.
+    pub fn for_worktrees(&self, id: u32) -> bool {
+        let (mut trees, mut others, mut bytes) = (0, 0, 0);
+        for (&found, project) in &self.projects {
+            let around = self[found].parent;
+            let alone = self[around].children().len() == 1;
+            if around != id && !(alone && self[around].parent == id) {
+                continue;
+            }
+            if project.worktree {
+                trees += 1;
+                bytes += self[found].bytes;
+            } else {
+                others += 1;
+            }
+        }
+        // Where someone keeps their projects, a few worktrees can be next to them.
+        trees > 1 && trees > 4 * others && self[id].plain() && bytes > self[id].bytes / 2
+    }
+
     /// What takes the space in a folder, and when someone last worked on it.
     pub fn project(&self, root: u32) -> Project {
         let mut project = Project {

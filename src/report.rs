@@ -50,12 +50,15 @@ impl Item {
         let node = &listing[id];
         let project = listing.projects.get(&id);
         let path = listing.path(id);
-        let installer = installs(&path).then_some("Installer");
+        let other = match node.dir() {
+            true => listing.for_worktrees(id).then_some("Git worktrees"),
+            false => installs(&path).then_some("Installer"),
+        };
         Self {
             path: visible(&path),
             folder: node.dir(),
             kind: node.kind,
-            what: node.what.name().or(installer),
+            what: node.what.name().or(other),
             bytes: node.bytes,
             files: node.files(),
             // Someone works on a project, and tools on what is in it.

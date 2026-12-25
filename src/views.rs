@@ -52,12 +52,16 @@ fn title(disk: &crate::index::Listing, id: u32) -> String {
 
 fn familiar(disk: &crate::index::Listing, id: u32) -> String {
     let node = &disk[id];
+    let name = title(disk, id);
     if node.what.checkout() || node.kind == crate::kind::Kind::Apps {
-        return title(disk, id);
+        return name;
     }
-    node.what
-        .name()
-        .map_or_else(|| title(disk, id), str::to_owned)
+    match node.what.name() {
+        Some(what) => what.into(),
+        // Such a folder often has the same name as the project itself.
+        None if !name.contains("worktree") && disk.for_worktrees(id) => format!("{name} worktrees"),
+        None => name,
+    }
 }
 
 fn glyph(node: &Node) -> &'static str {
@@ -813,7 +817,7 @@ impl Strata {
         }
         let mut subtitle = if page == Duplicates {
             String::new()
-        } else if page.mapped() && n.what.name().is_some() && !n.what.checkout() {
+        } else if name != title(disk, id) {
             place(&path)
         } else if browse {
             if n.dir() {

@@ -1071,7 +1071,9 @@ fn review_a_busy_disk_without_preselecting_anything() {
             advice.weights.as_ref().unwrap().together(eligible)
         );
         assert_eq!(s.map.could[&s.disk.roots[0]], offer.amount);
-        assert_eq!(s.disk.name(s.rows[0]), "atlas.worktrees");
+        let trees = s.rows[0];
+        assert_eq!(s.disk.name(trees), "atlas.worktrees");
+        assert!(s.disk.for_worktrees(trees) && !s.disk.for_worktrees(s.disk[trees].parent));
         for a in &advice.advice {
             if a.tool.is_some() {
                 assert!(!s.map.could.contains_key(&a.id));
