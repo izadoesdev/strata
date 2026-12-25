@@ -630,29 +630,29 @@ impl Strata {
                     .join(", "),
             };
             let label = format!("{name} · {path} · {}", bytes(n));
-            let pad = if r.w > 110. && r.h > 56. { 9. } else { 5. };
-            let available = r.w - 3. - 2. * pad;
-            let height = r.h - 3. - 2. * pad;
             let size = if r.w >= 105. { 12. } else { 11. };
             let caption = if nested {
                 format!("{name}   {}", bytes(n))
             } else {
                 name
             };
-            let lines = if available >= 22. && height >= 16. {
-                fit(
-                    w,
-                    &caption,
-                    size,
-                    available,
-                    (height / 16.).floor() as usize,
-                )
-            } else {
-                vec![]
+            // A small tile gives up some of its margin when it can say more that way.
+            let says = [(9., 9.), (9., 5.), (5., 5.)].map(|(across, down)| {
+                let width = r.w - 3. - 2. * across;
+                let height = r.h - 3. - 2. * down;
+                let lines = if width >= 22. && height >= 16. {
+                    fit(w, &caption, size, width, (height / 16.) as usize)
+                } else {
+                    vec![]
+                };
+                let room = !nested && !lines.is_empty() && height >= 16. * (lines.len() + 1) as f32;
+                let amount = room.then(|| bytes(n)).filter(|n| fits(w, n, 11., width));
+                (across, down, lines, amount)
+            });
+            let most = |(.., lines, amount): &(_, _, Vec<_>, Option<_>)| {
+                (lines.is_empty(), amount.is_none())
             };
-            let amount = (!nested && !lines.is_empty() && height >= 16. * (lines.len() + 1) as f32)
-                .then(|| bytes(n))
-                .filter(|n| fits(w, n, 11., available));
+            let (across, down, lines, amount) = says.into_iter().min_by_key(most).unwrap();
             let mut fill = rgb(kind.color());
             fill.a = if id.is_none() {
                 0.14
@@ -678,7 +678,8 @@ impl Strata {
                 .rounded(px(5.))
                 .bg(fill)
                 .hover(move |d| d.bg(hover))
-                .p(px(pad))
+                // A margin around nothing would widen the narrowest tiles.
+                .when(!lines.is_empty(), |d| d.px(px(across)).py(px(down)))
                 .line_height(px(16.))
                 .children(lines.into_iter().map(|line| {
                     div()

@@ -1179,6 +1179,7 @@ impl Strata {
                         .role(Role::Status)
                         .aria_label(receipt.message.clone())
                         .min_w_0()
+                        .pl(px(7.))
                         .whitespace_normal()
                         .flex_1()
                         .child(receipt.message.clone()),
@@ -1239,7 +1240,7 @@ impl Strata {
                     .aria_label(status.clone())
                     .tooltip(tip(status.clone()))
                     .flex_1()
-                    .pl(px(5.))
+                    .pl(px(7.))
                     .child(status),
             )
             .when(self.available(Stop), |d| {
