@@ -1515,6 +1515,7 @@ mod tests {
         fs::remove_dir_all(root.join("builds/App-1.8-Dev")).unwrap();
         let doubts = judge.doubts(&[&one]);
         assert_eq!(doubts[&one.id], "Strata doesn’t suggest it any more.");
+        fs::remove_dir_all(root.with_extension("server")).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1651,6 +1652,7 @@ mod tests {
         git(&root, &["add", "-f", "used/target"]);
         let checked = Advice::new(used, Check, &doubts[&used]);
         assert_eq!(judge.doubts(&[&checked])[&used], "Git keeps files in it.");
+        fs::remove_dir_all(root.with_extension("server")).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
