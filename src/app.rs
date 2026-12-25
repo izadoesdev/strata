@@ -910,24 +910,23 @@ impl Strata {
     }
 
     fn update_total(&mut self) {
-        let ids = &self.picked.ids;
-        let project = |id: &&u32| {
+        let ids = self.picked.ids.iter().copied();
+        let project = |id: &u32| {
             let project = self.disk.projects.get(id);
             project.is_some_and(|project| !project.generated.is_empty())
         };
-        let projects = ids.iter().filter(project).count();
-        let alone = ids.iter().filter(|&&id| self.goes_with(id).is_none());
-        let alone = alone.map(|&id| self.disk[id].bytes);
-        let (count, bytes) = alone.fold((0, 0), |(count, all), one| (count + 1, all + one));
-        let selected = ids.iter().map(|id| self.by_id.get(id).copied());
-        let selected: Option<Vec<_>> = selected.collect();
-        let selected = selected.filter(|selected| !selected.is_empty());
-        let back = selected.and_then(|selected| {
+        let projects = ids.clone().filter(project).count();
+        // What is inside another one is already in the numbers for that.
+        let alone: Vec<_> = ids.filter(|&id| self.goes_with(id).is_none()).collect();
+        let bytes = alone.iter().map(|&id| self.disk[id].bytes).sum();
+        let known = alone.iter().map(|id| self.by_id.get(id).copied());
+        let known: Option<Vec<_>> = known.collect();
+        let back = known.filter(|known| !known.is_empty()).and_then(|known| {
             let weights = self.judged.weights.as_ref()?;
-            weights.together(selected)
+            weights.together(known)
         });
         self.picked = Selection {
-            count,
+            count: alone.len(),
             bytes,
             back,
             projects,

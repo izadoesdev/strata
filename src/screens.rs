@@ -137,6 +137,22 @@ impl Screen {
             self.until(|s| s.work.is_none());
         }
     }
+    /// Presses the line of something on the Cleanup page, and opens its group before that.
+    fn press(&mut self, id: u32) {
+        self.update(|s, _| {
+            let mut groups = s.cleanup.groups.iter();
+            let holds = |i: &usize| s.judged.advice[*i].id == id;
+            let group = groups.position(|group| group.members.iter().any(holds));
+            let line = |s: &Strata, id| {
+                let mut lines = s.cleanup.visible.iter();
+                lines.position(|line| Some(line.group) == group && line.id == id)
+            };
+            if let Some(header) = line(s, None) {
+                s.disclose(header, true);
+            }
+            s.select(line(s, Some(id)).unwrap(), true, false);
+        });
+    }
     fn save(&mut self, name: &str) {
         self.settle();
         let shot = self.cx.capture_screenshot(self.window.into()).unwrap();
@@ -370,6 +386,17 @@ fn pages(width: f32, height: f32) {
     s.show(Arc::new(long), copies.clone());
     s.page(Large);
     s.save("long-names");
+    let (disk, copies, judged) = demo::nested();
+    let tree = std::path::Path::new("/Users/sam/Dev/atlas.worktrees/search-rewrite");
+    s.show(disk.clone(), copies);
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
+    s.page(Cleanup);
+    s.press(testing::find(&disk, tree));
+    s.press(testing::find(&disk, &tree.join("node_modules")));
+    s.save("goes-with");
+    s.page(Worktrees);
+    s.keys("cmd-a");
+    s.save("nested-worktrees");
     let (busy, copies, advice) = demo::busy();
     s.show(busy, copies);
     s.update(|s, cx| s.events([Event::Judged(advice)], cx));
@@ -952,41 +979,26 @@ fn what_is_inside_something_chosen_goes_with_it() {
     s.show(disk.clone(), copies);
     s.update(|s, cx| s.events([Event::Judged(judged)], cx));
     s.page(Cleanup);
-    let press = |s: &mut Screen, id| {
-        s.update(|s, _| {
-            let mut groups = s.cleanup.groups.iter();
-            let holds = |i: &usize| s.judged.advice[*i].id == id;
-            let group = groups.position(|group| group.members.iter().any(holds));
-            let line = |s: &Strata, id| {
-                let mut lines = s.cleanup.visible.iter();
-                lines.position(|line| Some(line.group) == group && line.id == id)
-            };
-            if let Some(header) = line(s, None) {
-                s.disclose(header, true);
-            }
-            s.select(line(s, Some(id)).unwrap(), true, false);
-        });
-    };
     let total = |s: &Strata| (s.picked.count, s.picked.bytes, s.picked.back);
     let whole = (1, disk[tree].bytes, Some(disk[tree].bytes));
     // It can't stay by itself, and the window doesn't look as if it could.
-    press(&mut s, tree);
-    press(&mut s, packages);
+    s.press(tree);
+    s.press(packages);
     s.read(|s| {
         assert_eq!((total(s), s.goes_with(packages)), (whole, Some(tree)));
         assert!(s.goes(packages) && !s.goes(s.disk[tree].parent));
         assert_eq!(s.picked.ids.len(), 1);
     });
-    press(&mut s, tree);
-    press(&mut s, packages);
-    press(&mut s, tree);
-    press(&mut s, packages);
+    s.press(tree);
+    s.press(packages);
+    s.press(tree);
+    s.press(packages);
     assert_eq!(s.read(total), whole);
     s.keys("cmd-backspace");
     s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 1));
     // Without the worktree, it is as it was before.
     s.keys("escape");
-    press(&mut s, tree);
+    s.press(tree);
     s.read(|s| {
         assert_eq!((s.picked.count, s.goes_with(packages)), (1, None));
         assert_eq!(s.picked.bytes, disk[packages].bytes);
@@ -1000,6 +1012,7 @@ fn what_is_inside_something_chosen_goes_with_it() {
         assert_eq!((inner.count(), s.picked.ids.len() - s.picked.count), (1, 1));
         let alone = s.rows.iter().filter(|&&id| s.goes_with(id).is_none());
         assert_eq!(s.picked.bytes, alone.map(|&id| disk[id].bytes).sum::<u64>());
+        assert!(s.picked.back.is_some_and(|back| back > disk[tree].bytes));
     });
 }
 
