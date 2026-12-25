@@ -234,6 +234,8 @@ fn remap(id: &mut u32, now: &impl Fn(u32) -> Option<u32>) -> bool {
 #[derive(Default)]
 pub struct Selection {
     pub ids: HashSet<u32>,
+    /// How many go, without those that are inside another one, and what all of them take.
+    pub count: usize,
     pub bytes: u64,
     pub back: Option<u64>,
     pub projects: usize,
@@ -242,19 +244,11 @@ pub struct Selection {
 }
 
 impl Selection {
-    fn set(&mut self, disk: &Listing, id: u32, yes: bool) {
-        let project = usize::from(
-            disk.projects
-                .get(&id)
-                .is_some_and(|p| !p.generated.is_empty()),
-        );
-        if yes && self.ids.insert(id) {
-            self.bytes += disk[id].bytes;
-            self.projects += project;
-        }
-        if !yes && self.ids.remove(&id) {
-            self.bytes -= disk[id].bytes;
-            self.projects -= project;
+    fn set(&mut self, id: u32, yes: bool) {
+        if yes {
+            self.ids.insert(id);
+        } else {
+            self.ids.remove(&id);
         }
     }
 }
@@ -568,7 +562,7 @@ impl Strata {
                     return false;
                 }
                 if chosen {
-                    next.set(&self.disk, *id, true);
+                    next.set(*id, true);
                 }
                 if self.picked.cursor == Some(i) {
                     next.cursor = Some(pos);
@@ -580,6 +574,7 @@ impl Strata {
                 true
             });
             self.picked = next;
+            self.update_total();
         }
         self.copies = matches;
     }
@@ -742,7 +737,7 @@ impl Strata {
                             next.anchor = Some(i);
                         }
                         if s.picked.ids.contains(&id) {
-                            next.set(&s.disk, id, true);
+                            next.set(id, true);
                         }
                     }
                     s.picked = next;
@@ -903,14 +898,41 @@ impl Strata {
         self.selectable() && self.advice(id).is_none_or(|a| a.tool.is_none())
     }
 
+    /// What this goes with, because someone chose something around it.
+    pub fn goes_with(&self, id: u32) -> Option<u32> {
+        // Pages without a choice can have rows for what isn't on the disk.
+        let mut around = self.selectable().then(|| self.disk.above(id))?;
+        around.find(|id| self.picked.ids.contains(id))
+    }
+
+    pub fn goes(&self, id: u32) -> bool {
+        self.picked.ids.contains(&id) || self.goes_with(id).is_some()
+    }
+
     fn update_total(&mut self) {
-        let selected = self.picked.ids.iter().map(|id| self.by_id.get(id).copied());
+        let ids = &self.picked.ids;
+        let project = |id: &&u32| {
+            let project = self.disk.projects.get(id);
+            project.is_some_and(|project| !project.generated.is_empty())
+        };
+        let projects = ids.iter().filter(project).count();
+        let alone = ids.iter().filter(|&&id| self.goes_with(id).is_none());
+        let alone = alone.map(|&id| self.disk[id].bytes);
+        let (count, bytes) = alone.fold((0, 0), |(count, all), one| (count + 1, all + one));
+        let selected = ids.iter().map(|id| self.by_id.get(id).copied());
         let selected: Option<Vec<_>> = selected.collect();
         let selected = selected.filter(|selected| !selected.is_empty());
-        self.picked.back = selected.and_then(|selected| {
+        let back = selected.and_then(|selected| {
             let weights = self.judged.weights.as_ref()?;
             weights.together(selected)
         });
+        self.picked = Selection {
+            count,
+            bytes,
+            back,
+            projects,
+            ..std::mem::take(&mut self.picked)
+        };
     }
 
     pub fn current(&self) -> Option<u32> {
@@ -922,14 +944,19 @@ impl Strata {
         }
     }
 
+    /// Moves to a row without choosing it. The next range starts there.
+    pub fn point(&mut self, i: usize) {
+        self.picked.cursor = Some(i);
+        self.picked.anchor = Some(i);
+    }
+
     pub fn select(&mut self, i: usize, toggle: bool, range: bool) {
         self.editing = false;
         if self.query.page == Page::Cleanup {
             return self.choose(i, toggle, range);
         }
         if !self.selectable() {
-            self.picked.cursor = Some(i);
-            return;
+            return self.point(i);
         }
         let anchor = if range {
             self.picked.anchor.unwrap_or(i)
@@ -942,14 +969,12 @@ impl Strata {
         self.picked.anchor = Some(anchor);
         self.picked.cursor = Some(i);
         for &id in &self.rows[anchor.min(i)..=anchor.max(i)] {
-            if !self.movable(id) || range && self.manual.contains(&id) {
+            let along = !range && self.goes_with(id).is_some();
+            if !self.movable(id) || along || range && self.manual.contains(&id) {
                 continue;
             }
-            self.picked.set(
-                &self.disk,
-                id,
-                !toggle || range || !self.picked.ids.contains(&id),
-            );
+            let yes = !toggle || range || !self.picked.ids.contains(&id);
+            self.picked.set(id, yes);
         }
         self.update_total();
     }
@@ -961,7 +986,7 @@ impl Strata {
             let allowed = self.query.page != Page::Cleanup
                 || self.advice(id).is_some_and(|a| a.verdict == Verdict::Safe);
             if allowed && Some(id) != keep && !self.manual.contains(&id) {
-                self.picked.set(&self.disk, id, true);
+                self.picked.set(id, true);
                 self.picked.cursor.get_or_insert(i);
             }
         }

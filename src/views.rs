@@ -64,6 +64,12 @@ fn familiar(disk: &crate::index::Listing, id: u32) -> String {
     }
 }
 
+/// The color for a tick. A quiet one is for something that goes with something else, and can't stay
+/// by itself.
+fn tick(with: Option<u32>) -> u32 {
+    if with.is_some() { MUTED } else { GOLD }
+}
+
 fn glyph(node: &Node) -> &'static str {
     use crate::kind::Kind::*;
     match node.kind {
@@ -455,6 +461,8 @@ impl Strata {
         let child = item.id.is_some() && group.count > 1;
         let open = self.expanded(group);
         let cursor = self.picked.cursor == Some(i);
+        // What is around it takes it along, so it can't stay by itself.
+        let along = item.id.and_then(|id| self.goes_with(id));
         let (name, path, why, size, back, tool, choice) = if let Some(id) = item.id {
             let Some(a) = self.advice(id) else {
                 return div();
@@ -464,18 +472,20 @@ impl Strata {
             (
                 self.cleanup_name(id),
                 place(&path),
-                &a.why,
+                along.map_or_else(
+                    || a.why.clone(),
+                    |id| format!("Goes with {}.", title(&self.disk, id)),
+                ),
                 node.bytes,
                 self.alone(id),
                 a.tool,
-                self.movable(id)
-                    .then(|| self.picked.ids.contains(&id).into()),
+                self.movable(id).then(|| self.goes(id).into()),
             )
         } else {
             (
                 format!("{} · {}", group.name, count(group.count as u64)),
                 String::new(),
-                &group.why,
+                group.why.clone(),
                 group.bytes,
                 group.frees,
                 None,
@@ -511,10 +521,10 @@ impl Strata {
                 if item.id.is_none() {
                     s.disclose(i, !open);
                 } else if e.click_count() >= 2 {
-                    s.picked.cursor = Some(i);
+                    s.point(i);
                     s.run(Open, w, cx);
                 } else if choice.is_none() {
-                    s.picked.cursor = Some(i);
+                    s.point(i);
                     s.run(Why, w, cx);
                 } else {
                     s.select(i, true, e.modifiers().shift);
@@ -525,11 +535,11 @@ impl Strata {
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
                     if let Some(id) = item.id
-                        && !s.picked.ids.contains(&id)
+                        && !s.goes(id)
                     {
                         s.select(i, false, false);
                     }
-                    s.picked.cursor = Some(i);
+                    s.point(i);
                     s.menu(ITEM, e.position, cx);
                 }),
             );
@@ -552,7 +562,7 @@ impl Strata {
                             .rounded(px(4.))
                             .when(mark.is_empty(), |d| d.border_1().border_color(rgb(MUTED)))
                             .when(!mark.is_empty(), |d| {
-                                d.bg(rgb(GOLD)).child(icon(mark, 14., BG))
+                                d.bg(rgb(tick(along))).child(icon(mark, 14., BG))
                             }),
                     )
                     .on_click(cx.listener(move |s, e: &ClickEvent, _, cx| {
@@ -591,7 +601,7 @@ impl Strata {
                         .text_size(px(12.))
                         .whitespace_normal()
                         .text_color(rgb(SUB))
-                        .child(why.clone()),
+                        .child(why),
                 )
                 .when_some(tool, |d, command| {
                     d.child(
@@ -618,7 +628,7 @@ impl Strata {
                     .child(icon(INFO, 15., MUTED))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         cx.stop_propagation();
-                        s.picked.cursor = Some(i);
+                        s.point(i);
                         s.explain(id, cx);
                         cx.notify();
                     })),
@@ -651,7 +661,7 @@ impl Strata {
     fn item(&self, i: usize, width: f32, cx: &Context<Self>) -> Stateful<Div> {
         let page = self.query.page;
         let id = self.rows[i];
-        let chosen = self.picked.ids.contains(&id);
+        let chosen = self.goes(id);
         let cursor = self.picked.cursor == Some(i);
         let selected = chosen || (!self.movable(id) && cursor);
         let disk = &self.disk;
@@ -691,10 +701,10 @@ impl Strata {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                    if !s.picked.ids.contains(&id) {
+                    if !s.goes(id) {
                         s.select(i, false, false);
                     }
-                    s.picked.cursor = Some(i);
+                    s.point(i);
                     s.menu(ITEM, e.position, cx);
                 }),
             );
@@ -912,7 +922,7 @@ impl Strata {
                 check.child(
                     div()
                         .rounded(px(4.))
-                        .bg(rgb(GOLD))
+                        .bg(rgb(tick(self.goes_with(id))))
                         .child(icon(TICK, 16., BG)),
                 )
             } else if self.picked.ids.is_empty() {
@@ -1117,7 +1127,7 @@ impl Strata {
             .border_t_1()
             .border_color(rgb(SEAM))
             .text_size(px(12.));
-        let picked = self.picked.ids.len();
+        let picked = self.picked.count;
         if picked > 0 {
             let amount = recovery(self.picked.bytes, self.picked.back);
             let summary = format!("{} selected · {amount}", count(picked as u64));

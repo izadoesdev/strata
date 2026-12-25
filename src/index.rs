@@ -834,6 +834,12 @@ impl Listing {
         }
     }
 
+    /// The folders around something, the closest first.
+    pub fn above(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        let up = |&id: &u32| Some(self[id].parent).filter(|&parent| parent != id);
+        std::iter::successors(up(&id), up)
+    }
+
     fn children(&self, folder: u32) -> impl Iterator<Item = u32> + '_ {
         let volumes = self.index.volumes(folder).into_iter();
         volumes.flat_map(|id| self.index[id].children())

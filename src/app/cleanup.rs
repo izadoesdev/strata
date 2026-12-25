@@ -69,7 +69,7 @@ impl Strata {
                     g.verdict == verdict && g.sort == sort
                 })
             {
-                self.picked.cursor = Some(i);
+                self.point(i);
                 if self.cleanup.visible[i].id.is_none() {
                     self.disclose(i, true);
                 }
@@ -104,18 +104,12 @@ impl Strata {
     }
 
     pub fn disclose(&mut self, i: usize, open: bool) {
-        let row = self.cleanup.visible[i];
-        let group = &self.cleanup.groups[row.group];
-        let key = (group.verdict, group.sort.clone());
-        let header = self
-            .cleanup
-            .visible
-            .iter()
-            .position(|r| r.group == row.group)
-            .unwrap();
-        self.picked.cursor = Some(header);
-        self.picked.anchor = Some(header);
+        let number = self.cleanup.visible[i].group;
+        let mut lines = self.cleanup.visible.iter();
+        let header = lines.position(|line| line.group == number).unwrap();
+        let group = &self.cleanup.groups[number];
         if open != self.expanded(group) {
+            let key = (group.verdict, group.sort.clone());
             let start = header + 1;
             if open {
                 self.query.expanded.push(key);
@@ -126,6 +120,7 @@ impl Strata {
             }
             self.outline();
         }
+        self.point(header);
         self.scroll.list.scroll_to_reveal_item(header);
     }
 
@@ -159,16 +154,17 @@ impl Strata {
         self.cleanup.visible = visible;
     }
 
-    pub fn group_choice(&self, group: &Group) -> Option<Toggled> {
+    /// What can be chosen from a group all at once.
+    fn eligible(&self, group: &Group) -> Vec<u32> {
         if group.verdict == Verdict::OnlyCopy || group.sort == Sort::Tools {
-            return None;
+            return vec![];
         }
-        let mut choices = group
-            .members
-            .iter()
-            .map(|&i| self.judged.advice[i].id)
-            .filter(|id| !self.manual.contains(id))
-            .map(|id| self.picked.ids.contains(&id));
+        let ids = group.members.iter().map(|&i| self.judged.advice[i].id);
+        ids.filter(|id| !self.manual.contains(id)).collect()
+    }
+
+    pub fn group_choice(&self, group: &Group) -> Option<Toggled> {
+        let mut choices = self.eligible(group).into_iter().map(|id| self.goes(id));
         let first = choices.next()?;
         Some(if choices.all(|on| on == first) {
             first.into()
@@ -188,27 +184,19 @@ impl Strata {
         }
         self.picked.cursor = Some(i);
         self.picked.anchor = Some(anchor);
-        let indices = anchor.min(i)..=anchor.max(i);
-        for line in &self.cleanup.visible[indices] {
-            if let Some(id) = line.id {
-                if self.movable(id) && !(range && self.manual.contains(&id)) {
-                    self.picked.set(
-                        &self.disk,
-                        id,
-                        range || !toggle || !self.picked.ids.contains(&id),
-                    );
-                }
-            } else {
-                let group = &self.cleanup.groups[line.group];
-                if let Some(state) = self.group_choice(group) {
-                    let yes = range || !toggle || state != Toggled::True;
-                    for &member in &group.members {
-                        let id = self.judged.advice[member].id;
-                        if !self.manual.contains(&id) {
-                            self.picked.set(&self.disk, id, yes);
-                        }
-                    }
-                }
+        for line in &self.cleanup.visible[anchor.min(i)..=anchor.max(i)] {
+            let group = &self.cleanup.groups[line.group];
+            let mut ids = match line.id {
+                Some(id) if self.movable(id) && !(range && self.manual.contains(&id)) => vec![id],
+                // What is in an open one has lines of its own.
+                None if !(range && self.expanded(group)) => self.eligible(group),
+                _ => continue,
+            };
+            // What goes with something else can only stay when that does.
+            ids.retain(|&id| range || self.goes_with(id).is_none());
+            let yes = range || !toggle || ids.iter().any(|id| !self.picked.ids.contains(id));
+            for id in ids {
+                self.picked.set(id, yes);
             }
         }
         self.update_total();

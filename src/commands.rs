@@ -265,10 +265,7 @@ impl Strata {
     }
     pub fn available(&self, cmd: Cmd) -> bool {
         let one = self.current().filter(|&id| {
-            id != GONE
-                && (self.query.page == Cleanup
-                    || !self.movable(id)
-                    || self.picked.ids.contains(&id))
+            id != GONE && (self.query.page == Cleanup || !self.movable(id) || self.goes(id))
         });
         let any = !self.picked.ids.is_empty();
         let folder = one.is_some_and(|id| self.query.page != Skipped && self.disk[id].dir());
@@ -604,7 +601,7 @@ impl Strata {
             Why if self.focused_group().is_some() => {
                 let header = self.picked.cursor.unwrap();
                 self.disclose(header, true);
-                self.picked.cursor = Some(header + 1);
+                self.point(header + 1);
                 self.scroll.list.scroll_to_reveal_item(header + 1);
                 self.explain(self.current().unwrap(), cx);
             }
@@ -638,7 +635,7 @@ impl Strata {
                     if matches!(cmd, ExtendUp | ExtendDown) {
                         self.select(i, false, true);
                     } else {
-                        self.picked.cursor = Some(i);
+                        self.point(i);
                     }
                     self.scroll.list.scroll_to_reveal_item(i);
                     return;

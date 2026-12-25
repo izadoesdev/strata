@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     collections::HashSet,
+    iter::once,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
@@ -27,15 +28,9 @@ pub struct Chosen {
 /// Which of `ids` something is, or is inside.
 fn within(listing: &Listing, ids: &[u32]) -> impl Fn(u32) -> Option<u32> {
     let ids: HashSet<_> = ids.iter().copied().collect();
-    move |mut id| loop {
-        if ids.contains(&id) {
-            break Some(id);
-        }
-        let parent = listing[id].parent;
-        if parent == id {
-            break None;
-        }
-        id = parent;
+    move |id| {
+        let mut around = once(id).chain(listing.above(id));
+        around.find(|id| ids.contains(id))
     }
 }
 

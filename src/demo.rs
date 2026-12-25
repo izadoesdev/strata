@@ -9,7 +9,7 @@ use crate::{
     text::unix_now,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -361,7 +361,7 @@ pub fn judged(index: &Arc<Index>) -> Arc<Judged> {
             )
         });
     }
-    weighed(index, advice)
+    weighed(&listing, advice)
 }
 
 /// A busy disk with local changes in many worktrees and few safe suggestions.
@@ -418,21 +418,47 @@ pub fn busy() -> (Arc<Index>, Arc<Matches>, Arc<Judged>) {
             )
         });
     }
-    let judged = weighed(&disk, advice);
+    let judged = weighed(&Listing::new(disk.clone()), advice);
     (disk, copies, judged)
 }
 
-fn weighed(index: &Index, mut advice: Vec<Advice>) -> Arc<Judged> {
-    use Verdict::Check;
-    advice.sort_by_key(|a| (a.verdict, index[a.id].rank()));
-    let known = up_to(Check, &advice).iter();
-    let own: Vec<_> = known
-        .map(|a| index[a.id].bytes - index[a.id].copied())
+/// A worktree that someone may still need, with something safe and another worktree inside it.
+#[cfg(test)]
+pub fn nested() -> (Arc<Index>, Arc<Matches>, Arc<Judged>) {
+    let tree = "Dev/atlas.worktrees/search-rewrite";
+    let inner = format!("900 3 20 tree:~/{tree}/.worktrees/idea/\n");
+    let (index, copies) = sample(&(PLACES.to_owned() + &inner));
+    let mut advice = judged(&index).advice.clone();
+    let disk = Listing::new(index.clone());
+    for advice in &mut advice {
+        let path = disk.path(advice.id);
+        if path.ends_with(tree) {
+            advice.verdict = Verdict::Check;
+        } else if path.parent().is_some_and(|around| around.ends_with(tree)) {
+            advice.verdict = Verdict::Safe;
+        }
+    }
+    let judged = weighed(&disk, advice);
+    (index, copies, judged)
+}
+
+fn weighed(disk: &Listing, mut advice: Vec<Advice>) -> Arc<Judged> {
+    advice.sort_by_key(|a| (a.verdict, disk[a.id].rank()));
+    let known = up_to(Verdict::Check, &advice);
+    let places: HashMap<u32, usize> = known.iter().map(|a| a.id).zip(0..).collect();
+    let around = |a: &Advice| disk.above(a.id).find_map(|id| places.get(&id).copied());
+    let around: Vec<_> = known.iter().map(around).collect();
+    let all: Vec<_> = known
+        .iter()
+        .map(|a| disk[a.id].bytes - disk[a.id].copied())
         .collect();
-    let weights = serde_json::from_value(serde_json::json!({
-        "own": own, "around": vec![None::<u32>; own.len()], "together": []
-    }))
-    .unwrap();
+    // What is in something else here isn't its own.
+    let mut own = all.clone();
+    for (inner, around) in around.iter().enumerate() {
+        own[around.unwrap_or(inner)] -= around.map_or(0, |_| all[inner]);
+    }
+    let weights = serde_json::json!({ "own": own, "around": around, "together": [] });
+    let weights = serde_json::from_value(weights).unwrap();
     Arc::new(Judged {
         advice,
         weights: Some(weights),

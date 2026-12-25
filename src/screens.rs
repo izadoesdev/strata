@@ -943,6 +943,86 @@ fn choosing_cleanup_groups_from_the_keyboard() {
 }
 
 #[test]
+fn what_is_inside_something_chosen_goes_with_it() {
+    let (disk, copies, judged) = demo::nested();
+    let home = std::path::Path::new("/Users/sam/Dev/atlas.worktrees");
+    let tree = testing::find(&disk, &home.join("search-rewrite"));
+    let packages = testing::find(&disk, &home.join("search-rewrite/node_modules"));
+    let mut s = Screen::open(380., 700.);
+    s.show(disk.clone(), copies);
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
+    s.page(Cleanup);
+    let press = |s: &mut Screen, id| {
+        s.update(|s, _| {
+            let mut groups = s.cleanup.groups.iter();
+            let holds = |i: &usize| s.judged.advice[*i].id == id;
+            let group = groups.position(|group| group.members.iter().any(holds));
+            let line = |s: &Strata, id| {
+                let mut lines = s.cleanup.visible.iter();
+                lines.position(|line| Some(line.group) == group && line.id == id)
+            };
+            if let Some(header) = line(s, None) {
+                s.disclose(header, true);
+            }
+            s.select(line(s, Some(id)).unwrap(), true, false);
+        });
+    };
+    let total = |s: &Strata| (s.picked.count, s.picked.bytes, s.picked.back);
+    let whole = (1, disk[tree].bytes, Some(disk[tree].bytes));
+    press(&mut s, packages);
+    press(&mut s, tree);
+    assert_eq!(s.read(total), whole);
+    // It can't stay by itself, and the window doesn't look as if it could.
+    press(&mut s, packages);
+    s.read(|s| {
+        assert_eq!((total(s), s.goes_with(packages)), (whole, Some(tree)));
+        assert!(s.goes(packages) && !s.goes(s.disk[tree].parent));
+    });
+    s.keys("cmd-backspace");
+    s.until(|s| matches!(&s.panel, Some(Panel::Confirm(plan)) if plan.items.len() == 1));
+    // Without the worktree, it is as it was before.
+    s.keys("escape");
+    press(&mut s, tree);
+    s.read(|s| {
+        assert_eq!((s.picked.count, s.goes_with(packages)), (1, None));
+        assert_eq!(s.picked.bytes, disk[packages].bytes);
+    });
+
+    // A worktree can be inside another one too.
+    s.page(Worktrees);
+    s.keys("cmd-a");
+    s.read(|s| {
+        let inner = s.rows.iter().filter(|&&id| s.goes_with(id).is_some());
+        assert_eq!((inner.count(), s.picked.ids.len() - s.picked.count), (1, 1));
+        let alone = s.rows.iter().filter(|&&id| s.goes_with(id).is_none());
+        assert_eq!(s.picked.bytes, alone.map(|&id| disk[id].bytes).sum::<u64>());
+    });
+}
+
+#[test]
+fn a_range_starts_at_the_cursor() {
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let mut s = Screen::open(380., 700.);
+    s.show(disk, copies);
+    s.update(|s, cx| s.events([Event::Judged(judged)], cx));
+    // Down to what is in the first group, and past the first one there.
+    s.keys("cmd-3 down right down down shift-down");
+    let group = s.read(|s| s.cleanup.groups[0].clone());
+    assert!(group.count > 3);
+    let members = |s: &Strata, range: std::ops::Range<usize>| {
+        let members = group.members[range].iter();
+        members
+            .map(|&i| s.judged.advice[i].id)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    assert!(s.read(|s| s.picked.ids == members(s, 1..3)));
+    // The line of an open group isn't one more thing in the range.
+    s.keys("shift-up shift-up shift-up");
+    assert!(s.read(|s| s.picked.ids == members(s, 0..2)));
+}
+
+#[test]
 fn inspect_and_choose_without_closing_details() {
     let (disk, copies) = demo::disk();
     let judged = demo::judged(&disk);

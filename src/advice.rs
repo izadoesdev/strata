@@ -21,7 +21,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::ErrorKind,
-    iter::successors,
+    iter::once,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, atomic::AtomicU64},
 };
@@ -173,8 +173,7 @@ impl<'index> Judge<'index> {
         let outside = index.roots.iter().filter_map(outside).collect();
         let mut hidden: HashMap<u32, Vec<u32>> = HashMap::new();
         for &checkout in &index.hidden {
-            let up = |&id: &u32| Some(index[id].parent).filter(|&parent| parent != id);
-            let around = successors(Some(checkout), up);
+            let around = once(checkout).chain(index.above(checkout));
             for made in around.take_while(|&id| !index[id].plain()) {
                 hidden.entry(made).or_default().push(checkout);
             }
@@ -212,16 +211,10 @@ impl<'index> Judge<'index> {
 
         // What is in a worktree goes with it, or by itself when the worktree has to stay. In
         // between, it needs a better reason than the worktree.
-        let trees = advice.iter().map(|tree| (tree.id, tree.verdict));
-        let trees: HashMap<u32, Verdict> = trees.collect();
-        let tree = |mut id: u32| loop {
-            id = index[id].parent;
-            match trees.get(&id) {
-                Some(&verdict) if index[id].what == What::WORKTREE => break Some(verdict),
-                _ if index[id].parent == id => break None,
-                _ => {}
-            }
-        };
+        let trees = advice.iter();
+        let trees = trees.filter(|advice| index[advice.id].what == What::WORKTREE);
+        let trees: HashMap<_, _> = trees.map(|tree| (tree.id, tree.verdict)).collect();
+        let tree = |id: u32| index.above(id).find_map(|id| trees.get(&id).copied());
         let ids = index.suggestions.iter().copied();
         let ids: Vec<_> = ids
             .filter(|&id| worth(id) && tree(id) != Some(Verdict::Safe))
@@ -432,19 +425,11 @@ impl<'index> Judge<'index> {
 
     /// The outermost thing that something is part of, such as the `node_modules` around a package.
     pub fn whole(&self, id: u32) -> Option<u32> {
-        let mut whole = None;
-        let mut inner = id;
-        while self.index[inner].parent != inner {
-            inner = self.index[inner].parent;
-            let what = self.index[inner].what;
-            if what.checkout() {
-                break;
-            }
-            if what.known().is_some() && !what.each() {
-                whole = Some(inner);
-            }
-        }
-        whole
+        let what = |&id: &u32| self.index[id].what;
+        let around = self.index.above(id);
+        let around = around.take_while(|id| !what(id).checkout());
+        let known = around.filter(|id| what(id).known().is_some() && !what(id).each());
+        known.last()
     }
 
     /// The program that uses something right now, if any.
@@ -706,14 +691,13 @@ impl<'index> Judge<'index> {
     }
 
     /// The checkout that something is in, and the id of that or of the part that was scanned.
-    fn around(&self, mut id: u32) -> Option<(PathBuf, u32)> {
-        while self.index[id].parent != id {
-            id = self.index[id].parent;
-            if self.index[id].what.checkout() {
-                return Some((self.index.path(id), id));
-            }
+    fn around(&self, id: u32) -> Option<(PathBuf, u32)> {
+        let mut around = self.index.above(id);
+        if let Some(checkout) = around.find(|&id| self.index[id].what.checkout()) {
+            return Some((self.index.path(checkout), checkout));
         }
-        Some((self.outside.get(&id)?.clone(), id))
+        let root = self.index.root(id);
+        Some((self.outside.get(&root)?.clone(), root))
     }
 
     /// The same, or the folder that something is in when nobody uses Git there.
