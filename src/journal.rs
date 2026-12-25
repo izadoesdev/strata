@@ -41,18 +41,15 @@ impl Journal {
         Some(Self { file })
     }
 
-    pub fn add(&self, items: &[Trashed]) -> io::Result<()> {
-        let mut lines = vec![];
-        for item in items {
-            serde_json::to_writer(&mut lines, item)?;
-            lines.push(b'\n');
-        }
-        let options = File::options()
+    pub fn add(&self, item: &Trashed) -> io::Result<()> {
+        let mut line = serde_json::to_vec(item)?;
+        line.push(b'\n');
+        let file = File::options()
             .append(true)
             .create(true)
             .mode(0o600)
             .open(&self.file);
-        options?.write_all(&lines)
+        file?.write_all(&line)
     }
 
     /// Everything that is still in the Trash, or may be. The last things to go come last.
@@ -225,8 +222,9 @@ mod tests {
         assert!(journal.last().is_empty());
         let [first, second, third] = ["a", "b", "c"].map(|name| trashed(&root, name, 5));
         let first = Trashed { time: 1, ..first };
-        journal.add(std::slice::from_ref(&first)).unwrap();
-        journal.add(&[second.clone(), third.clone()]).unwrap();
+        for item in [&first, &second, &third] {
+            journal.add(item).unwrap();
+        }
         assert_eq!(journal.last(), [second.clone(), third.clone()]);
 
         // Something new is where one of them was.

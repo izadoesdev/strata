@@ -118,28 +118,31 @@ pub fn move_all(listing: &Listing, matches: &Matches, plan: &[u32]) -> Outcome {
 pub fn send(chosen: impl IntoIterator<Item = Chosen>) -> Outcome {
     let mut moved = Outcome::default();
     let mut folders = HashSet::new();
+    let journal = Journal::open();
     let time = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis() as u64;
     for item in chosen {
         match move_item(&item.path, item.device, item.inode) {
             Ok(to) => {
                 let both = [item.path.parent(), to.parent()].into_iter().flatten();
                 folders.extend(both.map(Path::to_owned));
-                moved.done.push(Trashed {
+                let item = Trashed {
                     time,
                     from: item.path,
                     to,
                     inode: item.inode,
                     frees: item.frees,
-                });
+                };
+                // Right away, because someone can stop this before the last one.
+                if let Some(journal) = &journal {
+                    journal.add(&item).ok();
+                }
+                moved.done.push(item);
             }
             Err(reason) => moved.failed.push((item.path, reason)),
         }
     }
     let changes = folders.into_iter().map(|path| Change { path, deep: false });
     moved.changes = changes.collect();
-    if let Some(journal) = Journal::open() {
-        journal.add(&moved.done).ok();
-    }
     moved
 }
 
