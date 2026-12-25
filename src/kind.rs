@@ -49,9 +49,7 @@ impl Kind {
             Other => "Other files",
         }
     }
-}
 
-impl Kind {
     /// The same in one word, to type and for programs.
     pub fn word(self) -> &'static str {
         use Kind::*;
@@ -70,6 +68,27 @@ impl Kind {
             Databases => "databases",
             Logs => "logs",
             Other => "other",
+        }
+    }
+
+    /// Its colour as 0xRRGGBB, in the window and in a terminal.
+    pub fn color(self) -> u32 {
+        use Kind::*;
+        match self {
+            Builds => 0xf19771,
+            Packages => 0x82bcec,
+            Git => 0xdf7c77,
+            Caches => 0x67c7bf,
+            Apps => 0xb297e1,
+            Media => 0xe697b7,
+            Archives => 0xbbcf90,
+            Documents => 0xb0bdd4,
+            Disks => 0x7b96d2,
+            Trash => 0xbd8171,
+            Models => 0xffbc64,
+            Databases => 0x859af1,
+            Logs => 0x86cca1,
+            Other => 0x808593,
         }
     }
 }

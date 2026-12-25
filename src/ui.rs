@@ -95,28 +95,6 @@ impl Page {
     }
 }
 
-impl Kind {
-    pub fn color(self) -> u32 {
-        use Kind::*;
-        match self {
-            Builds => 0xf19771,
-            Packages => 0x82bcec,
-            Git => 0xdf7c77,
-            Caches => 0x67c7bf,
-            Apps => 0xb297e1,
-            Media => 0xe697b7,
-            Archives => 0xbbcf90,
-            Documents => 0xb0bdd4,
-            Disks => 0x7b96d2,
-            Trash => 0xbd8171,
-            Models => GOLD,
-            Databases => 0x859af1,
-            Logs => 0x86cca1,
-            Other => 0x808593,
-        }
-    }
-}
-
 pub fn icon(path: &'static str, side: f32, color: u32) -> Svg {
     svg()
         .path(path)
