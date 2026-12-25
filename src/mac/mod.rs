@@ -213,7 +213,7 @@ pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
         || found.st_flags() & (SF_NOUNLINK | SF_RESTRICTED | SF_FIRMLINK | SF_DATALESS) != 0
         || (found.is_dir() && mount())
     {
-        return Err("This item changed or is protected. Scan again.".into());
+        return Err("It changed since the scan, or macOS protects it.".into());
     }
     objc2::rc::autoreleasepool(|_| {
         let url = |path: &str| {

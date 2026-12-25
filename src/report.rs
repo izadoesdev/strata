@@ -1,16 +1,25 @@
-//! What every command answers. People and programs get the same facts.
+//! What every command answers. People and programs get the same facts, and so does the window.
 use crate::{
-    advice::{Advice, Verdict, installs},
+    advice::{Advice, Judge, Verdict, installer, installs},
+    git,
     history::{Difference, differences},
     index::{Index, Listing, Type},
     journal::{Outcome, Trashed},
-    kind::{KINDS, Kind},
+    kind::{self, KINDS, Kind},
+    known::What,
     mac,
     text::visible,
     weigh::Weights,
 };
 use serde::{Serialize, Serializer};
-use std::path::{Path, PathBuf};
+use std::{
+    fs::Metadata,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+};
+
+/// How much of what is in something says enough about it.
+const INSIDE: usize = 5;
 
 /// Something on the disk.
 #[derive(Clone, Debug, Serialize)]
@@ -425,6 +434,67 @@ pub struct Part {
     #[serde(serialize_with = "path")]
     pub path: PathBuf,
     pub what: Option<&'static str>,
+}
+
+/// Everything about a folder but what comes back.
+pub fn why(listing: &Listing, id: u32) -> Why {
+    let path = listing.path(id);
+    let judge = Judge::new(listing, None);
+    let whole = judge.whole(id);
+    let inside = contents(listing, id, |id| listing[id].bytes > 0);
+    Why {
+        item: Item::new(listing, id),
+        advice: judge.one(whole.unwrap_or(id)),
+        frees: None,
+        part_of: whole.map(|whole| Part {
+            path: visible(&listing.path(whole)),
+            what: listing[whole].what.name(),
+        }),
+        project: path.parent().and_then(git::checkout).map(visible),
+        used_by: judge.used_by(id).map(Into::into),
+        source: None,
+        largest: first(listing, inside, INSIDE).0,
+    }
+}
+
+/// The same for a file. A scan only counts small ones, so this asks the disk.
+pub fn why_file(path: &Path, info: &Metadata) -> Why {
+    let checkout = git::checkout(path);
+    let whole = path.parent().and_then(What::around);
+    let tracked = |checkout: &Path| {
+        let tracked = git::tracked(checkout, &[path.to_owned()]);
+        tracked.is_some_and(|tracked| !tracked.is_empty())
+    };
+    let why = if whole.is_some() {
+        "It is part of something larger, so look at all of that."
+    } else if checkout.is_some_and(tracked) {
+        "Git keeps it."
+    } else {
+        "Only you know whether you still need it."
+    };
+    Why {
+        item: Item {
+            path: visible(path),
+            folder: false,
+            kind: kind::file(path.file_name().unwrap_or_default()),
+            what: installs(path).then_some("Installer"),
+            bytes: info.blocks() * 512,
+            files: 1,
+            changed: info.mtime().try_into().unwrap_or(0),
+            added: mac::added(path).unwrap_or(0),
+            incomplete: false,
+        },
+        advice: installer(0, path).unwrap_or_else(|| Advice::new(0, Verdict::Unknown, why)),
+        frees: None,
+        part_of: whole.map(|(whole, what)| Part {
+            path: visible(whole),
+            what: what.name(),
+        }),
+        project: checkout.map(visible),
+        used_by: None,
+        source: mac::source(path),
+        largest: vec![],
+    }
 }
 
 /// `strata changes`: what takes more or less space than before.

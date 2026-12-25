@@ -1,12 +1,12 @@
 //! Keep the choice independent of the view. Filtering and resizing never change what goes.
 use super::{
     print,
-    report::{self, Item},
     terminal::{Ink::*, Page, dumb},
 };
 use crate::{
     advice::{Advice, Judge, Verdict, safe},
     index::Listing,
+    report::{self, Item},
     text::{bytes, count, place},
     weigh::Weights,
 };
@@ -578,7 +578,7 @@ mod tests {
                 bytes: 16384,
                 files: 1,
                 changed: 0,
-                created: 0,
+                added: 0,
                 incomplete: false,
             });
         }

@@ -611,6 +611,14 @@ impl What {
         Self::at(path, signs)
     }
 
+    /// The outermost thing around something, or itself, that Strata knows by its name.
+    pub fn around(path: &Path) -> Option<(&Path, Self)> {
+        let known = path.ancestors().map(|folder| (folder, Self::of(folder)));
+        known
+            .filter(|(_, what)| what.known().is_some() && !what.each())
+            .last()
+    }
+
     /// What a folder at this path is, going by its name and what is next to it.
     pub fn at(path: &Path, beside: Signs) -> Self {
         let Some(name) = path.file_name().and_then(OsStr::to_str) else {

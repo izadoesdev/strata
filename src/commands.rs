@@ -381,8 +381,8 @@ impl Strata {
     }
 
     pub fn command_text(&self) -> Option<&str> {
-        if let Some(Panel::Details(details)) = &self.panel {
-            return details.advice.tool.or(details.advice.back.as_deref());
+        if let Some(Panel::Details(found)) = &self.panel {
+            return found.advice.tool.or(found.advice.back.as_deref());
         }
         if self.query.page == Skipped {
             return None;

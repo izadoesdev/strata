@@ -134,6 +134,11 @@ pub fn remote(folder: &Path) -> Option<String> {
     Some(url.to_owned())
 }
 
+/// The checkout that something is in, or is.
+pub fn checkout(path: &Path) -> Option<&Path> {
+    path.ancestors().find(|folder| folder.join(".git").exists())
+}
+
 /// The checkout that a worktree belongs to.
 pub fn main_checkout(folder: &Path) -> Option<PathBuf> {
     let git = shared(&admin(folder)?).canonicalize().ok()?;

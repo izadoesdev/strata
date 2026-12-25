@@ -2,10 +2,8 @@
 mod act;
 mod pick;
 mod print;
-mod report;
 mod terminal;
 mod why;
-pub(crate) use why::file;
 
 use crate::{
     advice::{Judge, safe},
@@ -17,11 +15,11 @@ use crate::{
     journal::Journal,
     kind::Kind,
     mac,
+    report::{self, Copies, Duplicates, Rest, Scan},
     scan::{Progress, small_files},
     text::{days_ago, parse_ago, parse_bytes, parse_since},
 };
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueHint};
-use report::{Copies, Duplicates, Rest, Scan};
 use serde::Serialize;
 use std::{
     env,

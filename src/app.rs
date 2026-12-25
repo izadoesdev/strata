@@ -9,11 +9,13 @@ use crate::{
     index::{GONE, Listing, Type},
     journal::{Outcome, Trashed},
     kind::Kind,
-    mac, scan,
+    mac,
+    report::Why,
+    scan,
     text::{days_ago, place},
 };
 use gpui::{prelude::*, *};
-pub use review::{Details, Plan, Receipt};
+pub use review::{Plan, Receipt};
 use std::{
     cmp::Reverse,
     collections::{HashMap, HashSet},
@@ -239,7 +241,7 @@ pub enum Panel {
     Palette,
     Usage,
     Planning,
-    Details(Box<Details>),
+    Details(Box<Why>),
     Looking(PathBuf),
     Confirm(Plan),
     Empty(Vec<Trashed>),

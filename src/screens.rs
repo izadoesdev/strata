@@ -191,7 +191,7 @@ fn every_page() {
                     .find(|a| a.id == found.advice.id)
                     .unwrap()
                     .clone();
-                found.back = disk[found.advice.id].bytes;
+                found.frees = Some(disk[found.advice.id].bytes);
             }
         });
         s.save(if height == 348. { "short-why" } else { "why" });
@@ -279,7 +279,7 @@ fn every_page() {
                     ),
                     (
                         "/Users/sam/Documents/Launch/launch-assets.zip".into(),
-                        "This item changed or is protected. Scan again.".into(),
+                        "It changed since the scan, or macOS protects it.".into(),
                     ),
                 ],
                 ..Default::default()
@@ -730,7 +730,7 @@ fn small_files_in_an_open_folder() {
     s.show(before.clone(), Arc::default());
     s.page(Folder(0));
     s.keys("down cmd-i");
-    s.until(|s| matches!(&s.panel, Some(Panel::Details(details)) if details.path == root.join("letter")));
+    s.until(|s| matches!(&s.panel, Some(Panel::Details(found)) if found.item.path == root.join("letter")));
     s.keys("escape");
     fs::write(root.join("note"), b"two").unwrap();
     let after = scan();

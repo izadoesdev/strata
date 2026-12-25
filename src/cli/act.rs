@@ -3,10 +3,10 @@
 use super::{Filter, How, look, pick, print, show, why::examine};
 use crate::{
     advice::{Judge, Verdict, enough, safe},
-    cli::report::{self, Acted},
     engine::Matches,
     journal::{Journal, Outcome, Trashed},
     mac,
+    report::{self, Acted},
     text::{parse_bytes, place},
     trash,
     weigh::weigh,

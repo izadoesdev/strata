@@ -1,13 +1,11 @@
 //! Terminal answers. Keep the path last so pipes can read the same columns at any width.
-use super::{
-    report::{
-        Acted, Changes, Clean, Duplicates, Item, List, Overview, Projects, Rest, Scan, Usage, Why,
-    },
-    terminal::{Ink::*, Page, dumb},
-};
+use super::terminal::{Ink::*, Page, dumb};
 use crate::{
     advice::{Advice, Verdict},
     journal::Trashed,
+    report::{
+        Acted, Changes, Clean, Duplicates, Item, List, Overview, Projects, Rest, Scan, Usage, Why,
+    },
     text::{age, bytes, count, when},
 };
 use std::{
@@ -434,10 +432,10 @@ pub fn why(answer: &Why, out: &mut dyn Write) -> io::Result<()> {
     page.row()
         .add(Quiet, "  Changed      ")
         .text(age(item.changed));
-    if item.created != 0 {
+    if item.added != 0 {
         page.row()
-            .add(Quiet, "  Created      ")
-            .text(age(item.created));
+            .add(Quiet, "  Added        ")
+            .text(age(item.added));
     }
     if !answer.largest.is_empty() {
         page.row();
@@ -452,7 +450,7 @@ pub fn changes(answer: &Changes, out: &mut dyn Write) -> io::Result<()> {
     let label = if since.remembered {
         "since"
     } else {
-        "created since"
+        "added since"
     };
     let start = if since.since > crate::text::days_ago(1) {
         age(since.since).to_lowercase()
@@ -611,7 +609,7 @@ pub fn agreed(question: &str) -> io::Result<bool> {
 
 #[test]
 fn a_whole_disk_fits_in_narrow_and_wide_terminals() {
-    use crate::{cli::report, demo, index::Listing};
+    use crate::{demo, index::Listing, report};
     use unicode_width::UnicodeWidthStr;
 
     let listing = Listing::new(demo::disk().0);

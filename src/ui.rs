@@ -1,8 +1,9 @@
 use crate::{
-    app::{Details, Page, Panel, Strata},
+    app::{Page, Panel, Strata},
     commands::{Cmd, Cmd::*},
     kind::Kind,
-    text::{bytes, place, usage_note},
+    report::Why,
+    text::{age, bytes, place, usage_note},
 };
 use gpui::{prelude::*, *};
 use std::borrow::Cow;
@@ -336,41 +337,30 @@ impl Strata {
             .when(items > 0, |d| d.child(choices))
     }
 
-    fn explanation(
-        &self,
-        details: &Details,
-        size: Size<Pixels>,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let advice = &details.advice;
-        let mut facts = vec![
-            ("Location", place(&details.path)),
-            (advice.verdict.name(), advice.why.clone()),
+    fn explanation(&self, found: &Why, size: Size<Pixels>, cx: &Context<Self>) -> Stateful<Div> {
+        let (item, advice) = (&found.item, &found.advice);
+        let back = |n| format!("{} after you empty the Trash", bytes(n));
+        // In the same order as `strata why`.
+        let facts = [
+            ("Location", Some(place(&item.path))),
+            (advice.verdict.name(), Some(advice.why.clone())),
+            ("Comes back", found.frees.map(back)),
+            ("Clean with", advice.tool.map(Into::into)),
+            ("Get it back", advice.back.clone()),
+            ("In use by", found.used_by.clone()),
+            (
+                "Part of",
+                found.part_of.as_ref().map(|part| place(&part.path)),
+            ),
+            ("Project", found.project.as_deref().map(place)),
+            ("Download", found.source.clone()),
+            ("Changed", Some(age(item.changed))),
         ];
-        if let Some(path) = &details.part_of {
-            facts.push(("Part of", place(path)));
-        }
-        if let Some(path) = &details.project {
-            facts.push(("Project", place(path)));
-        }
-        facts.push((
-            "In use by",
-            details
-                .used_by
-                .clone()
-                .unwrap_or_else(|| "No app found".into()),
-        ));
-        facts.push((
-            "Comes back",
-            format!("{} after you empty the Trash", bytes(details.back)),
-        ));
-        if let Some(command) = advice.tool {
-            facts.push(("Clean with", command.into()));
-        }
-        if let Some(command) = &advice.back {
-            facts.push(("Get it back", command.clone()));
-        }
-        let label = format!("What is this? {}", details.what);
+        let facts = facts
+            .into_iter()
+            .filter_map(|(name, text)| Some((name, text?)));
+        let what = item.what.unwrap_or(item.kind.name());
+        let label = format!("What is this? {what}");
         panel()
             .id("details")
             .role(Role::Dialog)
@@ -383,7 +373,7 @@ impl Strata {
                 line()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(details.what.clone()),
+                    .child(what),
             )
             .child(
                 col()
@@ -392,7 +382,7 @@ impl Strata {
                     .overflow_y_scroll()
                     .track_scroll(&self.detail_scroll)
                     .gap(px(11.))
-                    .children(facts.into_iter().enumerate().map(|(i, (name, text))| {
+                    .children(facts.enumerate().map(|(i, (name, text))| {
                         row()
                             .id(("fact", i))
                             .role(Role::Label)
@@ -447,8 +437,8 @@ impl Strata {
             );
         match state {
             Panel::Menu(_, at) => return Some(shade.child(self.options(Some(*at), size, cx))),
-            Panel::Details(details) => {
-                return Some(shade.child(self.explanation(details, size, cx)));
+            Panel::Details(found) => {
+                return Some(shade.child(self.explanation(found, size, cx)));
             }
             Panel::Palette => return Some(shade.child(self.options(None, size, cx))),
             _ => {}

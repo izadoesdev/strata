@@ -1,10 +1,11 @@
 //! Looking up a path, weighing a selection and changing files all run off the window thread.
 use super::{Page, Panel, Strata};
 use crate::{
-    advice::{Advice, Judge},
+    advice::Judge,
     engine::{Judged, Order},
     index::Listing,
     journal::{Journal, Outcome, Trashed},
+    report::{self, Why},
     text::{bytes, place},
     trash,
     weigh::{Weights, weigh},
@@ -16,61 +17,20 @@ use std::{
     sync::{Arc, atomic::AtomicU64},
 };
 
-pub struct Details {
-    pub path: PathBuf,
-    pub what: String,
-    pub advice: Advice,
-    pub project: Option<PathBuf>,
-    pub used_by: Option<String>,
-    pub part_of: Option<PathBuf>,
-    pub back: u64,
-}
-
-impl Details {
-    fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result<Self, String> {
-        let node = &disk[id];
-        let mut what = node.what.name().unwrap_or(node.kind.name());
-        let (advice, project, used_by, part_of) = if node.dir() {
-            let judge = Judge::new(disk, None);
-            let whole = judge.whole(id);
-            (
-                judge.one(whole.unwrap_or(id)),
-                judge.around(id).map(|id| disk.path(id)),
-                judge.used_by(id).map(str::to_owned),
-                whole.map(|id| disk.path(id)),
-            )
-        } else {
-            let info = path
-                .symlink_metadata()
-                .map_err(|e| format!("{} · {e}", place(&path)))?;
-            let checkout = path
-                .ancestors()
-                .skip(1)
-                .find(|folder| folder.join(".git").exists());
-            let file = crate::cli::file(&path, &info, checkout);
-            what = file.item.what.unwrap_or(what);
-            (
-                file.advice,
-                file.project,
-                file.used_by,
-                file.part_of.map(|part| part.path),
-            )
-        };
-        let back = measured.unwrap_or_else(|| {
-            let paths = std::slice::from_ref(&path);
-            let weights = weigh(paths, &AtomicU64::default(), &|| false);
-            weights.unwrap_or_default().back(|_| true)
-        });
-        Ok(Self {
-            path,
-            what: what.into(),
-            advice,
-            project,
-            used_by,
-            part_of,
-            back,
-        })
-    }
+/// Everything about one thing, with what comes back.
+fn look(disk: &Listing, id: u32, path: PathBuf, measured: Option<u64>) -> Result<Why, String> {
+    let mut found = if disk[id].dir() {
+        report::why(disk, id)
+    } else {
+        let info = path.symlink_metadata();
+        let info = info.map_err(|e| format!("{} · {e}", place(&path)))?;
+        report::why_file(&path, &info)
+    };
+    found.frees = measured.or_else(|| {
+        let weights = weigh(&[path], &AtomicU64::default(), &|| false);
+        weights.map(|weights| weights.back(|_| true))
+    });
+    Ok(found)
 }
 
 pub struct Plan {
@@ -170,8 +130,8 @@ impl Strata {
         self.inspect(
             Panel::Looking(path.clone()),
             move || {
-                Details::look(&disk, id, path, measured)
-                    .map(|details| Panel::Details(Box::new(details)))
+                let found = look(&disk, id, path, measured)?;
+                Ok(Panel::Details(Box::new(found)))
             },
             cx,
         );

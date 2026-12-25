@@ -72,7 +72,7 @@ pub fn name(root: &Path, inode: u64) -> Option<PathBuf> {
 pub fn trash(path: &Path, device: u32, inode: u64) -> Result<PathBuf, String> {
     let found = path.symlink_metadata().map_err(|e| e.to_string())?;
     if found.dev() as u32 != device || found.ino() != inode {
-        return Err("This item changed or is protected. Scan again.".into());
+        return Err("It changed since the scan, or macOS protects it.".into());
     }
     let trash = std::env::home_dir().ok_or("No home folder")?.join(".Trash");
     let mut to = trash.join(path.file_name().ok_or("No name")?);

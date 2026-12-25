@@ -1,6 +1,6 @@
 //! A single list, with controls that stay in place when a scan starts or ends.
 use crate::{
-    advice::{Verdict, installer},
+    advice::{Verdict, installs},
     app::{
         Page::{self, *},
         Sort, Strata,
@@ -724,7 +724,7 @@ impl Strata {
             let what = n
                 .what
                 .name()
-                .or_else(|| installer(&path).then_some("Installer"))
+                .or_else(|| installs(&path).then_some("Installer"))
                 .unwrap_or(n.kind.name());
             let amount = self.alone(id).map_or_else(
                 || format!("{size} on disk"),

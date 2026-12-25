@@ -1,28 +1,19 @@
 //! Looks closely at one thing: what it is, what needs it, and what would happen without it.
-use super::{How, look};
+use super::{How, look, print};
 use crate::{
-    advice::{Advice, Judge, Verdict, installer, installs},
-    cli::{
-        print,
-        report::{Item, Part, Why, contents},
-    },
-    git, kind,
+    git,
+    index::Listing,
     known::What,
-    mac,
-    text::visible,
+    report::{self, Why},
     trash::Chosen,
     weigh::weigh,
 };
 use std::{
-    fs::Metadata,
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::AtomicU64,
 };
-
-/// How much of what is inside something says enough about it.
-const INSIDE: usize = 5;
 
 pub fn why(path: &Path, how: &How) -> io::Result<()> {
     let (mut found, chosen) = examine(path, how)?;
@@ -37,18 +28,16 @@ pub fn why(path: &Path, how: &How) -> io::Result<()> {
 pub fn examine(path: &Path, how: &How) -> io::Result<(Why, Chosen)> {
     let path = own(path)?;
     let info = path.symlink_metadata()?;
-    let checkout = path.ancestors().skip(usize::from(info.is_file()));
-    let checkout = checkout.clone().find(|folder| folder.join(".git").exists());
+    let why = if info.is_dir() {
+        folder(&path, how)?
+    } else {
+        report::why_file(&path, &info)
+    };
     let chosen = Chosen {
-        path: path.clone(),
+        path,
         device: info.dev() as u32,
         inode: info.ino(),
         frees: 0,
-    };
-    let why = if info.is_dir() {
-        folder(&path, checkout, how)?
-    } else {
-        file(&path, &info, checkout)
     };
     Ok((why, chosen))
 }
@@ -70,17 +59,9 @@ fn own(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// The outermost thing that Strata knows with this in it, going by names.
-fn whole(path: &Path) -> Option<(&Path, What)> {
-    let known = path.ancestors().map(|folder| (folder, What::of(folder)));
-    known
-        .filter(|(_, what)| what.known().is_some() && !what.each())
-        .last()
-}
-
-fn folder(path: &Path, checkout: Option<&Path>, how: &How) -> io::Result<Why> {
+fn folder(path: &Path, how: &How) -> io::Result<Why> {
     // What is around it can say what it is, and who needs it.
-    let around = match (checkout, whole(path)) {
+    let around = match (git::checkout(path), What::around(path)) {
         (Some(checkout), _) => checkout,
         (None, Some((whole, what))) if what.known().is_some_and(|known| known.project) => {
             whole.parent().unwrap_or(whole)
@@ -88,74 +69,14 @@ fn folder(path: &Path, checkout: Option<&Path>, how: &How) -> io::Result<Why> {
         (None, Some((whole, _))) => whole,
         (None, None) => path,
     };
-    let mut listing = look(&[around.to_owned()], how, None)?;
-    let find = |listing: &crate::index::Listing| {
+    let listing = look(&[around.to_owned()], how, None)?;
+    let find = |listing: &Listing| {
         let found = listing.locate(path).filter(|&(_, exact)| exact);
         found.map(|(id, _)| id)
     };
-    let id = match find(&listing) {
-        Some(id) => id,
-        None => {
-            listing = look(&[path.to_owned()], how, None)?;
-            listing.roots[0]
-        }
-    };
-    let judge = Judge::new(&listing, None);
-    let whole = judge.whole(id);
-    let mut largest = contents(&listing, id, |id| listing[id].bytes > 0);
-    largest.truncate(INSIDE);
-    Ok(Why {
-        item: Item::new(&listing, id),
-        advice: judge.one(whole.unwrap_or(id)),
-        frees: None,
-        part_of: whole.map(|whole| Part {
-            path: visible(&listing.path(whole)),
-            what: listing[whole].what.name(),
-        }),
-        project: checkout.filter(|&checkout| checkout != path).map(visible),
-        used_by: judge.used_by(id).map(Into::into),
-        source: None,
-        largest: largest
-            .into_iter()
-            .map(|id| Item::new(&listing, id))
-            .collect(),
-    })
-}
-
-pub(crate) fn file(path: &Path, info: &Metadata, checkout: Option<&Path>) -> Why {
-    let whole = whole(path.parent().unwrap_or(path));
-    let tracked = |checkout: &Path| {
-        let tracked = git::tracked(checkout, &[path.to_owned()]);
-        tracked.is_some_and(|tracked| !tracked.is_empty())
-    };
-    let why = if whole.is_some() {
-        "It is part of something larger, so look at all of that."
-    } else if checkout.is_some_and(tracked) {
-        "Git keeps it."
-    } else {
-        "Only you know whether you still need it."
-    };
-    Why {
-        item: Item {
-            path: visible(path),
-            folder: false,
-            kind: kind::file(path.file_name().unwrap_or_default()),
-            what: installs(path).then_some("Installer"),
-            bytes: info.blocks() * 512,
-            files: 1,
-            changed: info.mtime().try_into().unwrap_or(0),
-            added: mac::added(path).unwrap_or(0),
-            incomplete: false,
-        },
-        advice: installer(0, path).unwrap_or_else(|| Advice::new(0, Verdict::Unknown, why)),
-        frees: None,
-        part_of: whole.map(|(whole, what)| Part {
-            path: visible(whole),
-            what: what.name(),
-        }),
-        project: checkout.map(visible),
-        used_by: None,
-        source: mac::source(path),
-        largest: vec![],
+    if let Some(id) = find(&listing) {
+        return Ok(report::why(&listing, id));
     }
+    let listing = look(&[path.to_owned()], how, None)?;
+    Ok(report::why(&listing, listing.roots[0]))
 }
