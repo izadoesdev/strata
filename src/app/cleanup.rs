@@ -16,7 +16,7 @@ pub struct Cleanup {
 }
 
 impl Query {
-    pub(super) fn groups(&self, disk: &Listing, judged: &Judged, rows: &[u32]) -> Vec<Group> {
+    fn groups(&self, disk: &Listing, judged: &Judged, rows: &[u32]) -> Vec<Group> {
         let mut groups = vec![];
         if matches!(self.page, Page::Cleanup | Page::Overview) {
             let shown = (self.page == Page::Cleanup && self.filtered())
@@ -38,46 +38,45 @@ impl Query {
 }
 
 impl Strata {
-    pub(super) fn set_groups(&mut self, groups: Vec<Group>, changed: bool, cursor: Option<u32>) {
-        self.cleanup.groups = groups;
-        if self.query.page == Page::Cleanup {
-            self.outline();
-            if changed {
-                self.picked.cursor = cursor.and_then(|id| {
-                    self.cleanup
-                        .visible
-                        .iter()
-                        .position(|line| line.id == Some(id))
-                });
-                self.picked.anchor = self.picked.cursor;
-            }
-            let list = &self.scroll.list;
-            if list.item_count() != self.item_count() {
-                let top = list.logical_scroll_top();
-                list.reset(self.item_count());
-                list.scroll_to(top);
-            } else {
-                list.remeasure();
-            }
+    /// Puts what could go in groups again, on the pages that show them.
+    pub(super) fn regroup(&mut self) {
+        self.cleanup.groups = self.query.groups(&self.disk, &self.judged, &self.rows);
+        if self.query.page != Page::Cleanup {
+            return;
+        }
+        self.outline();
+        let list = &self.scroll.list;
+        if list.item_count() != self.item_count() {
+            let top = list.logical_scroll_top();
+            list.reset(self.item_count());
+            list.scroll_to(top);
+        } else {
+            list.remeasure();
+        }
+    }
 
-            if std::mem::take(&mut self.review_safe) {
-                self.select_all(None);
+    /// Goes to what someone came to this page for, now that it is there.
+    pub(super) fn arrive(&mut self) {
+        if self.query.page != Page::Cleanup {
+            return;
+        }
+        if std::mem::take(&mut self.review_safe) {
+            self.select_all(None);
+        }
+        if let Some((verdict, sort)) = self.show_group.take()
+            && let Some(i) = self.cleanup.visible.iter().position(|r| {
+                let g = &self.cleanup.groups[r.group];
+                g.verdict == verdict && g.sort == sort
+            })
+        {
+            self.point(i);
+            if self.cleanup.visible[i].id.is_none() {
+                self.disclose(i, true);
             }
-            if let Some((verdict, sort)) = self.show_group.take()
-                && let Some(i) = self.cleanup.visible.iter().position(|r| {
-                    let g = &self.cleanup.groups[r.group];
-                    g.verdict == verdict && g.sort == sort
-                })
-            {
-                self.point(i);
-                if self.cleanup.visible[i].id.is_none() {
-                    self.disclose(i, true);
-                }
-                self.scroll.list.scroll_to(ListOffset {
-                    item_ix: i,
-                    offset_in_item: px(0.),
-                });
-            }
+            self.scroll.list.scroll_to(ListOffset {
+                item_ix: i,
+                offset_in_item: px(0.),
+            });
         }
     }
 

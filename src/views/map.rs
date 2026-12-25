@@ -1,17 +1,34 @@
 //! Split the longer edge near half the bytes, keeping large neighbours together.
 use super::*;
 use crate::{
+    app::remap,
     index::{Index, Listing},
     kind::{KINDS, Kind},
 };
-use std::cmp::Reverse;
+use std::{cmp::Reverse, collections::HashMap};
 
 #[derive(Default)]
 pub(crate) struct Map {
-    tiles: Vec<(Option<u32>, u64)>,
-    inside: Vec<(Option<u32>, u64)>,
-    pub safe: std::collections::HashMap<u32, u64>,
-    pub could: std::collections::HashMap<u32, u64>,
+    tiles: Vec<Tile>,
+    pub safe: HashMap<u32, u64>,
+    pub could: HashMap<u32, u64>,
+}
+
+struct Tile {
+    /// `None` for everything that is too small for a tile of its own.
+    id: Option<u32>,
+    bytes: u64,
+    kind: Kind,
+    inside: Vec<Tile>,
+}
+
+impl Tile {
+    fn follow(tiles: &mut Vec<Self>, now: &impl Fn(u32) -> Option<u32>) {
+        tiles.retain_mut(|tile| {
+            Self::follow(&mut tile.inside, now);
+            tile.id.as_mut().is_none_or(|id| remap(id, now))
+        });
+    }
 }
 
 impl Map {
@@ -48,12 +65,12 @@ impl Map {
         kinds
     }
 
-    pub fn new(disk: &Listing, rows: &[u32], total: u64) -> Self {
-        let tiles = Self::largest(disk, rows.to_vec(), total);
-        let mut inside = vec![];
+    pub fn new(disk: &Listing, kinds: &[Kind], rows: &[u32], total: u64) -> Self {
+        let mut tiles = Self::largest(disk, kinds, rows.to_vec(), total);
         // A disk is often almost entirely Users, then one home folder.
-        if let Some(&(Some(mut id), size)) = tiles.first()
-            && size > total / 2
+        if let Some(tile) = tiles.first_mut()
+            && let Some(mut id) = tile.id
+            && tile.bytes > total / 2
         {
             while disk[id].dir() && disk[id].what.name().is_none() {
                 let mut children = disk[id]
@@ -62,8 +79,8 @@ impl Map {
                     .peekable();
                 let Some(first) = children.next() else { break };
                 if children.peek().is_some() {
-                    inside =
-                        Self::largest(disk, std::iter::once(first).chain(children).collect(), size);
+                    let children = std::iter::once(first).chain(children).collect();
+                    tile.inside = Self::largest(disk, kinds, children, tile.bytes);
                     break;
                 }
                 id = first;
@@ -71,12 +88,20 @@ impl Map {
         }
         Self {
             tiles,
-            inside,
             ..Default::default()
         }
     }
 
-    fn largest(disk: &Listing, mut largest: Vec<u32>, total: u64) -> Vec<(Option<u32>, u64)> {
+    /// The same with everything where it is now, until there is a new one.
+    pub fn follow(&mut self, now: &impl Fn(u32) -> Option<u32>) {
+        Tile::follow(&mut self.tiles, now);
+        for back in [&mut self.safe, &mut self.could] {
+            let known = std::mem::take(back).into_iter();
+            *back = known.filter_map(|(id, n)| Some((now(id)?, n))).collect();
+        }
+    }
+
+    fn largest(disk: &Listing, kinds: &[Kind], mut largest: Vec<u32>, total: u64) -> Vec<Tile> {
         // Smaller neighbours share a tile. Keep the map independent of the table sort.
         if largest.len() > 24 {
             largest.select_nth_unstable_by_key(24, |&id| disk[id].rank());
@@ -90,11 +115,22 @@ impl Map {
             if n == 0 || n < total / 160 {
                 break;
             }
-            tiles.push((Some(id), n));
+            tiles.push(Tile {
+                id: Some(id),
+                bytes: n,
+                // Small files are only read when someone opens their folder.
+                kind: *kinds.get(id as usize).unwrap_or(&disk[id].kind),
+                inside: vec![],
+            });
             rest = rest.saturating_sub(n);
         }
         if rest > 0 {
-            tiles.push((None, rest));
+            tiles.push(Tile {
+                id: None,
+                bytes: rest,
+                kind: Kind::Other,
+                inside: vec![],
+            });
         }
         tiles
     }
@@ -108,18 +144,18 @@ struct Rect {
     h: f32,
 }
 
-fn layout(tiles: &[(Option<u32>, u64)], area: Rect, draw: &mut impl FnMut(Option<u32>, u64, Rect)) {
-    if let [(id, n)] = tiles {
-        return draw(*id, *n, area);
+fn layout<'a>(tiles: &'a [Tile], area: Rect, draw: &mut impl FnMut(&'a Tile, Rect)) {
+    if let [tile] = tiles {
+        return draw(tile, area);
     }
     if tiles.is_empty() {
         return;
     }
-    let total = tiles.iter().map(|(_, n)| n).sum::<u64>();
-    let mut part = tiles[0].1;
+    let total = tiles.iter().map(|tile| tile.bytes).sum::<u64>();
+    let mut part = tiles[0].bytes;
     let mut i = 1;
-    while i + 1 < tiles.len() && part + tiles[i].1 / 2 < total / 2 {
-        part += tiles[i].1;
+    while i + 1 < tiles.len() && part + tiles[i].bytes / 2 < total / 2 {
+        part += tiles[i].bytes;
         i += 1;
     }
     let ratio = part as f32 / total as f32;
@@ -559,28 +595,29 @@ impl Strata {
         };
         let mut boxes = Vec::new();
         let mut expanded = false;
-        layout(&self.map.tiles, bounds, &mut |id, n, r| {
-            if boxes.is_empty() && !self.map.inside.is_empty() && r.h > 85. && r.w > 180. {
+        layout(&self.map.tiles, bounds, &mut |tile, r| {
+            if !tile.inside.is_empty() && r.h > 85. && r.w > 180. {
                 expanded = true;
-                boxes.push((id, n, Rect { h: 30., ..r }, None));
+                boxes.push((tile, Rect { h: 30., ..r }, None));
                 layout(
-                    &self.map.inside,
+                    &tile.inside,
                     Rect {
                         y: 30.,
                         h: r.h - 30.,
                         ..r
                     },
-                    &mut |child, n, area| boxes.push((child, n, area, id)),
+                    &mut |child, area| boxes.push((child, area, tile.id)),
                 );
             } else {
-                boxes.push((id, n, r, None));
+                boxes.push((tile, r, None));
             }
         });
         let mut cells = Vec::new();
-        for (id, n, r, parent) in boxes {
+        for (tile, r, parent) in boxes {
             if r.w <= 4. || r.h <= 4. {
                 continue;
             }
+            let (id, n, kind) = (tile.id, tile.bytes, tile.kind);
             let name = id.map_or_else(|| "Other files".into(), |id| familiar(&self.disk, id));
             let nested = cells.is_empty() && expanded;
             let path = match (id.or(parent), self.query.page) {
@@ -593,13 +630,6 @@ impl Strata {
                     .join(", "),
             };
             let label = format!("{name} · {path} · {}", bytes(n));
-            let kind = id.map_or(Kind::Other, |id| {
-                self.kinds
-                    .get()
-                    .and_then(|v| v.get(id as usize))
-                    .copied()
-                    .unwrap_or(self.disk[id].kind)
-            });
             let pad = if r.w > 110. && r.h > 56. { 9. } else { 5. };
             let available = r.w - 3. - 2. * pad;
             let height = r.h - 3. - 2. * pad;
@@ -626,7 +656,7 @@ impl Strata {
             let mut fill = rgb(kind.color());
             fill.a = if id.is_none() {
                 0.14
-            } else if kind == crate::kind::Kind::Other {
+            } else if kind == Kind::Other {
                 [0.29, 0.38, 0.23, 0.32][cells.len() % 4]
             } else {
                 0.3

@@ -376,6 +376,8 @@ impl Strata {
     pub fn refilter(&mut self, cx: &mut Context<Self>) {
         self.picked = Default::default();
         self.scroll = Default::default();
+        // Without a filter, there can be more than what matched the last one.
+        self.known &= self.query.filtered();
         self.rebuild(cx);
     }
 

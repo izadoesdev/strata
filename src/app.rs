@@ -222,7 +222,17 @@ impl Query {
     }
 }
 
-fn remap(id: &mut u32, now: &impl Fn(u32) -> Option<u32>) -> bool {
+/// The row of each change. Small files don't have one, so theirs is the folder around them.
+fn changed(disk: &Listing, changes: &[Difference]) -> Vec<u32> {
+    let row = |change: &Difference| match change.id {
+        Some(id) if disk[id].ty == Type::Small => disk[id].parent,
+        Some(id) => id,
+        None => GONE,
+    };
+    changes.iter().map(row).collect()
+}
+
+pub(crate) fn remap(id: &mut u32, now: &impl Fn(u32) -> Option<u32>) -> bool {
     if let Some(next) = now(*id) {
         *id = next;
         true
@@ -251,6 +261,14 @@ impl Selection {
             self.ids.remove(&id);
         }
     }
+}
+
+/// What a line of a page is about, to find it again once the page has changed.
+#[derive(PartialEq)]
+enum Line {
+    Id(u32),
+    Path(PathBuf),
+    Group(Verdict, report::Sort),
 }
 
 pub enum Panel {
@@ -314,6 +332,8 @@ pub struct Strata {
     pub field: TextField,
     pub search: TextField,
     pub work: Option<Task<()>>,
+    /// Someone already looked for rows, so none of them means that there is nothing.
+    pub known: bool,
     pub operation: Option<Task<()>>,
     pub threshold: u64,
     pub review: Option<u64>,
@@ -430,25 +450,26 @@ impl Strata {
                     matches,
                     judged,
                 } => {
-                    let before = self.disk.index.clone();
-                    let empty = index.is_empty();
-                    let map = Arc::make_mut(&mut self.disk).update(index, moved);
-                    self.follow(
-                        &before,
-                        matches,
-                        true,
-                        |id| if empty { None } else { map(id) },
-                    );
-                    self.map = Default::default();
+                    self.stay(|s| {
+                        let before = s.disk.index.clone();
+                        let empty = index.is_empty();
+                        let map = Arc::make_mut(&mut s.disk).update(index, moved);
+                        let now = move |id| if empty { None } else { map(id) };
+                        s.follow(&before, matches, true, &now);
+                        s.set_judged(judged);
+                        now
+                    });
                     self.kinds = Default::default();
                     self.recent_task = None;
-                    self.set_judged(judged);
                     self.failure = None;
                     rebuild = true;
                 }
                 Event::Matches(matches) => {
-                    let before = self.disk.index.clone();
-                    self.follow(&before, matches, false, Some);
+                    self.stay(|s| {
+                        let before = s.disk.index.clone();
+                        s.follow(&before, matches, false, &Some);
+                        Some
+                    });
                     rebuild |= matches!(self.query.page, Page::Group(_) | Page::Duplicates);
                 }
                 Event::Judged(judged) => {
@@ -460,11 +481,14 @@ impl Strata {
                                 .advice(a.id)
                                 .is_none_or(|old| old.verdict != a.verdict || old.tool != a.tool)
                     });
-                    if changed {
-                        self.picked = Default::default();
-                        self.cancel_plan();
-                    }
-                    self.set_judged(judged);
+                    self.stay(|s| {
+                        if changed {
+                            s.picked = Default::default();
+                            s.cancel_plan();
+                        }
+                        s.set_judged(judged);
+                        Some
+                    });
                     rebuild |= self.query.page == Page::Cleanup || self.query.page.mapped();
                 }
                 Event::Status(status) => {
@@ -523,58 +547,83 @@ impl Strata {
         }
     }
 
+    /// What this line of the page is about.
+    fn line(&self, i: usize) -> Option<Line> {
+        let row = self.rows.get(i).copied();
+        Some(match self.query.page {
+            Page::Cleanup => {
+                let line = self.cleanup.visible.get(i)?;
+                let group = &self.cleanup.groups[line.group];
+                let header = || Line::Group(group.verdict, group.sort.clone());
+                line.id.map_or_else(header, Line::Id)
+            }
+            Page::Changes => Line::Path(self.changes.get(i)?.path.clone()),
+            Page::Skipped => Line::Path(self.disk.errors[row? as usize].0.clone()),
+            _ => Line::Id(row?),
+        })
+    }
+
+    /// Changes the page without losing the line that someone is at. `change` returns where an id
+    /// from before is now.
+    fn stay<F: Fn(u32) -> Option<u32>>(&mut self, change: impl FnOnce(&mut Self) -> F) {
+        let before = [self.picked.cursor, self.picked.anchor].map(|i| self.line(i?));
+        let now = change(self);
+        let [cursor, anchor] = before.map(|line| {
+            let line = match line? {
+                Line::Id(id) => Line::Id(now(id)?),
+                line => line,
+            };
+            (0..self.item_count()).find(|&i| self.line(i).as_ref() == Some(&line))
+        });
+        self.picked.cursor = cursor;
+        self.picked.anchor = anchor;
+    }
+
+    /// Keeps what is on the page until there is something newer. That takes a while, and nothing
+    /// may blink in the meantime.
     fn follow(
         &mut self,
         before: &crate::index::Index,
         matches: Arc<Matches>,
         files_changed: bool,
-        now: impl Fn(u32) -> Option<u32>,
+        now: &impl Fn(u32) -> Option<u32>,
     ) {
+        use Page::*;
         self.cancel_plan();
         let prior = self.query.page;
         for q in std::iter::once(&mut self.query).chain(self.history.iter_mut().map(|(q, _)| q)) {
-            q.follow(before, &self.copies, &matches, &now);
+            q.follow(before, &self.copies, &matches, now);
         }
-        if !files_changed && !matches!(prior, Page::Duplicates | Page::Group(_)) {
+        if !files_changed && !matches!(prior, Duplicates | Group(_)) {
             self.copies = matches;
             return;
         }
-        self.newest = None;
-        if matches!(prior, Page::Skipped | Page::Changes)
-            || matches!(
-                (prior, self.query.page),
-                (Page::Group(_), Page::Duplicates) | (Page::Folder(_), Page::Browse)
-            )
-        {
-            self.rows = Arc::default();
-            self.picked = Default::default();
-        } else {
-            let mut next = Selection::default();
-            next.ids.reserve(self.picked.ids.len());
-            let mut pos = 0;
-            let mut index = 0;
-            Arc::make_mut(&mut self.rows).retain_mut(|id| {
-                let i = index;
-                index += 1;
-                let chosen = !self.picked.ids.is_empty() && self.picked.ids.contains(id);
-                if !remap(id, &now) || prior == Page::Duplicates && !matches.groups.contains_key(id)
-                {
-                    return false;
+        let left = match prior {
+            Folder(id) => now(id).is_none(),
+            Group(_) => self.query.page == Duplicates,
+            _ => false,
+        };
+        self.newest = self.newest.and_then(now);
+        self.map.follow(now);
+        match prior {
+            // What was open is gone, so this is another page.
+            _ if left => self.reset(self.query.clone(), Default::default()),
+            Changes => {
+                for change in &mut self.changes {
+                    change.id = change.id.and_then(now);
                 }
-                if chosen {
-                    next.set(*id, true);
-                }
-                if self.picked.cursor == Some(i) {
-                    next.cursor = Some(pos);
-                }
-                if self.picked.anchor == Some(i) {
-                    next.anchor = Some(pos);
-                }
-                pos += 1;
-                true
-            });
-            self.picked = next;
-            self.update_total();
+                self.rows = Arc::new(changed(&self.disk, &self.changes));
+            }
+            Skipped => {
+                self.rows = Arc::new(self.query.rows(&self.disk, &matches, &self.judged));
+            }
+            _ => {
+                let copied = |id: &u32| prior != Duplicates || matches.groups.contains_key(id);
+                Arc::make_mut(&mut self.rows).retain_mut(|id| remap(id, now) && copied(id));
+                let chosen = std::mem::take(&mut self.picked.ids).into_iter();
+                self.picked.ids = chosen.filter_map(now).collect();
+                self.update_total();
+            }
         }
         self.copies = matches;
     }
@@ -658,14 +707,7 @@ impl Strata {
                         let query = q.text.to_lowercase();
                         changes.retain(|item| place(&item.path).to_lowercase().contains(&query));
                     }
-                    changes
-                        .iter()
-                        .map(|item| match item.id {
-                            Some(id) if disk[id].ty == Type::Small => disk[id].parent,
-                            Some(id) => id,
-                            None => GONE,
-                        })
-                        .collect()
+                    changed(&disk, &changes)
                 } else {
                     q.rows(&disk, &copies, &judged)
                 };
@@ -682,7 +724,6 @@ impl Strata {
                 } else {
                     None
                 };
-                let groups = q.groups(&disk, &judged, &rows);
                 let mut map = crate::views::Map::default();
                 if q.page.mapped() {
                     let total = if q.page == Page::Overview && !q.filtered() {
@@ -690,8 +731,8 @@ impl Strata {
                     } else {
                         sum
                     };
-                    kinds.get_or_init(|| crate::views::Map::kinds(&disk.index));
-                    map = crate::views::Map::new(&disk, &rows, total);
+                    let kinds = kinds.get_or_init(|| crate::views::Map::kinds(&disk.index));
+                    map = crate::views::Map::new(&disk, kinds, &rows, total);
                     if let Some(weights) = &judged.weights {
                         map.safe = report::inside(&disk, &judged.advice, weights, Verdict::Safe);
                         let first = crate::advice::up_to(Verdict::Unknown, &judged.advice);
@@ -704,18 +745,12 @@ impl Strata {
                     }
                 }
                 (
-                    disk, moved, error, rows, changes, compared, sum, newest, groups, map,
+                    disk, moved, error, rows, changes, compared, sum, newest, map,
                 )
             })
             .await;
             this.update(cx, |s, cx| {
-                let (disk, moved, error, rows, changes, compared, sum, newest, groups, map) =
-                    result;
-                if let Some(now) = moved {
-                    let before = s.disk.index.clone();
-                    s.disk = disk;
-                    s.follow(&before, s.copies.clone(), true, now);
-                }
+                let (disk, moved, error, rows, changes, compared, sum, newest, map) = result;
                 if let Some(e) = error
                     && s.panel.is_none()
                 {
@@ -723,33 +758,26 @@ impl Strata {
                         "Couldn’t list the smaller files. {e}"
                     )));
                 }
-                let cursor = s.current();
-                let anchor = s.picked.anchor.and_then(|i| s.rows.get(i)).copied();
-                let changed = *s.rows != rows;
-                if (cursor.is_some() || anchor.is_some() || !s.picked.ids.is_empty()) && changed {
-                    let mut next = Selection::default();
-                    next.ids.reserve(s.picked.ids.len());
-                    for (i, &id) in rows.iter().enumerate() {
-                        if cursor == Some(id) {
-                            next.cursor = Some(i);
-                        }
-                        if anchor == Some(id) {
-                            next.anchor = Some(i);
-                        }
-                        if s.picked.ids.contains(&id) {
-                            next.set(id, true);
-                        }
+                s.stay(|s| {
+                    if let Some(now) = &moved {
+                        let before = s.disk.index.clone();
+                        s.disk = disk;
+                        s.follow(&before, s.copies.clone(), true, now);
                     }
-                    s.picked = next;
-                }
+                    let shown = rows.iter().copied();
+                    s.picked.ids = shown.filter(|id| s.picked.ids.contains(id)).collect();
+                    s.rows = Arc::new(rows);
+                    s.changes = changes;
+                    s.regroup();
+                    move |id| moved.as_ref().map_or(Some(id), |now| now(id))
+                });
                 s.map = map;
-                s.rows = Arc::new(rows);
-                s.set_groups(groups, changed, cursor);
-                s.changes = changes;
                 s.compared = compared;
-                s.update_total();
                 s.sum = sum;
                 s.newest = newest;
+                s.update_total();
+                s.arrive();
+                s.known = true;
                 s.work = None;
                 cx.notify();
             })
@@ -775,6 +803,12 @@ impl Strata {
         self.scroll = scroll;
         self.editing = false;
         self.work = None;
+        self.known = false;
+    }
+
+    /// Whether there is nothing to show yet, not even from before.
+    pub fn loading(&self) -> bool {
+        self.work.is_some() && self.rows.is_empty() && !self.known
     }
 
     pub fn go(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -835,19 +869,6 @@ impl Strata {
 
     // Weights refer to positions in the original judgement, even after a refresh removes rows.
     fn set_judged(&mut self, judged: Arc<Judged>) {
-        if !self
-            .judged
-            .advice
-            .iter()
-            .map(|a| (a.id, a.verdict, a.tool))
-            .eq(judged.advice.iter().map(|a| (a.id, a.verdict, a.tool)))
-        {
-            self.cleanup = Default::default();
-            if self.query.page == Page::Cleanup {
-                self.picked.cursor = None;
-                self.picked.anchor = None;
-            }
-        }
         self.by_id = judged
             .advice
             .iter()
@@ -883,6 +904,7 @@ impl Strata {
             })
         });
         self.judged = judged;
+        self.regroup();
         self.update_total();
     }
 

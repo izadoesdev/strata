@@ -1060,9 +1060,8 @@ impl Strata {
 
     fn empty(&self, cx: &Context<Self>) -> Div {
         let page = self.query.page;
-        let (label, cmd) = if self.work.is_some()
-            || self.waiting && self.disk.is_empty() && self.failure.is_none()
-        {
+        let waiting = self.waiting && self.disk.is_empty() && self.failure.is_none();
+        let (label, cmd) = if waiting || self.loading() {
             ("", None)
         } else if self.failure.is_some() {
             ("Couldn’t finish the scan", Some(Rescan))
@@ -1284,7 +1283,7 @@ impl Render for Strata {
         if !mapped && (!self.disk.is_empty() || self.query.page == Skipped) {
             body = body.child(self.tools(width, cx).id("tools"));
         }
-        if self.query.page == Changes && self.compared.is_none() && self.work.is_none() {
+        if self.query.page == Changes && self.compared.is_none() && !self.loading() {
             let note = match self.query.period {
                 1 => "No earlier scan. Showing what was made in the last day.",
                 7 => "No earlier scan. Showing what was made this week.",
@@ -1317,11 +1316,7 @@ impl Render for Strata {
                 ),
             );
         }
-        if mapped
-            && self.rows.is_empty()
-            && self.work.is_some()
-            && self.scroll.list.item_count() > 1
-        {
+        if mapped && self.loading() && self.scroll.list.item_count() > 1 {
             body = body.child(self.empty(cx));
         } else if mapped {
             let list_state = &self.scroll.list;

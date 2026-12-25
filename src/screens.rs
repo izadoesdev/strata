@@ -153,9 +153,12 @@ impl Screen {
             s.select(line(s, Some(id)).unwrap(), true, false);
         });
     }
-    fn save(&mut self, name: &str) {
+    fn picture(&mut self) -> image::RgbaImage {
         self.settle();
-        let shot = self.cx.capture_screenshot(self.window.into()).unwrap();
+        self.cx.capture_screenshot(self.window.into()).unwrap()
+    }
+    fn save(&mut self, name: &str) {
+        let shot = self.picture();
         fs::create_dir_all("target/screens").unwrap();
         shot.save(format!("target/screens/{}-{name}.png", shot.width()))
             .unwrap();
@@ -1014,6 +1017,111 @@ fn what_is_inside_something_chosen_goes_with_it() {
         assert_eq!(s.picked.bytes, alone.map(|&id| disk[id].bytes).sum::<u64>());
         assert!(s.picked.back.is_some_and(|back| back > disk[tree].bytes));
     });
+}
+
+/// Files change all the time while someone looks at a page.
+#[test]
+fn a_page_stays_until_there_is_a_new_one() {
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let (newer, same) = demo::renumbered();
+    let again = demo::judged(&newer);
+    let dev = testing::find(&disk, std::path::Path::new("/Users/sam/Dev"));
+    let mut s = Screen::open(1200., 700.);
+    let mut wrong = vec![];
+    for (page, keys) in [
+        (Overview, "down down"),
+        (Browse, "down down"),
+        (Folder(dev), "down down"),
+        (Cleanup, "down right down down"),
+        (Cleanup, "down down down"),
+        (Large, "down down"),
+        (Large, "/ x x x"),
+        (Category(crate::kind::Kind::Builds), "down down"),
+        (Worktrees, "down down"),
+        (Duplicates, "down"),
+        (Changes, "down down"),
+        (Skipped, "down"),
+    ] {
+        s.show(disk.clone(), copies.clone());
+        s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
+        s.page(page);
+        s.keys(keys);
+        let before = s.picture();
+        // A picture doesn't show what a line would open.
+        let opens = |s: &Strata| Some(s.disk.path(s.current().filter(|_| page != Skipped)?));
+        let here = s.read(opens);
+        let events = [
+            Event::Index {
+                index: newer.clone(),
+                moved: newer.follow(&disk),
+                matches: same.clone(),
+                judged: again.clone(),
+            },
+            Event::Judged(again.clone()),
+        ];
+        for (event, what) in events.into_iter().zip(["index", "judged"]) {
+            // As if finding out what is on the page now took forever.
+            let forever = |s: &mut Strata, _: &mut _, cx: &mut Context<Strata>| {
+                s.events([event], cx);
+                s.work = Some(cx.spawn(async |_, _| std::future::pending().await));
+            };
+            s.window.update(&mut s.cx, forever).unwrap();
+            if before != s.picture() || here != s.read(opens) {
+                wrong.push((page, keys, what, "at once"));
+            }
+            s.update(|s, cx| s.rebuild(cx));
+            if before != s.picture() {
+                wrong.push((page, keys, what, "in the end"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn the_cursor_stays_at_the_same_thing() {
+    let (disk, copies) = demo::disk();
+    let judged = demo::judged(&disk);
+    let at = |s: &Strata, i: usize| match s.query.page {
+        Changes => s.changes[i].path.clone(),
+        Skipped => s.disk.errors[s.rows[i] as usize].0.clone(),
+        _ => s.disk.path(s.cleanup.visible[i].id.unwrap()),
+    };
+    let mut s = Screen::open(760., 540.);
+    for (page, keys) in [
+        (Cleanup, "down right down down down"),
+        (Changes, "down down down"),
+        (Skipped, "down down"),
+    ] {
+        for goes in ["the one before", "this one"] {
+            s.show(disk.clone(), copies.clone());
+            s.update(|s, cx| s.events([Event::Judged(judged.clone())], cx));
+            s.page(page);
+            s.keys(keys);
+            let i = s.read(|s| s.picked.cursor.unwrap());
+            let here = s.read(|s| at(s, i));
+            let gone = s.read(|s| at(s, if goes == "this one" { i } else { i - 1 }));
+            let (mut index, matches) = demo::without(&gone);
+            let errors = &mut Arc::make_mut(&mut index).errors;
+            errors.retain(|(path, _)| *path != gone);
+            let moved = index.follow(&disk);
+            let mut judged = (*judged).clone();
+            for advice in &mut judged.advice {
+                advice.id = moved[advice.id as usize];
+            }
+            let event = Event::Index {
+                index,
+                moved,
+                matches,
+                judged: Arc::new(judged),
+            };
+            s.update(|s, cx| s.events([event], cx));
+            let now = s.read(|s| s.picked.cursor.map(|i| at(s, i)));
+            let left = (goes != "this one").then_some(here);
+            assert_eq!(now, left, "{page:?}, {goes}");
+        }
+    }
 }
 
 #[test]

@@ -2,7 +2,7 @@
 use crate::{
     advice::{Advice, Judge, Verdict, up_to},
     engine::{Judged, Matches},
-    index::{BLOCK, DATA, Index, LISTED, Listing, Node, Type},
+    index::{BLOCK, DATA, Index, LISTED, Listing, Node, Type, short},
     kind::{self, Kind},
     known::{Signs, What},
     testing::find,
@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
+    hash::{BuildHasher, BuildHasherDefault, DefaultHasher},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -150,6 +151,23 @@ pub fn disk() -> (Arc<Index>, Arc<Matches>) {
     sample(PLACES)
 }
 
+/// The same after an empty folder came, so that most things have another id.
+#[cfg(test)]
+pub fn renumbered() -> (Arc<Index>, Arc<Matches>) {
+    sample(&("0 0 0 /Applications/Empty/".to_owned() + PLACES))
+}
+
+/// The same after this went.
+#[cfg(test)]
+pub fn without(gone: &Path) -> (Arc<Index>, Arc<Matches>) {
+    let gone = short(gone).to_str().unwrap().replace("Users/sam", "~");
+    let left: Vec<_> = PLACES
+        .lines()
+        .filter(|line| !line.contains(&gone))
+        .collect();
+    sample(&left.join("\n"))
+}
+
 fn sample(places: &str) -> (Arc<Index>, Arc<Matches>) {
     let mut system = Item::new(Type::Folder);
     let mut data = Item::new(Type::Folder);
@@ -250,7 +268,7 @@ fn build(roots: [(&str, Item); 2]) -> Index {
                 Type::Small => item.files,
                 _ => item.bytes,
             },
-            inode: id.into(),
+            inode: BuildHasherDefault::<DefaultHasher>::default().hash_one(&path),
             parent,
             name: index.names.len() as u32,
             changed,
