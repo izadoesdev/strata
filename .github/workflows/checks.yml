@@ -42,8 +42,9 @@ jobs:
             target
           key: mac-${{ hashFiles('Cargo.lock') }}
       - run: make test
-      # These use the real Trash, so they only run here.
-      - run: cargo test --locked trash -- --ignored
+      # These move files to the real Trash and back, so they only run here.
+      - run: cargo test --locked trash_round_trip -- --ignored
+      - run: cargo test --locked --test cli -- --ignored
 
   release:
     if: github.ref_type == 'tag'
