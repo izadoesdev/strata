@@ -604,7 +604,7 @@ impl Worker {
             // The changes are only known here, so this takes reading everything.
             Err(_) => self.scan(),
         }
-        // Keeps a drive that never rests from taking more than a twentieth of one core.
+        // A drive that never rests is read for a twentieth of the time at most.
         self.next = Instant::now() + PAUSE.max(start.elapsed() * 20);
     }
 

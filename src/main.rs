@@ -1,5 +1,6 @@
 mod advice;
 mod app;
+mod blocks;
 mod busy;
 mod cli;
 mod commands;
@@ -34,6 +35,9 @@ mod ui;
 mod views;
 mod weigh;
 mod window;
+
+#[global_allocator]
+static BLOCKS: blocks::Blocks = blocks::Blocks;
 
 fn main() {
     if let Err(error) = mac::prepare() {
