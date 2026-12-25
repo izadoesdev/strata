@@ -216,6 +216,9 @@ impl<'index> Judge<'index> {
 
     /// What there is to say about one thing, whatever it is.
     pub fn one(&self, id: u32) -> Advice {
+        if !self.index[id].dir() && installer(&self.index.path(id)) {
+            return installed(id, self.index[id].created);
+        }
         let what = self.index[id].what;
         if what.checkout() {
             return self.checkout(id);
@@ -670,6 +673,18 @@ mod tests {
         fs::remove_file(old.join("bun.lock")).unwrap();
         let found = judge(&root, Busy::default());
         assert_eq!(found["old/node_modules"].verdict, Check);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_unchanged_installer_passes_the_second_check() {
+        let root = testing::folder("installer");
+        write(root.join("Downloads/App.dmg"), 12_000_000);
+        let index = scan(std::slice::from_ref(&root), None, &Arc::default(), None).unwrap();
+        let judge = Judge::new(&index, None);
+        let advice = judge.all();
+        assert_eq!(advice[0].verdict, Check);
+        assert!(judge.doubts(&[&advice[0]]).is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 
