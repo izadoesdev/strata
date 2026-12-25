@@ -251,16 +251,10 @@ impl Filter {
 /// Answers a command. Returns the places to open a window for, if that is what was asked.
 pub fn run() -> Option<Vec<PathBuf>> {
     let mut arguments: Vec<_> = env::args_os().collect();
-    // Finder and `open` start the app like this.
-    let name = arguments
-        .first()
-        .and_then(|name| Path::new(name).file_name());
-    if name == Some(OsStr::new("Strata"))
-        && !arguments.get(1).is_some_and(|first| is_command(first))
-    {
+    if is_app(&arguments) {
         let paths = arguments.into_iter().skip(1);
-        let paths = paths.filter(|path| !path.as_encoded_bytes().starts_with(b"-"));
-        return Some(paths.map(|path| absolute(path.into())).collect());
+        let paths = paths.filter(|path| Path::new(path).is_absolute());
+        return Some(paths.map(PathBuf::from).collect());
     }
     if implied(&arguments) {
         arguments.insert(1, "overview".into());
@@ -282,6 +276,16 @@ pub fn run() -> Option<Vec<PathBuf>> {
         std::process::exit(1);
     }
     None
+}
+
+/// Whether Finder or `open` started this. They use the name of the app, and say no more than
+/// which places to open.
+fn is_app(arguments: &[OsString]) -> bool {
+    let name = arguments.first().map(Path::new).and_then(Path::file_name);
+    let place = |first: &OsString| {
+        first.as_encoded_bytes().starts_with(b"-psn_") || Path::new(first).is_absolute()
+    };
+    name == Some(OsStr::new("Strata")) && arguments.get(1).is_none_or(place)
 }
 
 fn absolute(path: PathBuf) -> PathBuf {

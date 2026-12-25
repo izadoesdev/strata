@@ -2,6 +2,7 @@
 use serde_json::Value;
 use std::{
     fs::{self, File},
+    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{Command, Output},
     time::{Duration, SystemTime},
@@ -260,7 +261,7 @@ fn asks_git_again_before_anything_goes() {
 fn a_link_never_stands_for_what_it_leads_to() {
     let home = Home::new("links");
     let film = home.write("work/film.mov", SIZE);
-    std::os::unix::fs::symlink(home.0.join("work"), home.0.join("shortcut")).unwrap();
+    symlink(home.0.join("work"), home.0.join("shortcut")).unwrap();
     // Shells add the slash when they complete a name.
     for name in ["shortcut", "shortcut/"] {
         let refused = home.run(&["trash", name]);
@@ -298,6 +299,18 @@ fn overview_is_what_a_place_alone_means() {
     assert_eq!(short["kinds"][0]["kind"], "media");
     let place = Path::new(short["scan"]["places"][0].as_str().unwrap());
     assert_eq!(place, home.0.join("work"));
+}
+
+#[test]
+fn the_program_in_the_app_answers_too() {
+    let home = Home::new("app");
+    let app = home.0.join("Strata");
+    symlink(env!("CARGO_BIN_EXE_strata"), &app).unwrap();
+    for argument in ["--version", "--help", "undo"] {
+        let mut answer = Command::new(&app);
+        let answer = answer.arg(argument).env("HOME", &home.0).output();
+        assert_eq!(answer.unwrap(), home.run(&[argument]));
+    }
 }
 
 #[test]

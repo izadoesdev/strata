@@ -4,7 +4,7 @@
     strata browse [PATH]       Look around, pick things and move them to the Trash
     strata ls [PATH]           What is in a folder, the largest first
     strata find [NAME] [PATH]  The largest things anywhere, by name, kind, size or age
-    strata why PATH            What something is, what needs it and how to get it back
+    strata why [PATH]          What something is, what needs it and how to get it back
     strata changes [SINCE]     What takes more or less space than before
     strata projects [PATH]     Git repositories and worktrees, and what was built in them
     strata duplicates [PATH]   Files with the same contents
