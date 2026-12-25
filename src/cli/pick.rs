@@ -1,7 +1,7 @@
 //! Keep the choice independent of the view. Filtering and resizing never change what goes.
 use super::{
     print,
-    terminal::{Ink::*, Page, dumb},
+    terminal::{Ink::*, Page, dumb, interact, navigate},
 };
 use crate::{
     advice::{Advice, Judge, Verdict, safe},
@@ -10,29 +10,17 @@ use crate::{
     text::{bytes, count, place},
     weigh::Weights,
 };
-use crossterm::{
-    cursor::{Hide, MoveTo, Show},
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode::*, KeyEvent,
-        KeyEventKind, KeyModifiers,
-    },
-    execute, queue,
-    terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
-};
+use crossterm::event::{Event, KeyCode::*, KeyEvent};
 use std::{
     collections::HashMap,
-    io::{self, Write},
-    panic,
-    sync::{
-        Once,
-        atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering::Relaxed},
-    },
+    io,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     thread,
-    time::Duration,
 };
 
-struct Choice<'a> {
-    advice: &'a [Advice],
+#[derive(Default)]
+pub(super) struct Choice {
+    pub advice: Vec<Advice>,
     items: Vec<Item>,
     parent: Vec<Option<usize>>,
     locked: Vec<bool>,
@@ -41,11 +29,27 @@ struct Choice<'a> {
     cursor: usize,
     filter: String,
     typing: bool,
-    review: bool,
+    pub review: bool,
+    confirm: bool,
 }
 
-impl<'a> Choice<'a> {
-    fn new(advice: &'a [Advice], items: Vec<Item>, chosen: &[usize]) -> Self {
+impl Choice {
+    /// Browse has already removed enclosing selections and checked for tools.
+    pub fn review(advice: Vec<Advice>, items: Vec<Item>) -> Self {
+        let n = items.len();
+        Self {
+            advice,
+            items,
+            parent: vec![None; n],
+            locked: vec![false; n],
+            selected: vec![true; n],
+            visible: (0..n).collect(),
+            review: true,
+            ..Self::default()
+        }
+    }
+
+    fn new(advice: &[Advice], items: Vec<Item>, chosen: &[usize]) -> Self {
         let paths: HashMap<_, _> = items
             .iter()
             .enumerate()
@@ -74,16 +78,13 @@ impl<'a> Choice<'a> {
             selected[i] = !locked[i];
         }
         Self {
-            advice,
+            advice: advice.to_vec(),
             items,
             parent,
             locked,
             selected,
             visible: (0..advice.len()).collect(),
-            cursor: 0,
-            filter: String::new(),
-            typing: false,
-            review: false,
+            ..Self::default()
         }
     }
 
@@ -153,17 +154,27 @@ impl<'a> Choice<'a> {
                 .all(|&i| self.advice[i].verdict == Verdict::Safe)
     }
 
-    fn key(&mut self, key: KeyEvent, ready: bool, step: usize) -> Option<bool> {
-        if key.kind == KeyEventKind::Release {
+    fn warnings(&self, verdict: Verdict) -> usize {
+        self.visible
+            .iter()
+            .filter(|&&i| self.advice[i].verdict == verdict)
+            .count()
+    }
+
+    pub fn key(&mut self, key: KeyEvent, ready: bool, step: usize) -> Option<bool> {
+        if navigate(
+            key.code,
+            &mut self.cursor,
+            self.visible.len(),
+            step,
+            self.typing,
+        ) {
             return None;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            return matches!(key.code, Char('c' | 'd')).then_some(false);
-        }
-        let last = self.visible.len().saturating_sub(1);
         match key.code {
             Esc if self.review => {
                 self.review = false;
+                self.confirm = false;
                 self.refresh();
             }
             Esc if self.typing || !self.filter.is_empty() => {
@@ -172,13 +183,11 @@ impl<'a> Choice<'a> {
                 self.refresh();
             }
             Esc => return Some(false),
-            Up => self.cursor = self.cursor.saturating_sub(1),
-            Down => self.cursor = (self.cursor + 1).min(last),
-            PageUp => self.cursor = self.cursor.saturating_sub(step),
-            PageDown => self.cursor = (self.cursor + step).min(last),
-            Home => self.cursor = 0,
-            End => self.cursor = last,
             Enter if self.typing => self.typing = false,
+            Enter if self.review && ready && self.warnings(Verdict::OnlyCopy) > 0 => {
+                self.confirm = true;
+            }
+            Char('M') if self.review && self.confirm && ready => return Some(true),
             Enter if self.review => return ready.then_some(true),
             Enter if !self.chosen().is_empty() => {
                 self.review = true;
@@ -194,8 +203,6 @@ impl<'a> Choice<'a> {
                 self.refresh();
             }
             Char('q') => return Some(false),
-            Char('j') => self.cursor = (self.cursor + 1).min(last),
-            Char('k') => self.cursor = self.cursor.saturating_sub(1),
             Char('a') if !self.review => self.toggle_safe(),
             Char('/') if !self.review => self.typing = true,
             Char(c) if !self.review => {
@@ -208,7 +215,7 @@ impl<'a> Choice<'a> {
         None
     }
 
-    fn draw(&self, page: &mut Page, height: usize, weights: &Weights, weighing: Option<u64>) {
+    pub fn draw(&self, page: &mut Page, height: usize, weights: &Weights, weighing: Option<u64>) {
         let width = page.width;
         let chosen = self.chosen();
         let total = weights.back(|i| self.selected[i] || self.inside(i).is_some());
@@ -226,6 +233,17 @@ impl<'a> Choice<'a> {
         line.add(Quiet, format!("{position} of {}   ", self.visible.len()));
         if self.review {
             line.add(Caution, "Move these to the Trash?");
+            let mut warnings = [Verdict::OnlyCopy, Verdict::Check]
+                .into_iter()
+                .map(|v| (v, self.warnings(v)))
+                .filter(|&(_, n)| n > 0)
+                .peekable();
+            if warnings.peek().is_some() {
+                let mut row = page.row();
+                for (v, n) in warnings {
+                    row.add(v.into(), format!("{}  {n}   ", v.name()));
+                }
+            }
         } else if self.typing || !self.filter.is_empty() {
             line.add(Accent, "/ ")
                 .text(&self.filter)
@@ -243,6 +261,10 @@ impl<'a> Choice<'a> {
         }
         let keys = if self.review && !self.ready(weighing.is_some()) {
             "Weighing…   Esc back"
+        } else if self.confirm {
+            "Only copy. Press Shift+M to move to Trash   Esc back"
+        } else if self.review && self.warnings(Verdict::OnlyCopy) > 0 {
+            "↑↓ inspect   Enter continue   Esc back"
         } else if self.review {
             "↑↓ inspect   Enter move to Trash   Esc back"
         } else if self.typing {
@@ -260,7 +282,8 @@ impl<'a> Choice<'a> {
         }
         page.lines.resize(end, String::new());
         page.lines.extend(footer.lines);
-        page.row().add(Accent, keys);
+        page.row()
+            .add(if self.confirm { Danger } else { Accent }, keys);
     }
 
     fn detail(&self, page: &mut Page, weights: &Weights, i: usize) {
@@ -365,74 +388,6 @@ impl<'a> Choice<'a> {
     }
 }
 
-/// Release builds abort on panic, so Drop alone cannot put the terminal back.
-fn restore() {
-    let _ = execute!(
-        io::stdout(),
-        DisableBracketedPaste,
-        Show,
-        LeaveAlternateScreen
-    );
-    let _ = terminal::disable_raw_mode();
-}
-
-fn enter() -> io::Result<()> {
-    terminal::enable_raw_mode()?;
-    execute!(
-        io::stdout(),
-        EnterAlternateScreen,
-        Hide,
-        EnableBracketedPaste
-    )
-}
-
-static SIGNAL: AtomicI32 = AtomicI32::new(0);
-extern "C" fn signal(number: i32) {
-    SIGNAL.store(number, Relaxed);
-}
-
-struct Screen {
-    handlers: Vec<(i32, libc::sighandler_t)>,
-}
-
-impl Screen {
-    fn open() -> io::Result<Self> {
-        static HOOK: Once = Once::new();
-        HOOK.call_once(|| {
-            let previous = panic::take_hook();
-            panic::set_hook(Box::new(move |info| {
-                if terminal::is_raw_mode_enabled().unwrap_or(false) {
-                    restore();
-                }
-                previous(info);
-            }));
-        });
-        let mut screen = Self { handlers: vec![] };
-        for number in [libc::SIGTSTP, libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: the handler only stores an atomic flag. Cleanup runs on the UI thread.
-            let old = unsafe { libc::signal(number, signal as *const () as libc::sighandler_t) };
-            if old == libc::SIG_ERR {
-                return Err(io::Error::last_os_error());
-            }
-            screen.handlers.push((number, old));
-        }
-        enter()?;
-        Ok(screen)
-    }
-}
-
-impl Drop for Screen {
-    fn drop(&mut self) {
-        restore();
-        for &(number, old) in &self.handlers {
-            // SAFETY: restore the handler returned for this signal by signal().
-            unsafe {
-                libc::signal(number, old);
-            }
-        }
-    }
-}
-
 pub fn choose(
     listing: &Listing,
     judge: &Judge,
@@ -450,15 +405,13 @@ pub fn choose(
         .map(|entry| Item::new(listing, entry.id))
         .collect();
     let mut choice = Choice::new(advice, items, &chosen);
-    let _screen = Screen::open()?;
     let stop = AtomicBool::new(false);
     let seen = AtomicU64::default();
     thread::scope(|scope| {
         let mut worker = (safe(advice).len() < advice.len())
             .then(|| scope.spawn(|| judge.weigh(advice, &seen, &|| stop.load(Relaxed))));
-        let mut redraw = true;
-        let mut step = 1;
-        let result = (|| loop {
+        let result = interact(|input, page, height| {
+            let mut redraw = input.is_some() || worker.is_some();
             if worker.as_ref().is_some_and(|worker| worker.is_finished()) {
                 weights = worker
                     .take()
@@ -468,70 +421,32 @@ pub fn choose(
                     .ok_or_else(|| io::Error::other("Weighing stopped"))?;
                 redraw = true;
             }
-            if redraw || worker.is_some() {
-                let mut page = Page::new(true);
-                let height = match terminal::size()?.1 {
-                    0 => 24,
-                    height => height as usize,
-                };
-                step = height.saturating_sub(9).max(1);
+            match input {
+                Some(Event::Key(key)) => {
+                    let step = height.saturating_sub(9).max(1);
+                    if let Some(accept) = choice.key(key, choice.ready(worker.is_some()), step) {
+                        return Ok(Some(accept));
+                    }
+                }
+                Some(Event::Paste(text)) if !choice.review => {
+                    choice.typing = true;
+                    choice.filter.push_str(text.trim());
+                    choice.refresh();
+                }
+                _ => {}
+            }
+            if redraw {
                 choice.draw(
-                    &mut page,
+                    page,
                     height,
                     &weights,
                     worker.as_ref().map(|_| seen.load(Relaxed)),
                 );
-                let mut frame = vec![];
-                for (y, line) in page.lines.iter().take(height).enumerate() {
-                    queue!(frame, MoveTo(0, y as u16), Clear(ClearType::CurrentLine))?;
-                    frame.extend_from_slice(line.as_bytes());
-                }
-                let mut out = io::stdout().lock();
-                out.write_all(&frame)?;
-                out.flush()?;
-                redraw = false;
             }
-            let mut suspend = false;
-            match SIGNAL.swap(0, Relaxed) {
-                libc::SIGTSTP => suspend = true,
-                0 => {}
-                _ => return Ok(None),
-            }
-            if !suspend && event::poll(Duration::from_millis(100))? {
-                redraw = true;
-                match event::read()? {
-                    Event::Key(key)
-                        if key.code == Char('z')
-                            && key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
-                        suspend = true
-                    }
-                    Event::Key(key) => {
-                        if let Some(accept) = choice.key(key, choice.ready(worker.is_some()), step)
-                        {
-                            return Ok(accept.then(|| (choice.chosen(), weights)));
-                        }
-                    }
-                    Event::Paste(text) if !choice.review => {
-                        choice.typing = true;
-                        choice.filter.push_str(text.trim());
-                        choice.refresh();
-                    }
-                    _ => {}
-                }
-            }
-            if suspend {
-                restore();
-                // SAFETY: SIGSTOP suspends this process until the shell resumes it.
-                unsafe {
-                    libc::raise(libc::SIGSTOP);
-                }
-                enter()?;
-                redraw = true;
-            }
-        })();
+            Ok(None)
+        });
         stop.store(true, Relaxed);
-        result
+        result.map(|accept| accept.then(|| (choice.chosen(), weights)))
     })
 }
 
@@ -541,6 +456,18 @@ mod tests {
     use crate::{kind::Kind, testing, weigh::weigh};
     use std::fs;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn only_copies_need_a_separate_confirmation() {
+        let listing = Listing::new(crate::demo::disk().0);
+        let id = listing.roots[0];
+        let advice = Advice::new(id, Verdict::OnlyCopy, "Nothing else has it.");
+        let mut review = Choice::review(vec![advice], vec![Item::new(&listing, id)]);
+        for key in [Char('M'), Enter, Enter, Char('m')] {
+            assert_eq!(review.key(key.into(), true, 5), None);
+        }
+        assert_eq!(review.key(Char('M').into(), true, 5), Some(true));
+    }
 
     #[test]
     fn filters_keep_the_selection_and_nested_items_count_once() {
