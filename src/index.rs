@@ -276,6 +276,10 @@ impl Index {
     pub fn locate(&self, path: &Path) -> Option<(u32, bool)> {
         let mut best: Option<(bool, usize, u32)> = None;
         for &root in &self.roots {
+            // Shortening both startup volumes to the same path would match the Data volume twice.
+            if Path::new(self.name(root)) == path {
+                return Some((root, true));
+            }
             let base = short(Path::new(self.name(root)));
             let Ok(rest) = short(path).strip_prefix(base) else {
                 continue;
