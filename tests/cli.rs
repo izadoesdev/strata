@@ -10,14 +10,15 @@ use std::{
 
 const SIZE: usize = 2_000_000;
 
-struct Home(PathBuf);
+/// A folder, and what time it is there. That stands still, so that files can keep theirs.
+struct Home(PathBuf, SystemTime);
 
 impl Home {
     fn new(name: &str) -> Self {
         let folder = format!("strata-cli-{name}-{}", std::process::id());
         let home = std::env::temp_dir().canonicalize().unwrap().join(folder);
         fs::create_dir_all(home.join("Library/Caches")).unwrap();
-        Self(home)
+        Self(home, SystemTime::now())
     }
 
     fn write(&self, path: &str, length: usize) -> PathBuf {
@@ -29,7 +30,7 @@ impl Home {
 
     /// As if nobody had touched anything in this folder for so long.
     fn rest(&self, folder: &str, days: u64) {
-        let time = SystemTime::now() - Duration::from_secs(days * 86_400);
+        let time = self.1 - Duration::from_secs(days * 86_400);
         let mut pending = vec![self.0.join(folder)];
         while let Some(path) = pending.pop() {
             if path.is_dir() {
